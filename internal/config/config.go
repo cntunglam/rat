@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -91,7 +92,7 @@ func Load(path string) (*Engagement, error) {
 }
 
 func (e *Engagement) validate() error {
-	if e.Provider.Name == ProviderOpenAICompatible && e.Provider.BaseURL == "" {
+	if e.Provider.Name == ProviderOpenAICompatible && strings.TrimSpace(e.Provider.BaseURL) == "" {
 		return errors.New("provider.base_url is required: openai-compatible provider requires base_url")
 	}
 	if len(e.Accounts) < 2 {

@@ -57,3 +57,18 @@ func TestLoad_AnthropicIgnoresBaseURL(t *testing.T) {
 	require.Equal(t, "anthropic", e.Provider.Name)
 	require.Empty(t, e.Provider.BaseURL)
 }
+
+// TestValidate_RejectsWhitespaceOnlyBaseURL proves M8: a whitespace-only
+// base_url for the openai-compatible provider is rejected with the clean
+// validation message, not treated as a usable local endpoint.
+func TestValidate_RejectsWhitespaceOnlyBaseURL(t *testing.T) {
+	e := &Engagement{
+		Provider:         ProviderConfig{Name: ProviderOpenAICompatible, BaseURL: "   \t "},
+		Accounts:         []Account{{ID: "a"}, {ID: "b"}},
+		Scope:            Scope{InScope: []string{"host"}},
+		AuthorizationAck: true,
+		Budgets:          Budgets{MaxRequests: 1},
+	}
+	err := e.validate()
+	require.ErrorContains(t, err, "base_url")
+}
