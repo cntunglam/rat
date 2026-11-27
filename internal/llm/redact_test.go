@@ -30,3 +30,45 @@ func TestRedact_LeavesOrdinaryTextUnchanged(t *testing.T) {
 	s := "The server responded with HTTP 200 and a login form."
 	require.Equal(t, s, Redact(s))
 }
+
+func TestRedact_WiderKeyNames(t *testing.T) {
+	for _, in := range []string{
+		"secret_key=s3cr3tvalue", "AWS_SECRET_ACCESS_KEY=wJalrXUtn", "SECRET_KEY=djangoval",
+		"private_key=pk123", "access_key=ak123", "password=hunter2", "passwd=hunter2", "pwd=hunter2",
+		`{"password": "hunter2"}`,
+	} {
+		got := Redact(in)
+		require.Contains(t, got, "[REDACTED]", in)
+		for _, leak := range []string{"s3cr3tvalue", "wJalrXUtn", "djangoval", "pk123", "ak123", "hunter2"} {
+			require.NotContains(t, got, leak, in)
+		}
+	}
+}
+
+func TestRedact_AuthorizationSchemes(t *testing.T) {
+	got := Redact("Authorization: token ghp_abc123")
+	require.NotContains(t, got, "ghp_abc123")
+	got = Redact("Authorization: Basic dXNlcjpwYXNz")
+	require.NotContains(t, got, "dXNlcjpwYXNz")
+	require.Contains(t, got, "Authorization: Basic [REDACTED]")
+}
+
+func TestRedact_QuotedAndPunctuatedValues(t *testing.T) {
+	got := Redact(`api_key="foo bar" next`)
+	require.NotContains(t, got, "foo")
+	require.NotContains(t, got, "bar")
+	require.Contains(t, got, "next")
+	got = Redact(`secret='a b c'`)
+	require.NotContains(t, got, "b c")
+	require.NotContains(t, Redact("token=abc;def"), "def")
+	require.NotContains(t, Redact("token=ab,cd"), "cd")
+	require.NotContains(t, Redact(`api_key="foo bar`), "bar")
+}
+
+func TestRedact_MultipleSecretsInOneString(t *testing.T) {
+	got := Redact("password=p1 Bearer tok2 mail bob@x.io secret_key=\"s 3\" end")
+	for _, leak := range []string{"p1", "tok2", "bob", "s 3"} {
+		require.NotContains(t, got, leak)
+	}
+	require.Contains(t, got, "end")
+}

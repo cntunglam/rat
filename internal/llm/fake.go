@@ -10,8 +10,16 @@ import (
 var ErrScriptExhausted = errors.New("llm: fake script exhausted")
 
 // FakeProvider returns scripted responses in order; it never touches the network.
+// Call records the arguments of one Chat call.
+type Call struct {
+	Msgs  []Message
+	Tools []ToolDef
+}
+
 type FakeProvider struct {
 	Script []Response
+	// Calls records every Chat call received, for test assertions.
+	Calls []Call
 
 	mu sync.Mutex
 	i  int
@@ -29,6 +37,7 @@ func (f *FakeProvider) Chat(ctx context.Context, msgs []Message, tools []ToolDef
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.Calls = append(f.Calls, Call{Msgs: append([]Message(nil), msgs...), Tools: append([]ToolDef(nil), tools...)})
 	if f.i >= len(f.Script) {
 		return Response{}, ErrScriptExhausted
 	}
