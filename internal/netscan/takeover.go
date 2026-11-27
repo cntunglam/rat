@@ -25,8 +25,14 @@ type takeoverSig struct {
 // serves for an unregistered resource.
 var takeoverSigs = []takeoverSig{
 	{
+		// Matches every common S3 endpoint form: legacy global
+		// (bucket.s3.amazonaws.com), regional (bucket.s3.<region>.amazonaws.com),
+		// website (bucket.s3-website-<region>.amazonaws.com and the dotted
+		// variant), and dualstack. Anchored on a leading ".s3" and a trailing
+		// ".amazonaws.com$" so a lookalike like evil-s3.amazonaws.com.attacker.com
+		// does not match.
 		provider:   "S3",
-		cnameMatch: regexp.MustCompile(`(?i)\.s3[.-][a-z0-9-]*\.amazonaws\.com\.?$`),
+		cnameMatch: regexp.MustCompile(`(?i)\.s3[a-z0-9.-]*\.amazonaws\.com\.?$`),
 		bodyMatch:  regexp.MustCompile(`NoSuchBucket`),
 	},
 	{
