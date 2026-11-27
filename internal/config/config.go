@@ -58,8 +58,11 @@ type PolicyConfig struct {
 
 // ProviderConfig selects the LLM provider and model.
 type ProviderConfig struct {
-	Name  string `yaml:"name"`
-	Model string `yaml:"model"`
+	Name      string `yaml:"name"`
+	Model     string `yaml:"model"`
+	BaseURL   string `yaml:"base_url"`
+	APIKeyEnv string `yaml:"api_key_env"`
+	MaxTokens int    `yaml:"max_tokens"`
 }
 
 // Load reads, parses and validates an engagement config file.
@@ -81,6 +84,9 @@ func Load(path string) (*Engagement, error) {
 }
 
 func (e *Engagement) validate() error {
+	if e.Provider.Name == "openai-compatible" && e.Provider.BaseURL == "" {
+		return errors.New("provider.base_url is required: openai-compatible provider requires base_url")
+	}
 	if len(e.Accounts) < 2 {
 		return fmt.Errorf("engagement requires at least 2 accounts for cross-account authorization testing, got %d", len(e.Accounts))
 	}

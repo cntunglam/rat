@@ -37,3 +37,23 @@ func TestLoad_RejectsUnknownKey(t *testing.T) {
 	_, err := Load("testdata/unknown_key.yaml")
 	require.Error(t, err)
 }
+
+func TestLoad_OpenAICompatibleRequiresBaseURL(t *testing.T) {
+	_, err := Load("testdata/openai_no_base_url.yaml")
+	require.ErrorContains(t, err, "base_url")
+}
+
+func TestLoad_OpenAICompatibleWithBaseURLOK(t *testing.T) {
+	e, err := Load("testdata/openai_with_base_url.yaml")
+	require.NoError(t, err)
+	require.Equal(t, "http://localhost:11434/v1", e.Provider.BaseURL)
+	require.Equal(t, "LOCAL_LLM_KEY", e.Provider.APIKeyEnv)
+	require.Equal(t, 4096, e.Provider.MaxTokens)
+}
+
+func TestLoad_AnthropicIgnoresBaseURL(t *testing.T) {
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.Equal(t, "anthropic", e.Provider.Name)
+	require.Empty(t, e.Provider.BaseURL)
+}

@@ -1,0 +1,32 @@
+name: staging-engagement
+targets:
+  - https://staging.example.com
+scope:
+  in_scope:
+    - staging.example.com
+  out_of_scope:
+    - staging.example.com/admin*
+accounts:
+  - id: alice
+    role: user
+    bearer_token: token-alice
+  - id: bob
+    role: user
+    cookies:
+      session: cookie-bob
+policy:
+  read_only: true
+  allow_mutations: false
+  blocked_paths:
+    - /logout
+budgets:
+  max_requests: 500
+  max_duration: 30m
+  max_tokens: 200000
+provider:
+  name: openai-compatible
+  model: local-model
+authorization_ack: true
+is_production: false
+refuse_on_production: true
+output_dir: ./out
