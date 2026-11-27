@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
@@ -34,7 +35,7 @@ func ScanSourceSecrets(ctx context.Context, r toolexec.Runner, repoPath string) 
 
 	var all []rawSecret
 	var firstErr error
-	note := func(tool string, out []byte, runErr error, parsed []rawSecret) {
+	note := func(tool string, runErr error, parsed []rawSecret) {
 		all = append(all, parsed...)
 		if runErr != nil && len(parsed) == 0 && firstErr == nil {
 			firstErr = fmt.Errorf("%s: %w", tool, runErr)
@@ -42,17 +43,20 @@ func ScanSourceSecrets(ctx context.Context, r toolexec.Runner, repoPath string) 
 	}
 	if hasGL {
 		out, _, runErr := r.Run(ctx, "gitleaks", "dir", repoPath, "--report-format", "json", "--report-path", "-", "--no-banner")
-		note("gitleaks", out, runErr, parseGitleaks(out))
+		note("gitleaks", runErr, parseGitleaks(out))
 	}
 	if hasTH {
 		out, _, runErr := r.Run(ctx, "trufflehog", "filesystem", repoPath, "--json", "--no-verification")
-		note("trufflehog", out, runErr, parseTrufflehog(out))
+		note("trufflehog", runErr, parseTrufflehog(out))
 	}
 
 	seen := map[string]bool{}
 	for _, s := range all {
 		if s.secret == "" {
 			continue
+		}
+		if rel, err := filepath.Rel(repoPath, s.file); err == nil && !strings.HasPrefix(rel, "..") {
+			s.file = rel
 		}
 		key := s.file + "\x00" + s.secret
 		if seen[key] {

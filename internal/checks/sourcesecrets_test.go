@@ -113,3 +113,22 @@ func TestScanSourceSecrets_FailedToolNoOutputReturnsError(t *testing.T) {
 	_, _, err := ScanSourceSecrets(context.Background(), r, "/repo")
 	assert.Error(t, err)
 }
+
+func TestScanSourceSecrets_GitleaksNonZeroExitWithOutputStillReturned(t *testing.T) {
+	r := fake(map[string]bool{"gitleaks": true}, map[string]string{"gitleaks": gitleaksAWS})
+	r.Errs = map[string]error{"gitleaks": errors.New("exit status 1")}
+	fs, _, err := ScanSourceSecrets(context.Background(), r, "/repo")
+	require.NoError(t, err)
+	assert.Len(t, fs, 1)
+}
+
+func TestScanSourceSecrets_NormalizesAbsolutePathsForMerge(t *testing.T) {
+	abs := `{"DetectorName":"AWS","Raw":"AKIAIOSFODNN7EXAMPLE","SourceMetadata":{"Data":{"Filesystem":{"file":"/repo/config/prod.env"}}}}`
+	r := fake(map[string]bool{"gitleaks": true, "trufflehog": true},
+		map[string]string{"gitleaks": gitleaksAWS, "trufflehog": abs})
+	fs, _, err := ScanSourceSecrets(context.Background(), r, "/repo")
+	require.NoError(t, err)
+	require.Len(t, fs, 1)
+	assert.Contains(t, fs[0].Endpoint, "config/prod.env")
+	assert.NotContains(t, fs[0].Endpoint, "/repo/")
+}

@@ -35,18 +35,26 @@ type nucleiResult struct {
 // nuclei runs outside our HTTP engine, so only in-scope targets are ever passed.
 // skipped is true when nuclei is absent or no target is in scope.
 func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string) (findings []finding.Finding, skipped bool, err error) {
-	if !r.Available("nuclei") {
+	if pol == nil || !r.Available("nuclei") {
 		return nil, true, nil
 	}
-	args := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing"}
-	n := 0
+	// -no-interactsh: never send OAST callbacks (embedding the target host) to
+	// public third-party servers. -disable-redirects: no off-scope redirect following.
+	args := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
+		"-no-interactsh", "-disable-redirects", "-rate-limit", "50"}
+	var inScope []string
 	for _, t := range targets {
 		if pol.Check("GET", t).Allowed {
 			args = append(args, "-target", t)
-			n++
+			inScope = append(inScope, t)
 		}
 	}
-	if n == 0 {
+	if len(inScope) == 0 {
+		return nil, true, nil
+	}
+	// nuclei issues mutating probes it cannot be constrained to avoid, so it
+	// must not run under a read-only engagement.
+	if !pol.Check("POST", inScope[0]).Allowed {
 		return nil, true, nil
 	}
 
@@ -87,6 +95,9 @@ func nucleiFinding(res nucleiResult, raw string) finding.Finding {
 	if endpoint == "" {
 		endpoint = res.Host
 	}
+	// Unique per template so distinct templates at one URL are not collapsed
+	// by the store's Class|Endpoint dedup.
+	endpoint += "#" + res.TemplateID
 	title := res.Info.Name
 	if title == "" {
 		title = res.TemplateID

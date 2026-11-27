@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/toolexec"
 )
@@ -36,11 +37,11 @@ func TestRunNuclei_ParsesCveAndMisconfig(t *testing.T) {
 	require.Len(t, fs, 2)
 	assert.Equal(t, "cve", fs[0].Class)
 	assert.Equal(t, "high", fs[0].Severity)
-	assert.Equal(t, "http://a.test/vuln", fs[0].Endpoint)
+	assert.Equal(t, "http://a.test/vuln#CVE-2021-1234", fs[0].Endpoint)
 	assert.Equal(t, "Some CVE", fs[0].Title)
 	assert.Equal(t, "misconfig", fs[1].Class)
 	assert.Equal(t, "medium", fs[1].Severity)
-	assert.Equal(t, "http://a.test/.env", fs[1].Endpoint)
+	assert.Equal(t, "http://a.test/.env#exposed-config", fs[1].Endpoint)
 	require.Len(t, fs[0].Evidence, 1)
 	assert.Equal(t, nucleiCVE, fs[0].Evidence[0].Response.Body)
 	assert.Contains(t, fs[0].Evidence[0].Note, "CVE-2021-1234")
@@ -132,7 +133,7 @@ func TestRunNuclei_DropsOffScopeMatchedAt(t *testing.T) {
 	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
 	require.NoError(t, err)
 	require.Len(t, fs, 1)
-	assert.Equal(t, "http://a.test/.env", fs[0].Endpoint)
+	assert.Equal(t, "http://a.test/.env#exposed-config", fs[0].Endpoint)
 }
 
 func TestRunNuclei_EmptyCveIDNotCve(t *testing.T) {
@@ -153,4 +154,52 @@ func TestRunNuclei_SeverityNormalized(t *testing.T) {
 		require.Len(t, fs, 1)
 		assert.Equal(t, want, fs[0].Severity, in)
 	}
+}
+
+func TestRunNuclei_DisablesOASTRedirectsAndRateLimits(t *testing.T) {
+	r := fakeNuclei("")
+	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	require.Len(t, r.Calls, 1)
+	args := r.Calls[0]
+	assert.Contains(t, args, "-no-interactsh")
+	assert.Contains(t, args, "-disable-redirects")
+	i := indexOf(args, "-rate-limit")
+	require.GreaterOrEqual(t, i, 0)
+	assert.Equal(t, "50", args[i+1])
+}
+
+func TestRunNuclei_SkippedWhenReadOnly(t *testing.T) {
+	pol := policy.New(config.Scope{InScope: []string{"a.test"}}, config.PolicyConfig{ReadOnly: true})
+	r := fakeNuclei(nucleiCVE)
+	fs, skipped, err := RunNuclei(context.Background(), r, pol, []string{"http://a.test"})
+	require.NoError(t, err)
+	assert.True(t, skipped)
+	assert.Nil(t, fs)
+	for _, c := range r.Calls {
+		assert.NotEqual(t, "nuclei", c[0])
+	}
+}
+
+func TestRunNuclei_NilPolicySkipped(t *testing.T) {
+	r := fakeNuclei(nucleiCVE)
+	fs, skipped, err := RunNuclei(context.Background(), r, nil, []string{"http://a.test"})
+	require.NoError(t, err)
+	assert.True(t, skipped)
+	assert.Nil(t, fs)
+	assert.Empty(t, r.Calls)
+}
+
+func TestRunNuclei_SameClassSameURLDistinctTemplatesStayDistinct(t *testing.T) {
+	a := `{"template-id":"tpl-a","info":{"name":"A","severity":"low"},"matched-at":"http://a.test/"}`
+	b := `{"template-id":"tpl-b","info":{"name":"B","severity":"low"},"matched-at":"http://a.test/"}`
+	fs, _, err := RunNuclei(context.Background(), fakeNuclei(a+"\n"+b+"\n"), nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	require.Len(t, fs, 2)
+	assert.NotEqual(t, fs[0].Endpoint, fs[1].Endpoint)
+	st := finding.NewStore()
+	for _, f := range fs {
+		st.Add(f)
+	}
+	assert.Len(t, st.List(), 2)
 }
