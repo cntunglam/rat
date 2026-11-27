@@ -3,6 +3,7 @@ package policy
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -66,6 +67,80 @@ func (e *Engine) Check(method, rawURL string) Decision {
 		return deny("%s is a mutating method and policy is read-only", strings.ToUpper(method))
 	}
 	return Decision{Allowed: true, Reason: "in scope and permitted by policy"}
+}
+
+// CheckIP reports whether a bare IP address may be scanned. Unlike Check,
+// which matches host/path globs, CheckIP considers only the IP/CIDR entries in
+// scope; host-pattern entries (e.g. "*.example.com") are ignored here.
+//
+// An entry is an IP/CIDR entry when it parses as a netip prefix (a CIDR) or as
+// a single netip address (treated as a /32 or /128). The rules, in order:
+//
+//   - The IP must parse, or CheckIP returns false.
+//   - If any OutOfScope IP/CIDR entry contains the address, return false
+//     (exclusion always wins).
+//   - If any InScope IP/CIDR entry exists, return true only if one of them
+//     contains the address; otherwise false.
+//   - If no InScope IP/CIDR entry exists (a host-only scope), return true: the
+//     caller only hands CheckIP the IPs of already-in-scope hosts, so
+//     authorization is deferred to that resolution and exclusion was already
+//     checked above.
+//
+// The address is unmapped and de-zoned first, so an IPv4-mapped IPv6 form
+// cannot slip past an IPv4 exclusion entry.
+func (e *Engine) CheckIP(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+
+	for _, entry := range e.scope.OutOfScope {
+		if ipEntryContains(entry, addr) {
+			return false
+		}
+	}
+
+	hasInScopeIPEntry := false
+	for _, entry := range e.scope.InScope {
+		if !isIPEntry(entry) {
+			continue
+		}
+		hasInScopeIPEntry = true
+		if ipEntryContains(entry, addr) {
+			return true
+		}
+	}
+	// At least one in-scope IP/CIDR entry existed but none covered addr.
+	if hasInScopeIPEntry {
+		return false
+	}
+	// Host-only scope: defer authorization to the caller's in-scope host.
+	return true
+}
+
+// isIPEntry reports whether a scope entry is an IP or CIDR (as opposed to a
+// host pattern that CheckIP ignores).
+func isIPEntry(entry string) bool {
+	if _, err := netip.ParsePrefix(entry); err == nil {
+		return true
+	}
+	_, err := netip.ParseAddr(entry)
+	return err == nil
+}
+
+// ipEntryContains reports whether a scope entry covers addr. A CIDR entry
+// matches by range (host bits in the entry are ignored, as Prefix.Contains
+// masks them); a single-IP entry matches that exact address. Host-pattern
+// entries match nothing. addr is expected already unmapped and de-zoned.
+func ipEntryContains(entry string, addr netip.Addr) bool {
+	if prefix, err := netip.ParsePrefix(entry); err == nil {
+		return prefix.Contains(addr)
+	}
+	if ea, err := netip.ParseAddr(entry); err == nil {
+		return ea.Unmap().WithZone("") == addr
+	}
+	return false
 }
 
 // canonLoopback maps every loopback host form to a single token so that a

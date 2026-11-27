@@ -127,3 +127,59 @@ func TestCheck_LoopbackAliasesAreEquivalent(t *testing.T) {
 	require.True(t, e2.Check("GET", "http://127.0.0.1:8080/x").Allowed)
 	require.False(t, e2.Check("GET", "http://example.com/x").Allowed)
 }
+
+func TestCheckIP_InScopeCIDR(t *testing.T) {
+	e := New(config.Scope{InScope: []string{"10.0.0.0/24"}}, config.PolicyConfig{})
+	require.True(t, e.CheckIP("10.0.0.5"))
+	require.False(t, e.CheckIP("10.0.1.5"))
+}
+
+func TestCheckIP_ExcludedCIDRWins(t *testing.T) {
+	e := New(config.Scope{
+		InScope:    []string{"10.0.0.0/8"},
+		OutOfScope: []string{"10.0.0.0/24"},
+	}, config.PolicyConfig{})
+	require.False(t, e.CheckIP("10.0.0.5"))
+	require.True(t, e.CheckIP("10.0.1.5"))
+}
+
+func TestCheckIP_SingleIPEntry(t *testing.T) {
+	e := New(config.Scope{InScope: []string{"1.2.3.4"}}, config.PolicyConfig{})
+	require.True(t, e.CheckIP("1.2.3.4"))
+	require.False(t, e.CheckIP("1.2.3.5"))
+}
+
+func TestCheckIP_HostOnlyScopeDefersTrue(t *testing.T) {
+	// No IP/CIDR entry in scope: authorization is deferred to the caller, so any
+	// non-excluded IP passes.
+	e := New(config.Scope{InScope: []string{"*.example.com"}}, config.PolicyConfig{})
+	require.True(t, e.CheckIP("1.2.3.4"))
+
+	// An out-of-scope IP entry still excludes, even under a host-only in-scope.
+	e2 := New(config.Scope{
+		InScope:    []string{"*.example.com"},
+		OutOfScope: []string{"1.2.3.4"},
+	}, config.PolicyConfig{})
+	require.False(t, e2.CheckIP("1.2.3.4"))
+}
+
+func TestCheckIP_InvalidIP(t *testing.T) {
+	e := New(config.Scope{InScope: []string{"10.0.0.0/24"}}, config.PolicyConfig{})
+	require.False(t, e.CheckIP("notanip"))
+}
+
+func TestCheckIP_MappedV6DoesNotBypassExclusion(t *testing.T) {
+	// An IPv4-mapped IPv6 form of an excluded address must still be excluded.
+	e := New(config.Scope{
+		InScope:    []string{"*.example.com"},
+		OutOfScope: []string{"10.0.0.0/24"},
+	}, config.PolicyConfig{})
+	require.False(t, e.CheckIP("::ffff:10.0.0.5"))
+}
+
+func TestCheckIP_CIDREntryWithHostBits(t *testing.T) {
+	// ParsePrefix does not mask host bits, but matching must still use the range.
+	e := New(config.Scope{InScope: []string{"10.0.0.5/24"}}, config.PolicyConfig{})
+	require.True(t, e.CheckIP("10.0.0.200"))
+	require.False(t, e.CheckIP("10.0.1.200"))
+}
