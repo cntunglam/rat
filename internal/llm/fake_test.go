@@ -45,3 +45,13 @@ func TestFake_CancelledContext(t *testing.T) {
 	_, err := f.Chat(ctx, nil, nil)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestFake_ScriptedStopReasonAndUsageReturned(t *testing.T) {
+	native := struct{ N int }{7}
+	f := NewFake(Response{Text: "x", StopReason: StopMaxTokens, Usage: Usage{InputTokens: 11, OutputTokens: 5}, Native: native})
+	r, err := f.Chat(context.Background(), nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, StopMaxTokens, r.StopReason)
+	require.Equal(t, Usage{InputTokens: 11, OutputTokens: 5}, r.Usage)
+	require.Equal(t, native, r.Native)
+}

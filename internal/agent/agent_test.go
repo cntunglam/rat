@@ -261,3 +261,76 @@ func TestRun_IterationCapStopsRunawayLoop(t *testing.T) {
 	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
 	assert.Equal(t, maxIterations, p.n)
 }
+
+func TestRun_MaxTokensTurnIsNotCompleted(t *testing.T) {
+	e := setup(t, 20)
+	ag := e.agent(llm.NewFake(llm.Response{Text: "cut", StopReason: llm.StopMaxTokens}), config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeTruncated, ag.Outcome())
+	assert.NotEqual(t, OutcomeCompleted, ag.Outcome())
+}
+
+func TestRun_RefusalTurnIsNotCompleted(t *testing.T) {
+	e := setup(t, 20)
+	ag := e.agent(llm.NewFake(llm.Response{Text: "no", StopReason: llm.StopRefusal}), config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeRefused, ag.Outcome())
+}
+
+type limitProvider struct{ inner *llm.FakeProvider }
+
+func (l *limitProvider) Chat(ctx context.Context, m []llm.Message, t []llm.ToolDef) (llm.Response, error) {
+	r, err := l.inner.Chat(ctx, m, t)
+	if err != nil {
+		return llm.Response{}, llm.ErrProviderLimit
+	}
+	return r, nil
+}
+
+func TestRun_ProviderLimitErrorIsCleanOutcome(t *testing.T) {
+	e := setup(t, 20)
+	p := &limitProvider{llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{compareCall(e)}},
+		llm.Response{ToolCalls: []llm.ToolCall{recordCall(e)}},
+	)}
+	ag := e.agent(p, config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeProviderLimit, ag.Outcome())
+	assert.Len(t, e.store.List(), 1)
+}
+
+func TestRun_AccumulatesRealUsageAgainstMaxTokens(t *testing.T) {
+	e := setup(t, 20)
+	// Tiny text (chars/4 would be ~1) but large reported usage must trip the budget.
+	p := llm.NewFake(
+		llm.Response{Text: "a", ToolCalls: []llm.ToolCall{call("1", "recon", nil)}, Usage: llm.Usage{InputTokens: 300, OutputTokens: 100}},
+		llm.Response{Text: "b", ToolCalls: []llm.ToolCall{call("2", "recon", nil)}, Usage: llm.Usage{InputTokens: 300, OutputTokens: 100}},
+		llm.Response{Text: "c"},
+	)
+	ag := e.agent(p, config.Budgets{MaxTokens: 500})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeTokenBudget, ag.Outcome())
+	assert.Len(t, p.Calls, 2)
+}
+
+func TestRun_AppendsAssistantToolCallsAndNativeToHistory(t *testing.T) {
+	e := setup(t, 20)
+	native := map[string]string{"raw": "turn"}
+	tc := call("1", "recon", nil)
+	p := llm.NewFake(
+		llm.Response{Text: "using tool", ToolCalls: []llm.ToolCall{tc}, Native: native},
+		llm.Response{},
+	)
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Len(t, p.Calls, 2)
+	var asst *llm.Message
+	for i, m := range p.Calls[1].Msgs {
+		if m.Role == "assistant" {
+			asst = &p.Calls[1].Msgs[i]
+		}
+	}
+	require.NotNil(t, asst)
+	require.Len(t, asst.ToolCalls, 1)
+	assert.Equal(t, "recon", asst.ToolCalls[0].Name)
+	assert.Equal(t, native, asst.Native)
+}

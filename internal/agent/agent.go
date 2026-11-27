@@ -27,6 +27,9 @@ const (
 	OutcomeTokenBudget   = "stopped: token budget exhausted"
 	OutcomeDuration      = "stopped: duration/context limit reached"
 	OutcomeIterationCap  = "stopped: iteration cap reached"
+	OutcomeTruncated     = "stopped: model output truncated (max tokens)"
+	OutcomeRefused       = "stopped: model refused"
+	OutcomeProviderLimit = "stopped: provider limit reached"
 )
 
 // Agent drives the model against the target within budgets.
@@ -92,16 +95,37 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.outcome = OutcomeDuration
 				return nil
 			}
+			if errors.Is(err, llm.ErrProviderLimit) {
+				a.outcome = OutcomeProviderLimit
+				return nil
+			}
 			return fmt.Errorf("llm chat: %w", err)
 		}
-		tokens += estimateTokens(resp.Text)
+		// Prefer provider-reported usage; fall back to chars/4 when absent.
+		realUsage := resp.Usage.InputTokens+resp.Usage.OutputTokens > 0
+		if realUsage {
+			tokens += resp.Usage.InputTokens + resp.Usage.OutputTokens
+		} else {
+			tokens += estimateTokens(resp.Text)
+		}
 		if len(resp.ToolCalls) == 0 {
-			a.outcome = OutcomeCompleted
+			switch resp.StopReason {
+			case "", llm.StopEndTurn:
+				a.outcome = OutcomeCompleted
+			case llm.StopMaxTokens:
+				a.outcome = OutcomeTruncated
+			case llm.StopRefusal:
+				a.outcome = OutcomeRefused
+			default:
+				a.outcome = OutcomeProviderLimit
+			}
 			return nil
 		}
-		msgs = append(msgs, llm.Message{Role: "assistant", Text: resp.Text})
+		msgs = append(msgs, llm.Message{Role: "assistant", Text: resp.Text, ToolCalls: resp.ToolCalls, Native: resp.Native})
 		for _, tc := range resp.ToolCalls {
-			tokens += estimateTokens(string(tc.Args))
+			if !realUsage {
+				tokens += estimateTokens(string(tc.Args))
+			}
 			out, err := a.dispatch(tc)
 			if err != nil {
 				if isBudget(err) {
@@ -117,7 +141,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			// Secondary net over error strings, Notes and URLs; evidence and
 			// recon secrets are already redacted structurally in dispatch.
 			out = llm.Redact(out)
-			tokens += estimateTokens(out)
+			if !realUsage {
+				tokens += estimateTokens(out)
+			}
 			msgs = append(msgs, llm.Message{Role: "tool", Text: out, ToolCallID: tc.ID})
 		}
 		if ctx.Err() != nil {
