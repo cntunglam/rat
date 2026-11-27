@@ -22,3 +22,13 @@ func TestLoad_RejectsMissingScope(t *testing.T) {
 	_, err := Load("testdata/no_scope.yaml")
 	require.ErrorContains(t, err, "in_scope")
 }
+
+func TestLoad_RejectsMissingAuthorizationAck(t *testing.T) {
+	_, err := Load("testdata/no_ack.yaml")
+	require.ErrorContains(t, err, "authorization_ack")
+}
+
+func TestLoad_RejectsUnknownKey(t *testing.T) {
+	_, err := Load("testdata/unknown_key.yaml")
+	require.Error(t, err)
+}

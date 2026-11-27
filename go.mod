@@ -1,6 +1,6 @@
 module github.com/lamcao/aipentest
 
-go 1.27.4
+go 1.23
 
 require (
 	github.com/stretchr/testify v1.12.1

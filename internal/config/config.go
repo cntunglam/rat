@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -68,7 +69,9 @@ func Load(path string) (*Engagement, error) {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
 	var e Engagement
-	if err := yaml.Unmarshal(data, &e); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&e); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
 	if err := e.validate(); err != nil {
