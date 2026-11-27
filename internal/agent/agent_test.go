@@ -104,7 +104,7 @@ func TestRun_TerminatesOnRequestBudgetAndKeepsPartialFindings(t *testing.T) {
 func TestRun_TerminatesOnTokenBudget(t *testing.T) {
 	e := setup(t, 20)
 	p := llm.NewFake(llm.Response{Text: strings.Repeat("x", 400), ToolCalls: []llm.ToolCall{call("1", "recon", nil)}})
-	require.NoError(t, e.agent(p, config.Budgets{MaxTokens: 120}).Run(context.Background()))
+	require.NoError(t, e.agent(p, config.Budgets{MaxTokens: 200}).Run(context.Background()))
 	assert.Len(t, p.Calls, 1)
 }
 
@@ -254,7 +254,8 @@ type alwaysTool struct{ n int }
 
 func (a *alwaysTool) Chat(ctx context.Context, _ []llm.Message, _ []llm.ToolDef) (llm.Response, error) {
 	a.n++
-	return llm.Response{ToolCalls: []llm.ToolCall{call("r", "recon", nil)}}, nil
+	// Vary args each turn so stall detection (identical-call streak) is not tripped.
+	return llm.Response{ToolCalls: []llm.ToolCall{call("r", "recon", map[string]int{"n": a.n})}}, nil
 }
 
 func TestRun_IterationCapStopsRunawayLoop(t *testing.T) {
@@ -329,7 +330,7 @@ func TestRun_AccumulatesRealUsageAgainstMaxTokens(t *testing.T) {
 		llm.Response{Text: "b", ToolCalls: []llm.ToolCall{call("2", "recon", nil)}, Usage: llm.Usage{InputTokens: 300, OutputTokens: 100}},
 		llm.Response{Text: "c"},
 	)
-	ag := e.agent(p, config.Budgets{MaxTokens: 500})
+	ag := e.agent(p, config.Budgets{MaxTokens: 800})
 	require.NoError(t, ag.Run(context.Background()))
 	assert.Equal(t, OutcomeTokenBudget, ag.Outcome())
 	assert.Len(t, p.Calls, 2)
@@ -578,4 +579,73 @@ func TestRun_ExternalToolsSkipGracefullyWhenAbsent(t *testing.T) {
 	}
 	assert.Equal(t, 2, n)
 	assert.Equal(t, OutcomeCompleted, ag.Outcome())
+}
+
+// scriptProvider returns gen(turn) each turn and records the messages seen.
+type scriptProvider struct {
+	gen   func(n int) llm.Response
+	n     int
+	calls [][]llm.Message
+}
+
+func (s *scriptProvider) Chat(_ context.Context, msgs []llm.Message, _ []llm.ToolDef) (llm.Response, error) {
+	s.n++
+	s.calls = append(s.calls, append([]llm.Message(nil), msgs...))
+	return s.gen(s.n), nil
+}
+
+func TestRun_StopsOnIdenticalCallFlail(t *testing.T) {
+	e := setup(t, 20)
+	p := &scriptProvider{gen: func(int) llm.Response {
+		return llm.Response{ToolCalls: []llm.ToolCall{call("1", "compare_access", map[string]string{"owner_id": "alice", "other_id": "bob", "url": "http://out-of-scope.invalid/x"})}}
+	}}
+	ag := e.agent(p, config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeStalled, ag.Outcome())
+	assert.LessOrEqual(t, p.n, stallStopThreshold+2)
+}
+
+func TestRun_StopsOnUnproductiveErrorStreak(t *testing.T) {
+	e := setup(t, 20)
+	p := &scriptProvider{gen: func(n int) llm.Response {
+		return llm.Response{ToolCalls: []llm.ToolCall{call("x", "bogus_tool", map[string]int{"n": n})}}
+	}}
+	ag := e.agent(p, config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeStalled, ag.Outcome())
+	assert.LessOrEqual(t, p.n, stallStopThreshold+2)
+}
+
+func TestRun_SteeringNudgeInjectedOnce(t *testing.T) {
+	e := setup(t, 20)
+	p := &scriptProvider{gen: func(n int) llm.Response {
+		return llm.Response{ToolCalls: []llm.ToolCall{call("x", "bogus_tool", map[string]int{"n": n})}}
+	}}
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Greater(t, p.n, stallNudgeThreshold+1)
+	count := 0
+	for _, m := range p.calls[len(p.calls)-1] {
+		if m.Role == "user" && m.Text == stallNudgeMessage {
+			count++
+		}
+	}
+	assert.Equal(t, 1, count)
+	// Not yet present before the threshold.
+	for _, m := range p.calls[stallNudgeThreshold-1] {
+		assert.NotEqual(t, stallNudgeMessage, m.Text)
+	}
+}
+
+func TestRun_VariedProductiveWorkNotStalled(t *testing.T) {
+	e := setup(t, 50)
+	resps := []llm.Response{}
+	for i := 0; i < 12; i++ {
+		resps = append(resps, llm.Response{ToolCalls: []llm.ToolCall{call("c", "http_request", map[string]string{"account_id": "alice", "method": "GET", "url": e.srv.URL + "/orders/" + string(rune('a'+i))})}})
+	}
+	resps = append(resps, llm.Response{ToolCalls: []llm.ToolCall{compareCall(e)}},
+		llm.Response{ToolCalls: []llm.ToolCall{recordCall(e)}}, llm.Response{Text: "done"})
+	ag := e.agent(llm.NewFake(resps...), config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeCompleted, ag.Outcome())
+	assert.Len(t, e.store.List(), 1)
 }

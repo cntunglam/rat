@@ -15,7 +15,18 @@ import (
 	"github.com/lamcao/aipentest/internal/toolexec"
 )
 
-const systemPrompt = "You are an authorized security tester. Use the tools to find and verify broken access control and exposed secrets, then record verified findings with record_finding. Stop when done."
+const systemPrompt = "You are an authorized security tester assessing only the in-scope target. " +
+	"Tools: recon, http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, scan_frontend_secrets, run_nuclei, scan_source_secrets, record_finding. " +
+	"Method: call recon first to learn the attack surface; then test endpoints with the specific check tools; call record_finding only for issues you have verified. " +
+	"Use the exact in-scope URLs and hosts that recon returns and never invent or guess out-of-scope hosts. " +
+	"The absence of a signal is not proof that something is secure. Stop when there is nothing left to test."
+
+// Stall detection thresholds: consecutive identical or failing tool calls.
+const (
+	stallNudgeThreshold = 10
+	stallStopThreshold  = 25
+	stallNudgeMessage   = "Recent tool calls are repeating or failing without result. Re-check that your URLs match the in-scope hosts from recon and change your approach; stop if there is nothing left to test."
+)
 
 // maxIterations is a hard cap on model turns, independent of all budgets.
 // recon and record_finding consume no engine request budget, so without this
@@ -33,6 +44,7 @@ const (
 	OutcomeRefused       = "stopped: model refused"
 	OutcomeProviderLimit = "stopped: provider limit reached"
 	OutcomeProviderError = "stopped: provider error"
+	OutcomeStalled       = "stopped: model stalled (unproductive repetition)"
 )
 
 // Agent drives the model against the target within budgets.
@@ -96,6 +108,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	for _, m := range msgs {
 		tokens += estimateTokens(m.Text)
 	}
+	var (
+		dupStreak          int
+		unproductiveStreak int
+		prevCall           string
+		nudged             bool
+	)
 	for iter := 0; iter < maxIterations; iter++ {
 		if a.budgets.MaxTokens > 0 && tokens > a.budgets.MaxTokens {
 			a.outcome = OutcomeTokenBudget
@@ -141,8 +159,17 @@ func (a *Agent) Run(ctx context.Context) error {
 			if !realUsage {
 				tokens += estimateTokens(string(tc.Args))
 			}
+			key := tc.Name + "\x00" + string(tc.Args)
+			if key == prevCall {
+				dupStreak++
+			} else {
+				dupStreak = 1
+			}
+			prevCall = key
 			out, err := a.dispatch(ctx, tc)
-			if err != nil {
+			if err == nil {
+				unproductiveStreak = 0
+			} else {
 				if isBudget(err) {
 					a.outcome = OutcomeRequestBudget
 					return nil
@@ -152,6 +179,7 @@ func (a *Agent) Run(ctx context.Context) error {
 					return nil
 				}
 				out = "error: " + err.Error()
+				unproductiveStreak++
 			}
 			// Secondary net over error strings, Notes and URLs; evidence and
 			// recon secrets are already redacted structurally in dispatch.
@@ -160,6 +188,14 @@ func (a *Agent) Run(ctx context.Context) error {
 				tokens += estimateTokens(out)
 			}
 			msgs = append(msgs, llm.Message{Role: "tool", Text: out, ToolCallID: tc.ID})
+			if dupStreak >= stallStopThreshold || unproductiveStreak >= stallStopThreshold {
+				a.outcome = OutcomeStalled
+				return nil
+			}
+		}
+		if !nudged && (dupStreak >= stallNudgeThreshold || unproductiveStreak >= stallNudgeThreshold) {
+			nudged = true
+			msgs = append(msgs, llm.Message{Role: "user", Text: stallNudgeMessage})
 		}
 		if ctx.Err() != nil {
 			a.outcome = OutcomeDuration
