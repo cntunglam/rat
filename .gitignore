@@ -1,0 +1,6 @@
+# Go
+/bin/
+*.exe
+
+# SDD workspace (git-ignored scratch)
+/.superpowers/
