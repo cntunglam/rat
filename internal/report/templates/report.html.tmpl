@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Security Assessment Report</title>
+<style>
+body{font-family:sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}
+pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>Security Assessment Report</h1>
+<section id="executive-summary">
+<h2>Executive Summary</h2>
+{{range .}}<h3>{{.ID}}: {{.Title}}</h3>
+<ul>
+<li><strong>Severity:</strong> {{.Severity}}</li>
+<li><strong>Why it matters:</strong> {{.Consequence}}</li>
+</ul>
+{{else}}<p>No findings were recorded.</p>
+{{end}}</section>
+<section id="technical-report">
+<h2>Technical Report</h2>
+{{range .}}<h3>{{.ID}}: {{.Title}}</h3>
+<ul>
+<li><strong>Class:</strong> {{.Class}}</li>
+<li><strong>Severity:</strong> {{.Severity}}</li>
+<li><strong>Endpoint:</strong> {{.Endpoint}}</li>
+<li><strong>Remediation:</strong> {{.Remediation}}</li>
+</ul>
+{{range $i, $e := .Evidence}}<h4>Evidence {{inc $i}}</h4>
+{{if $e.Note}}<p>{{$e.Note}}</p>
+{{end}}<p>Request: <code>{{$e.Request.Method}} {{$e.Request.URL}}</code></p>
+<pre>{{$e.Request.Body}}</pre>
+<p>Response: status {{$e.Response.Status}}</p>
+<pre>{{$e.Response.Body}}</pre>
+{{end}}{{end}}</section>
+</body>
+</html>

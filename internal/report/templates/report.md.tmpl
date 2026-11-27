@@ -1,0 +1,33 @@
+# Security Assessment Report
+
+## Executive Summary
+
+{{if .}}{{range .}}### {{.ID}}: {{.Title}}
+
+- **Severity:** {{.Severity}}
+- **Why it matters:** {{.Consequence}}
+
+{{end}}{{else}}No findings were recorded.
+
+{{end}}## Technical Report
+
+{{range .}}### {{.ID}}: {{.Title}}
+
+- **Class:** {{.Class}}
+- **Severity:** {{.Severity}}
+- **Endpoint:** {{.Endpoint}}
+- **Remediation:** {{.Remediation}}
+
+{{range $i, $e := .Evidence}}#### Evidence {{inc $i}}
+{{if $e.Note}}
+{{$e.Note}}
+{{end}}
+Request: `{{$e.Request.Method}} {{$e.Request.URL}}`
+
+{{fence $e.Request.Body}}
+
+Response: status {{$e.Response.Status}}
+
+{{fence $e.Response.Body}}
+
+{{end}}{{end}}
