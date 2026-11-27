@@ -15,23 +15,53 @@ import (
 // OpenAIProvider is a Provider backed by an OpenAI-compatible chat-completions
 // endpoint (OpenAI itself, or a local/self-hosted server via baseURL).
 type OpenAIProvider struct {
-	client openai.Client
-	model  string
+	client    openai.Client
+	model     string
+	maxTokens int64
+	// legacyMaxTokens selects the request field for maxTokens: local/compatible
+	// servers want "max_tokens", while current OpenAI cloud models require
+	// "max_completion_tokens" (they reject "max_tokens").
+	legacyMaxTokens bool
 }
 
-// NewOpenAI builds a provider. apiKey may be empty for local servers; baseURL is
-// applied when set (the factory requires it for local use).
-func NewOpenAI(apiKey, model, baseURL string) *OpenAIProvider {
+// NewOpenAI builds a cloud OpenAI provider. apiKey may be empty for local
+// servers; baseURL is applied when set. maxTokens > 0 is sent as
+// max_completion_tokens; otherwise the field is left unset (server default).
+func NewOpenAI(apiKey, model, baseURL string, maxTokens int) *OpenAIProvider {
 	opts := []option.RequestOption{option.WithAPIKey(apiKey)}
 	if baseURL != "" {
 		opts = append(opts, option.WithBaseURL(baseURL))
 	}
-	return &OpenAIProvider{client: openai.NewClient(opts...), model: model}
+	return &OpenAIProvider{client: openai.NewClient(opts...), model: model, maxTokens: int64(maxTokens)}
+}
+
+// NewOpenAICompatible builds a provider for a local/self-hosted OpenAI-compatible
+// endpoint. It strips the cloud-identifying OpenAI-Organization / OpenAI-Project
+// headers (which the SDK would otherwise pick up from the ambient environment)
+// so they never ride to an NDA-scoped local endpoint, and sends maxTokens > 0 as
+// the legacy max_tokens field that such servers understand.
+func NewOpenAICompatible(apiKey, model, baseURL string, maxTokens int) *OpenAIProvider {
+	opts := []option.RequestOption{
+		option.WithAPIKey(apiKey),
+		option.WithHeaderDel("OpenAI-Organization"),
+		option.WithHeaderDel("OpenAI-Project"),
+	}
+	if baseURL != "" {
+		opts = append(opts, option.WithBaseURL(baseURL))
+	}
+	return &OpenAIProvider{client: openai.NewClient(opts...), model: model, maxTokens: int64(maxTokens), legacyMaxTokens: true}
 }
 
 // Chat implements Provider.
 func (p *OpenAIProvider) Chat(ctx context.Context, msgs []Message, tools []ToolDef) (Response, error) {
 	params := openai.ChatCompletionNewParams{Model: openai.ChatModel(p.model)}
+	if p.maxTokens > 0 {
+		if p.legacyMaxTokens {
+			params.MaxTokens = openai.Int(p.maxTokens)
+		} else {
+			params.MaxCompletionTokens = openai.Int(p.maxTokens)
+		}
+	}
 	for _, m := range msgs {
 		switch m.Role {
 		case "system":

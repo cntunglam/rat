@@ -3,11 +3,35 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// capServer records the headers and body of the last request it received, so
+// wire-level guarantees (auth/identity headers, request fields) can be asserted.
+type capServer struct {
+	hdr  http.Header
+	body string
+}
+
+func newCapServer(t *testing.T, resp string) (*httptest.Server, *capServer) {
+	t.Helper()
+	cap := &capServer{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.hdr = r.Header.Clone()
+		cap.body = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(resp))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, cap
+}
 
 func chatJSON(message, finish string) string {
 	return `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,` +
@@ -20,7 +44,7 @@ const oaToolMsg = `{"role":"assistant","content":null,"tool_calls":[{"id":"call_
 
 func TestOpenAI_ParsesTextTurn(t *testing.T) {
 	srv := mockServer(t, nil, 200, chatJSON(`{"role":"assistant","content":"hello"}`, "stop"))
-	r, err := NewOpenAI("test-key", "some-model", srv.URL).Chat(context.Background(), userHi, nil)
+	r, err := NewOpenAI("test-key", "some-model", srv.URL, 0).Chat(context.Background(), userHi, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "hello", r.Text)
 	assert.Equal(t, StopEndTurn, r.StopReason)
@@ -31,7 +55,7 @@ func TestOpenAI_ParsesTextTurn(t *testing.T) {
 func TestOpenAI_ParsesToolCallTurn(t *testing.T) {
 	srv := mockServer(t, nil, 200, chatJSON(oaToolMsg, "tool_calls"))
 	tools := []ToolDef{{Name: "scan", Description: "d", Schema: []byte(`{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}`)}}
-	r, err := NewOpenAI("test-key", "some-model", srv.URL).Chat(context.Background(), userHi, tools)
+	r, err := NewOpenAI("test-key", "some-model", srv.URL, 0).Chat(context.Background(), userHi, tools)
 	require.NoError(t, err)
 	require.Len(t, r.ToolCalls, 1)
 	assert.Equal(t, "call_1", r.ToolCalls[0].ID)
@@ -42,7 +66,7 @@ func TestOpenAI_ParsesToolCallTurn(t *testing.T) {
 
 func TestOpenAI_MapsLengthFinishToMaxTokens(t *testing.T) {
 	srv := mockServer(t, nil, 200, chatJSON(`{"role":"assistant","content":"cut"}`, "length"))
-	r, err := NewOpenAI("test-key", "m", srv.URL).Chat(context.Background(), userHi, nil)
+	r, err := NewOpenAI("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
 	require.NoError(t, err)
 	assert.Equal(t, StopMaxTokens, r.StopReason)
 }
@@ -50,7 +74,7 @@ func TestOpenAI_MapsLengthFinishToMaxTokens(t *testing.T) {
 func TestOpenAI_ReplayReconstructsHistory(t *testing.T) {
 	var bodies []string
 	srv := mockServer(t, &bodies, 200, chatJSON(oaToolMsg, "tool_calls"))
-	p := NewOpenAI("test-key", "some-model", srv.URL)
+	p := NewOpenAI("test-key", "some-model", srv.URL, 0)
 	tools := []ToolDef{{Name: "scan", Description: "d", Schema: []byte(`{"type":"object","properties":{"host":{"type":"string"}}}`)}}
 	hist := []Message{{Role: "system", Text: "be careful"}, {Role: "user", Text: "go"}}
 	r, err := p.Chat(context.Background(), hist, tools)
@@ -108,7 +132,7 @@ func TestOpenAI_ReplayFallbackWithoutNative(t *testing.T) {
 	hist := []Message{{Role: "user", Text: "go"},
 		{Role: "assistant", Text: "calling", ToolCalls: []ToolCall{{ID: "c9", Name: "scan", Args: []byte(`{"host":"y"}`)}}},
 		{Role: "tool", ToolCallID: "c9", Text: "r"}}
-	_, err := NewOpenAI("test-key", "m", srv.URL).Chat(context.Background(), hist, nil)
+	_, err := NewOpenAI("test-key", "m", srv.URL, 0).Chat(context.Background(), hist, nil)
 	require.NoError(t, err)
 	assert.Contains(t, bodies[0], `"tool_calls"`)
 	assert.Contains(t, bodies[0], `"c9"`)
@@ -116,14 +140,78 @@ func TestOpenAI_ReplayFallbackWithoutNative(t *testing.T) {
 
 func TestOpenAI_ContextLengthMapsToProviderLimit(t *testing.T) {
 	srv := mockServer(t, nil, 400, `{"error":{"message":"maximum context length exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}`)
-	_, err := NewOpenAI("test-key", "m", srv.URL).Chat(context.Background(), userHi, nil)
+	_, err := NewOpenAI("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrProviderLimit)
 }
 
 func TestOpenAI_ErrorDoesNotLeakKey(t *testing.T) {
 	srv := mockServer(t, nil, 400, `{"error":{"message":"bad request","type":"invalid_request_error"}}`)
-	_, err := NewOpenAI("test-key", "m", srv.URL).Chat(context.Background(), userHi, nil)
+	_, err := NewOpenAI("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "test-key")
+}
+
+// TestOpenAI_EmptyKeyDoesNotSendAmbientCloudKey proves I3: the NDA headline
+// guarantee. With OPENAI_API_KEY set in the ambient environment, constructing a
+// provider with an empty apiKey against a local base URL must NOT let that
+// ambient cloud key ride to the local endpoint. This pins the SDK option
+// ordering (our explicit WithAPIKey("") overrides the env default) so a future
+// SDK bump cannot silently break fail-closed behavior.
+func TestOpenAI_EmptyKeyDoesNotSendAmbientCloudKey(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "ambient-cloud-key")
+	srv, cap := newCapServer(t, chatJSON(`{"role":"assistant","content":"ok"}`, "stop"))
+	_, err := NewOpenAI("", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	auth := cap.hdr.Get("Authorization")
+	assert.NotContains(t, auth, "ambient-cloud-key", "ambient cloud key rode to the local endpoint")
+	// WithAPIKey("") sets the header to "Bearer " (empty key); HTTP transport may
+	// trim the trailing space. Any of these forms carries no credential.
+	assert.Contains(t, []string{"", "Bearer", "Bearer "}, auth, "Authorization must carry no credential, got %q", auth)
+}
+
+// TestOpenAICompatible_SuppressesCloudIdentityHeaders proves M5: the local
+// openai-compatible provider strips the cloud-identifying OpenAI-Organization /
+// OpenAI-Project headers the SDK picks up from the ambient environment, while
+// the plain cloud NewOpenAI leaves them intact.
+func TestOpenAICompatible_SuppressesCloudIdentityHeaders(t *testing.T) {
+	t.Setenv("OPENAI_ORG_ID", "org-secret")
+	t.Setenv("OPENAI_PROJECT_ID", "proj-secret")
+
+	srv, cap := newCapServer(t, chatJSON(`{"role":"assistant","content":"ok"}`, "stop"))
+	_, err := NewOpenAICompatible("", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.Empty(t, cap.hdr.Get("OpenAI-Organization"), "org header leaked to local endpoint")
+	assert.Empty(t, cap.hdr.Get("OpenAI-Project"), "project header leaked to local endpoint")
+
+	// Control: the cloud constructor must still forward ambient identity headers.
+	srv2, cap2 := newCapServer(t, chatJSON(`{"role":"assistant","content":"ok"}`, "stop"))
+	_, err = NewOpenAI("k", "m", srv2.URL, 0).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "org-secret", cap2.hdr.Get("OpenAI-Organization"))
+	assert.Equal(t, "proj-secret", cap2.hdr.Get("OpenAI-Project"))
+}
+
+// TestOpenAI_MaxTokensReachesRequest proves I2 for OpenAI: a configured
+// maxTokens reaches the request body. Cloud sends max_completion_tokens; the
+// local compatible provider sends the legacy max_tokens field.
+func TestOpenAI_MaxTokensReachesRequest(t *testing.T) {
+	srv, cap := newCapServer(t, chatJSON(`{"role":"assistant","content":"ok"}`, "stop"))
+	_, err := NewOpenAI("k", "m", srv.URL, 4096).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.Contains(t, cap.body, `"max_completion_tokens":4096`)
+	assert.NotContains(t, cap.body, `"max_tokens"`)
+
+	srv2, cap2 := newCapServer(t, chatJSON(`{"role":"assistant","content":"ok"}`, "stop"))
+	_, err = NewOpenAICompatible("", "m", srv2.URL, 2048).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.Contains(t, cap2.body, `"max_tokens":2048`)
+	assert.NotContains(t, cap2.body, `"max_completion_tokens"`)
+
+	// Unset (0) leaves both fields off, deferring to the server default.
+	srv3, cap3 := newCapServer(t, chatJSON(`{"role":"assistant","content":"ok"}`, "stop"))
+	_, err = NewOpenAICompatible("", "m", srv3.URL, 0).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, cap3.body, `"max_tokens"`)
+	assert.NotContains(t, cap3.body, `"max_completion_tokens"`)
 }

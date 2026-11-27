@@ -23,8 +23,10 @@ type AnthropicProvider struct {
 	maxTokens int64
 }
 
-// NewAnthropic builds a provider. baseURL is optional (used by tests).
-func NewAnthropic(apiKey, model, baseURL string) *AnthropicProvider {
+// NewAnthropic builds a provider. baseURL is optional (used by tests and to
+// point Anthropic at a proxy). maxTokens <= 0 falls back to the built-in
+// default, so callers may pass an unset config value through unchanged.
+func NewAnthropic(apiKey, model, baseURL string, maxTokens int) *AnthropicProvider {
 	opts := []option.RequestOption{option.WithAPIKey(apiKey)}
 	if baseURL != "" {
 		opts = append(opts, option.WithBaseURL(baseURL))
@@ -32,10 +34,14 @@ func NewAnthropic(apiKey, model, baseURL string) *AnthropicProvider {
 	if model == "" {
 		model = defaultAnthropicModel
 	}
+	mt := int64(maxTokens)
+	if mt <= 0 {
+		mt = defaultAnthropicMaxTokens
+	}
 	return &AnthropicProvider{
 		client:    anthropic.NewClient(opts...),
 		model:     model,
-		maxTokens: defaultAnthropicMaxTokens,
+		maxTokens: mt,
 	}
 }
 
@@ -47,15 +53,34 @@ func (p *AnthropicProvider) Chat(ctx context.Context, msgs []Message, tools []To
 		MaxTokens: p.maxTokens,
 		Thinking:  anthropic.ThinkingConfigParamUnion{OfAdaptive: &adaptive},
 	}
+	// lastToolResultIdx tracks the index of the most recently appended
+	// user message that carries tool_result blocks, so parallel tool_results
+	// answering the same assistant turn coalesce into ONE user message (the
+	// Messages API expects all tool_results for a turn in a single user turn)
+	// rather than several consecutive user messages.
+	lastToolResultIdx := -1
 	for _, m := range msgs {
+		if m.Role != "tool" {
+			lastToolResultIdx = -1
+		}
 		switch m.Role {
 		case "system":
 			params.System = append(params.System, anthropic.TextBlockParam{Text: m.Text})
 		case "user":
 			params.Messages = append(params.Messages, anthropic.NewUserMessage(anthropic.NewTextBlock(m.Text)))
 		case "tool":
-			params.Messages = append(params.Messages,
-				anthropic.NewUserMessage(anthropic.NewToolResultBlock(m.ToolCallID, m.Text, false)))
+			// A failed tool run is surfaced to the model as text prefixed
+			// "error: " (the agent's convention); flag it as is_error so the
+			// model sees the result as an error, not ordinary output.
+			isErr := strings.HasPrefix(m.Text, "error: ")
+			block := anthropic.NewToolResultBlock(m.ToolCallID, m.Text, isErr)
+			if lastToolResultIdx >= 0 {
+				u := params.Messages[lastToolResultIdx].OfUser
+				u.Content = append(u.Content, block)
+			} else {
+				params.Messages = append(params.Messages, anthropic.NewUserMessage(block))
+				lastToolResultIdx = len(params.Messages) - 1
+			}
 		case "assistant":
 			if mp, ok := m.Native.(anthropic.MessageParam); ok {
 				params.Messages = append(params.Messages, mp)
@@ -176,5 +201,9 @@ func wrapAnthropicErr(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("anthropic: request aborted: %w", err)
 	}
-	return errors.New("anthropic: request failed")
+	// Non-API transport failures (connection refused, DNS, *url.Error) carry no
+	// API key, so wrapping the cause is leak-safe and preserves the reason the
+	// request failed. The typed API-error path above is built from status+message
+	// only and must stay that way.
+	return fmt.Errorf("anthropic: request failed: %w", err)
 }
