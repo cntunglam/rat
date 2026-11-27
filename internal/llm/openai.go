@@ -156,6 +156,15 @@ func wrapOpenAIErr(err error) error {
 				strings.Contains(low, "too long") || strings.Contains(low, "maximum context"))) {
 			return fmt.Errorf("%w: %s", ErrProviderLimit, msg)
 		}
+		// Rate-limit / quota exhaustion is a recoverable limit, not a hard failure,
+		// so the agent stops cleanly. Auth (401/403) and other validation 400s fall
+		// through to the generic hard error.
+		if apierr.StatusCode == 429 || apierr.Code == "rate_limit_exceeded" ||
+			apierr.Code == "insufficient_quota" ||
+			strings.Contains(low, "rate limit") || strings.Contains(low, "too many requests") ||
+			strings.Contains(low, "overloaded") || strings.Contains(low, "quota") {
+			return fmt.Errorf("%w: %s", ErrProviderLimit, msg)
+		}
 		return fmt.Errorf("openai: API error (status %d): %s", apierr.StatusCode, msg)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

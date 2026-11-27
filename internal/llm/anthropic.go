@@ -196,6 +196,14 @@ func wrapAnthropicErr(err error) error {
 			strings.Contains(low, "context window") || strings.Contains(low, "context length")) {
 			return fmt.Errorf("%w: %s", ErrProviderLimit, msg)
 		}
+		// Rate-limit (429) and overloaded (Anthropic's 529) are recoverable limits,
+		// not hard failures, so the agent stops cleanly rather than crashing. Auth
+		// (401/403) and other validation 400s fall through to the generic hard error.
+		if apierr.StatusCode == 429 || apierr.StatusCode == 529 ||
+			strings.Contains(low, "rate limit") || strings.Contains(low, "too many requests") ||
+			strings.Contains(low, "overloaded") || strings.Contains(low, "quota") {
+			return fmt.Errorf("%w: %s", ErrProviderLimit, msg)
+		}
 		return fmt.Errorf("anthropic: API error (status %d): %s", apierr.StatusCode, msg)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

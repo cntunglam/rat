@@ -152,6 +152,21 @@ func TestOpenAI_ErrorDoesNotLeakKey(t *testing.T) {
 	assert.NotContains(t, err.Error(), "test-key")
 }
 
+func TestOpenAI_RateLimit429MapsToProviderLimit(t *testing.T) {
+	srv := mockServer(t, nil, 429, `{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}`)
+	_, err := NewOpenAI("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.ErrorIs(t, err, ErrProviderLimit)
+	assert.NotContains(t, err.Error(), "test-key")
+}
+
+func TestOpenAI_AuthErrorStaysHardError(t *testing.T) {
+	srv := mockServer(t, nil, 401, `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`)
+	_, err := NewOpenAI("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrProviderLimit)
+	assert.NotContains(t, err.Error(), "test-key")
+}
+
 // TestOpenAI_EmptyKeyDoesNotSendAmbientCloudKey proves I3: the NDA headline
 // guarantee. With OPENAI_API_KEY set in the ambient environment, constructing a
 // provider with an empty apiKey against a local base URL must NOT let that

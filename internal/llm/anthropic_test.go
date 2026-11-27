@@ -225,3 +225,24 @@ func TestAnthropic_PromptTooLongIsProviderLimit(t *testing.T) {
 	require.ErrorIs(t, err, ErrProviderLimit)
 	assert.False(t, strings.Contains(err.Error(), "test-key"))
 }
+
+func TestChat_RateLimit429MapsToProviderLimit(t *testing.T) {
+	srv := mockServer(t, nil, 429, `{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}`)
+	_, err := NewAnthropic("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.ErrorIs(t, err, ErrProviderLimit)
+	assert.NotContains(t, err.Error(), "test-key")
+}
+
+func TestAnthropic_Overloaded529MapsToProviderLimit(t *testing.T) {
+	srv := mockServer(t, nil, 529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+	_, err := NewAnthropic("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.ErrorIs(t, err, ErrProviderLimit)
+}
+
+func TestChat_AuthErrorStaysHardError(t *testing.T) {
+	srv := mockServer(t, nil, 401, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`)
+	_, err := NewAnthropic("test-key", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrProviderLimit)
+	assert.NotContains(t, err.Error(), "test-key")
+}
