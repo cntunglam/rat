@@ -1,0 +1,184 @@
+// Package httpengine is the single gateway for all target-touching HTTP. It
+// holds per-account auth, enforces policy before sending, enforces a request
+// budget, refuses off-scope redirects, and captures raw evidence.
+package httpengine
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/policy"
+)
+
+var (
+	// ErrBlocked means policy denied the request; nothing was sent.
+	ErrBlocked = errors.New("request blocked by policy")
+	// ErrBudget means the request budget is exhausted; nothing was sent.
+	ErrBudget = errors.New("request budget exceeded")
+	// ErrAuthFailed means the response looks like an authentication/authorization
+	// failure (401/403 or redirect to a login path). Evidence is still returned.
+	ErrAuthFailed = errors.New("authentication failed")
+)
+
+const (
+	maxRedirects = 10
+	maxBodyBytes = 1 << 20
+)
+
+// Request is a target request to send.
+type Request struct {
+	Method, URL string
+	Headers     map[string]string
+	Body        string
+}
+
+// Engine sends policy-checked, budgeted requests and captures evidence.
+type Engine struct {
+	accounts map[string]config.Account
+	pol      *policy.Engine
+	max      int64
+	used     atomic.Int64
+	client   *http.Client
+}
+
+// New builds an Engine. maxRequests bounds total requests actually sent
+// (including followed redirect hops).
+func New(accounts []config.Account, pol *policy.Engine, maxRequests int) *Engine {
+	e := &Engine{accounts: map[string]config.Account{}, pol: pol, max: int64(maxRequests)}
+	for _, a := range accounts {
+		e.accounts[a.ID] = a
+	}
+	e.client = &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return http.ErrUseLastResponse
+			}
+			if d := e.pol.Check(req.Method, req.URL.String()); !d.Allowed {
+				return http.ErrUseLastResponse // return the redirect itself
+			}
+			if !e.reserve() {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	return e
+}
+
+// reserve atomically claims one unit of budget.
+func (e *Engine) reserve() bool {
+	for {
+		n := e.used.Load()
+		if n >= e.max {
+			return false
+		}
+		if e.used.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// Do sends req authenticated as the named account.
+func (e *Engine) Do(accountID string, req Request) (finding.Evidence, error) {
+	acct, ok := e.accounts[accountID]
+	if !ok {
+		return finding.Evidence{}, fmt.Errorf("unknown account %q", accountID)
+	}
+	return e.do(&acct, req)
+}
+
+// DoAnonymous sends req with no account auth.
+func (e *Engine) DoAnonymous(req Request) (finding.Evidence, error) {
+	return e.do(nil, req)
+}
+
+func (e *Engine) do(acct *config.Account, req Request) (finding.Evidence, error) {
+	method := strings.ToUpper(req.Method)
+	if method == "" {
+		method = http.MethodGet
+	}
+	if d := e.pol.Check(method, req.URL); !d.Allowed {
+		return finding.Evidence{}, fmt.Errorf("%w: %s", ErrBlocked, d.Reason)
+	}
+	hr, err := http.NewRequest(method, req.URL, strings.NewReader(req.Body))
+	if err != nil {
+		return finding.Evidence{}, err
+	}
+	for k, v := range req.Headers {
+		hr.Header.Set(k, v)
+	}
+	if acct != nil {
+		if acct.BearerToken != "" {
+			hr.Header.Set("Authorization", "Bearer "+acct.BearerToken)
+		}
+		for n, v := range acct.Cookies {
+			hr.AddCookie(&http.Cookie{Name: n, Value: v})
+		}
+	}
+	if !e.reserve() {
+		return finding.Evidence{}, ErrBudget
+	}
+
+	ev := finding.Evidence{Request: finding.CapturedRequest{
+		Method: method, URL: req.URL, Headers: flatten(hr.Header), Body: req.Body,
+	}}
+	resp, err := e.client.Do(hr)
+	if err != nil {
+		return ev, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	if err != nil {
+		return ev, err
+	}
+	ev.Response = finding.CapturedResponse{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(body)}
+	if final := resp.Request.URL.String(); final != req.URL {
+		ev.Note = "final URL after redirects: " + final
+	}
+	if looksLikeAuthFailure(resp) {
+		return ev, ErrAuthFailed
+	}
+	return ev, nil
+}
+
+func flatten(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		out[k] = strings.Join(v, ", ")
+	}
+	return out
+}
+
+func looksLikeAuthFailure(resp *http.Response) bool {
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		return true
+	}
+	if isLoginPath(resp.Request.URL.Path) { // followed redirect landed on login
+		return true
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if u, err := url.Parse(resp.Header.Get("Location")); err == nil && isLoginPath(u.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoginPath(p string) bool {
+	p = strings.ToLower(p)
+	for _, m := range []string{"/login", "/signin", "/sign-in"} {
+		if strings.Contains(p, m) {
+			return true
+		}
+	}
+	return false
+}

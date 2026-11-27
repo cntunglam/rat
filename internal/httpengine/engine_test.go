@@ -1,0 +1,150 @@
+package httpengine
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func polFor(t *testing.T, inScope ...string) *policy.Engine {
+	t.Helper()
+	return policy.New(config.Scope{InScope: inScope}, config.PolicyConfig{})
+}
+
+func hostOf(t *testing.T, raw string) string {
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	return u.Hostname()
+}
+
+func TestDo_CapturesRequestAndResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Test", "yes")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer srv.Close()
+	e := New([]config.Account{{ID: "a"}}, polFor(t, hostOf(t, srv.URL)), 10)
+	ev, err := e.Do("a", Request{Method: "POST", URL: srv.URL + "/x", Headers: map[string]string{"X-Req": "1"}, Body: "payload"})
+	require.NoError(t, err)
+	assert.Equal(t, "POST", ev.Request.Method)
+	assert.Equal(t, srv.URL+"/x", ev.Request.URL)
+	assert.Equal(t, "1", ev.Request.Headers["X-Req"])
+	assert.Equal(t, "payload", ev.Request.Body)
+	assert.Equal(t, 200, ev.Response.Status)
+	assert.Equal(t, "hello", ev.Response.Body)
+	assert.Equal(t, "yes", ev.Response.Headers["X-Test"])
+}
+
+func TestDo_AppliesAccountBearerToken(t *testing.T) {
+	var gotAuth, gotCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if c, err := r.Cookie("sid"); err == nil {
+			gotCookie = c.Value
+		}
+	}))
+	defer srv.Close()
+	e := New([]config.Account{{ID: "a", BearerToken: "tok", Cookies: map[string]string{"sid": "abc"}}}, polFor(t, hostOf(t, srv.URL)), 10)
+	ev, err := e.Do("a", Request{Method: "GET", URL: srv.URL})
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer tok", gotAuth)
+	assert.Equal(t, "abc", gotCookie)
+	assert.Equal(t, "Bearer tok", ev.Request.Headers["Authorization"])
+
+	gotAuth, gotCookie = "", ""
+	_, err = e.DoAnonymous(Request{Method: "GET", URL: srv.URL})
+	require.NoError(t, err)
+	assert.Empty(t, gotAuth)
+	assert.Empty(t, gotCookie)
+
+	_, err = e.Do("nobody", Request{Method: "GET", URL: srv.URL})
+	assert.Error(t, err)
+}
+
+func TestDo_BlocksOutOfScope(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&hits, 1) }))
+	defer srv.Close()
+	e := New([]config.Account{{ID: "a"}}, polFor(t, "only.example.com"), 10)
+	_, err := e.Do("a", Request{Method: "GET", URL: srv.URL})
+	assert.ErrorIs(t, err, ErrBlocked)
+	_, err = e.DoAnonymous(Request{Method: "GET", URL: srv.URL})
+	assert.ErrorIs(t, err, ErrBlocked)
+	assert.EqualValues(t, 0, atomic.LoadInt32(&hits))
+}
+
+func TestDo_DoesNotFollowOffScopeRedirect(t *testing.T) {
+	var offHits int32
+	off := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&offHits, 1) }))
+	defer off.Close()
+	// Same loopback host name for both servers, so scope on path instead.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, off.URL+"/secret", http.StatusFound)
+	}))
+	defer srv.Close()
+	// In scope: 127.0.0.1 but only path /start*; /secret is not in scope.
+	pol := polFor(t, hostOf(t, srv.URL)+"/start*")
+	e := New([]config.Account{{ID: "a"}}, pol, 10)
+	ev, err := e.Do("a", Request{Method: "GET", URL: srv.URL + "/start"})
+	require.NoError(t, err)
+	assert.Equal(t, 302, ev.Response.Status)
+	assert.Contains(t, ev.Response.Headers["Location"], "/secret")
+	assert.EqualValues(t, 0, atomic.LoadInt32(&offHits))
+}
+
+func TestDo_FollowsInScopeRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("final"))
+	}))
+	defer srv.Close()
+	e := New(nil, polFor(t, hostOf(t, srv.URL)), 10)
+	ev, err := e.DoAnonymous(Request{Method: "GET", URL: srv.URL + "/a"})
+	require.NoError(t, err)
+	assert.Equal(t, 200, ev.Response.Status)
+	assert.Equal(t, "final", ev.Response.Body)
+}
+
+func TestDo_EnforcesRequestBudget(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	e := New([]config.Account{{ID: "a"}}, polFor(t, hostOf(t, srv.URL)), 1)
+	_, err := e.Do("a", Request{Method: "GET", URL: srv.URL})
+	require.NoError(t, err)
+	_, err = e.Do("a", Request{Method: "GET", URL: srv.URL})
+	assert.ErrorIs(t, err, ErrBudget)
+}
+
+func TestDo_FlagsAuthFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/denied":
+			w.WriteHeader(401)
+		case "/forbidden":
+			w.WriteHeader(403)
+		case "/redir":
+			http.Redirect(w, r, "/login?next=/x", http.StatusFound)
+		case "/login":
+			_, _ = w.Write([]byte("login page"))
+		}
+	}))
+	defer srv.Close()
+	e := New(nil, polFor(t, hostOf(t, srv.URL)), 10)
+	for _, p := range []string{"/denied", "/forbidden", "/redir"} {
+		ev, err := e.DoAnonymous(Request{Method: "GET", URL: srv.URL + p})
+		assert.True(t, errors.Is(err, ErrAuthFailed), p)
+		assert.NotZero(t, ev.Response.Status, "evidence still returned for %s", p)
+	}
+}
