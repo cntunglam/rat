@@ -10,7 +10,9 @@ import (
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/lamcao/aipentest/internal/toolexec"
 )
 
 const systemPrompt = "You are an authorized security tester. Use the tools to find and verify broken access control and exposed secrets, then record verified findings with record_finding. Stop when done."
@@ -42,6 +44,11 @@ type Agent struct {
 	accounts []config.Account
 	budgets  config.Budgets
 
+	pol            *policy.Engine
+	targets        []string
+	sourceRepoPath string
+	runner         toolexec.Runner
+
 	candidates   []finding.Finding // raw findings returned by native checks
 	lastEvidence []finding.Evidence
 	outcome      string
@@ -57,8 +64,12 @@ func (a *Agent) Outcome() string {
 }
 
 // New builds an Agent.
-func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface recon.Surface, accounts []config.Account, budgets config.Budgets) *Agent {
-	return &Agent{p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets}
+func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface recon.Surface, accounts []config.Account, budgets config.Budgets, pol *policy.Engine, targets []string, sourceRepoPath string, runner toolexec.Runner) *Agent {
+	if runner == nil {
+		runner = toolexec.NewExecRunner()
+	}
+	return &Agent{p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets,
+		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner}
 }
 
 // estimateTokens is a rough chars/4 estimate; providers expose no usage.
@@ -130,7 +141,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			if !realUsage {
 				tokens += estimateTokens(string(tc.Args))
 			}
-			out, err := a.dispatch(tc)
+			out, err := a.dispatch(ctx, tc)
 			if err != nil {
 				if isBudget(err) {
 					a.outcome = OutcomeRequestBudget

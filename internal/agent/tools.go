@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,10 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "scan_frontend_secrets", Description: "Classify frontend secret candidates found during recon; records clearly-sensitive exposed secrets and returns the ambiguous ones for your triage.",
 			Schema: obj(`{"type":"object","properties":{}}`)},
+		{Name: "run_nuclei", Description: "Run the nuclei scanner against in-scope targets for known CVEs and misconfigurations (non-destructive).",
+			Schema: obj(`{"type":"object","properties":{}}`)},
+		{Name: "scan_source_secrets", Description: "Scan the configured source repository for committed secrets (gitleaks + trufflehog).",
+			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
 			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string"},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
@@ -42,7 +47,7 @@ func marshal(v any) (string, error) {
 
 // dispatch runs one tool call and returns the raw (unredacted) result text.
 // httpengine.ErrBudget is returned wrapped so the loop can stop cleanly.
-func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
+func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 	switch tc.Name {
 	case "recon":
 		// The provider never sees raw frontend secret values; a.surface stays raw.
@@ -136,6 +141,18 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 			masked = append(masked, maskedCandidate{Kind: c.Kind, SourceURL: stripURLQueryFragment(c.SourceURL), ValueMasked: "[REDACTED]"})
 		}
 		return marshal(map[string]any{"recorded": len(sensitive), "unknown": masked})
+	case "run_nuclei":
+		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets)
+		if err != nil {
+			return "", err
+		}
+		return a.recordToolFindings(fs, skipped, true)
+	case "scan_source_secrets":
+		fs, skipped, err := checks.ScanSourceSecrets(ctx, a.runner, a.sourceRepoPath)
+		if err != nil {
+			return "", err
+		}
+		return a.recordToolFindings(fs, skipped, false)
 	case "record_finding":
 		var f finding.Finding
 		if err := json.Unmarshal(tc.Args, &f); err != nil {
@@ -155,6 +172,30 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown tool %q", tc.Name)
 	}
+}
+
+// recordToolFindings stores deterministic external-tool findings as
+// native-verified and returns a compact summary for the provider. Only
+// title/severity/endpoint (and class when withClass) are sent; Evidence is
+// never included because it may hold a raw secret or fetched response data.
+func (a *Agent) recordToolFindings(fs []finding.Finding, skipped, withClass bool) (string, error) {
+	type item struct {
+		Title    string `json:"title"`
+		Severity string `json:"severity"`
+		Endpoint string `json:"endpoint"`
+		Class    string `json:"class,omitempty"`
+	}
+	items := make([]item, 0, len(fs))
+	for _, f := range fs {
+		f.Unverified = false
+		a.store.Add(f)
+		it := item{Title: f.Title, Severity: f.Severity, Endpoint: f.Endpoint}
+		if withClass {
+			it.Class = f.Class
+		}
+		items = append(items, it)
+	}
+	return marshal(map[string]any{"recorded": len(fs), "skipped": skipped, "findings": items})
 }
 
 func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {

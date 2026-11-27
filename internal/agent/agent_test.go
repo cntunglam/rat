@@ -16,6 +16,7 @@ import (
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/lamcao/aipentest/internal/toolexec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,7 +49,7 @@ func setup(t *testing.T, maxReq int) env {
 }
 
 func (e env) agent(p llm.Provider, b config.Budgets) *Agent {
-	return New(p, e.eng, e.store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, b)
+	return New(p, e.eng, e.store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, b, nil, nil, "", nil)
 }
 
 func call(id, name string, args any) llm.ToolCall {
@@ -164,7 +165,7 @@ func TestRun_ReconSecretValuesRedactedToProvider(t *testing.T) {
 		Endpoints:       []string{"/api/x"},
 		FrontendSecrets: []recon.SecretCandidate{{Value: awsKey, Kind: "aws_access_key", SourceURL: "http://t/app.js"}},
 	}
-	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{})
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
 		llm.Response{},
@@ -234,7 +235,7 @@ func TestRun_ErroredHTTPRequestDoesNotBecomeFindingEvidence(t *testing.T) {
 	accts := []config.Account{{ID: "alice", Role: "user", BearerToken: rawToken}, {ID: "bob", Role: "user", BearerToken: "bobtoken"}}
 	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
 	store := finding.NewStore()
-	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{})
+	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
 
 	res := srv.URL + "/secret"
 	p := llm.NewFake(
@@ -438,7 +439,7 @@ func TestRun_XSSMalformedArgsDoesNotCrash(t *testing.T) {
 }
 
 func scanSurfaceAgent(t *testing.T, e env, cands ...recon.SecretCandidate) (*Agent, *llm.FakeProvider) {
-	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{})
+	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "scan_frontend_secrets", nil)}},
 		llm.Response{},
@@ -506,4 +507,75 @@ func TestRun_ScanFrontendSecretsStripsQueryFromProviderURL(t *testing.T) {
 	assert.Contains(t, last, "http://t/b.js")
 	assert.NotContains(t, last, "LEAKME")
 	assert.NotContains(t, last, "frag")
+}
+
+func toolMessages(p *llm.FakeProvider) string {
+	var joined string
+	for _, c := range p.Calls {
+		for _, m := range c.Msgs {
+			if m.Role == "tool" {
+				joined += m.Text + "\n"
+			}
+		}
+	}
+	return joined
+}
+
+func extAgent(e env, r toolexec.Runner, pol *policy.Engine, targets []string, repo string, calls ...string) (*Agent, *llm.FakeProvider) {
+	var rs []llm.Response
+	for i, c := range calls {
+		rs = append(rs, llm.Response{ToolCalls: []llm.ToolCall{call(string(rune('1'+i)), c, nil)}})
+	}
+	rs = append(rs, llm.Response{Text: "done"})
+	p := llm.NewFake(rs...)
+	return New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, pol, targets, repo, r), p
+}
+
+func TestRun_RunNucleiRecordsFindings(t *testing.T) {
+	e := setup(t, 20)
+	out := `{"template-id":"CVE-2021-1234","info":{"name":"Some CVE","severity":"high","classification":{"cve-id":["CVE-2021-1234"]}},"matched-at":"http://a.test/vuln"}` + "\n"
+	r := &toolexec.FakeRunner{Avail: map[string]bool{"nuclei": true}, Stdout: map[string][]byte{"nuclei": []byte(out)}}
+	pol := policy.New(config.Scope{InScope: []string{"a.test"}}, config.PolicyConfig{})
+	ag, p := extAgent(e, r, pol, []string{"http://a.test"}, "", "run_nuclei")
+	require.NoError(t, ag.Run(context.Background()))
+	fs := e.store.List()
+	require.Len(t, fs, 1)
+	assert.Equal(t, "Some CVE", fs[0].Title)
+	assert.False(t, fs[0].Unverified)
+	msg := toolMessages(p)
+	assert.Contains(t, msg, `"recorded":1`)
+	assert.NotContains(t, msg, "template-id")
+}
+
+func TestRun_ScanSourceSecretsMasksValuesToProvider(t *testing.T) {
+	e := setup(t, 20)
+	gl := `[{"RuleID":"aws-access-token","Description":"AWS Access Token","File":"config/prod.env","StartLine":12,"Secret":"AKIAIOSFODNN7EXAMPLE"}]`
+	r := &toolexec.FakeRunner{Avail: map[string]bool{"gitleaks": true}, Stdout: map[string][]byte{"gitleaks": []byte(gl)}}
+	ag, p := extAgent(e, r, nil, nil, "/repo", "scan_source_secrets")
+	require.NoError(t, ag.Run(context.Background()))
+	require.Len(t, e.store.List(), 1)
+	assert.False(t, e.store.List()[0].Unverified)
+	b, _ := json.Marshal(e.store.List()[0].Evidence)
+	assert.Contains(t, string(b), "AKIAIOSFODNN7EXAMPLE")
+	msg := toolMessages(p)
+	assert.NotContains(t, msg, "AKIAIOSFODNN7EXAMPLE")
+	assert.Contains(t, msg, `"recorded":1`)
+}
+
+func TestRun_ExternalToolsSkipGracefullyWhenAbsent(t *testing.T) {
+	e := setup(t, 20)
+	r := &toolexec.FakeRunner{Avail: map[string]bool{}}
+	pol := policy.New(config.Scope{InScope: []string{"a.test"}}, config.PolicyConfig{})
+	ag, p := extAgent(e, r, pol, []string{"http://a.test"}, "", "run_nuclei", "scan_source_secrets")
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Empty(t, e.store.List())
+	last := p.Calls[len(p.Calls)-1].Msgs
+	n := 0
+	for _, m := range last {
+		if m.Role == "tool" && strings.Contains(m.Text, `"skipped":true`) {
+			n++
+		}
+	}
+	assert.Equal(t, 2, n)
+	assert.Equal(t, OutcomeCompleted, ag.Outcome())
 }
