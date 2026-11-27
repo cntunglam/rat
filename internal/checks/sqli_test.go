@@ -124,3 +124,53 @@ func TestCheckSQLi_NoFindingWhenBaselineAlreadyHasErrorText(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
+
+func TestCheckSQLi_NoFalsePositiveOnThrottle(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		c := n
+		mu.Unlock()
+		if c >= 5 { // the false probe is the 5th request
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte("busy"))
+			return
+		}
+		_, _ = w.Write([]byte("static page"))
+	})
+	f, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	require.NoError(t, err)
+	assert.Nil(t, f)
+}
+
+func TestCheckSQLi_NoFalsePositiveOnContentShift(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		c := n
+		mu.Unlock()
+		// requests: base, quote, base2, true (4th) then content changes for good
+		if c > 4 {
+			_, _ = w.Write([]byte("redeployed page"))
+			return
+		}
+		_, _ = w.Write([]byte("original page"))
+	})
+	f, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	require.NoError(t, err)
+	assert.Nil(t, f)
+}
+
+func TestCheckSQLi_PreservesExistingEvidenceNote(t *testing.T) {
+	assert.Equal(t, "a; b", appendNote("a", "b"))
+	assert.Equal(t, "b", appendNote("", "b"))
+}
+
+func TestSQLErrorSignature_BareSQLSyntaxIgnored(t *testing.T) {
+	assert.Empty(t, sqlErrorSignature("Learn SQL syntax in our tutorial"))
+	assert.NotEmpty(t, sqlErrorSignature("You have an error in your SQL syntax"))
+}

@@ -18,7 +18,6 @@ import (
 // prose does not match.
 var sqlErrorSignatures = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)you have an error in your sql syntax`),
-	regexp.MustCompile(`(?i)SQL syntax`),
 	regexp.MustCompile(`SQLSTATE\[?[0-9A-Za-z]`),
 	regexp.MustCompile(`\bORA-[0-9]{5}\b`),
 	regexp.MustCompile(`(?i)\bpsql:`),
@@ -42,8 +41,9 @@ func sqlErrorSignature(body string) string {
 }
 
 // CheckSQLi probes the query parameter param of rawURL for SQL injection using
-// three non-destructive, GET-only probe families: error-based (a lone quote),
-// and boolean-based (AND-true / AND-false conditions).
+// a baseline fetch plus two non-destructive, GET-only probe families:
+// error-based (a lone quote) and boolean-based (AND-true / AND-false
+// conditions). Time-based and numeric-context injection are not covered.
 //
 // A finding is returned only on a clear signal (conservative by design):
 //   - Error-based: the quote probe's body contains a known SQL error signature
@@ -57,6 +57,10 @@ func sqlErrorSignature(body string) string {
 //     collapsing. Any residual per-request noise (timestamps, nonces) makes
 //     the baseline or true probe unequal, so noisy endpoints yield no finding.
 //     The baseline must be 2xx so error pages are never read as a differential.
+//     A FALSE probe answered with 429/502/503/504 is treated as throttling, not
+//     a signal, and the baseline is re-fetched after the probes: if it no
+//     longer equals the original baseline the content shifted mid-run and the
+//     differential is not attributable to the injected condition.
 //
 // Engine errors (ErrBlocked, ErrBudget, transport) are returned to the caller.
 // An auth failure (401/403/login redirect) on the baseline is returned wrapped
@@ -104,8 +108,8 @@ func CheckSQLi(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, 
 	}
 	if ok {
 		if sig := sqlErrorSignature(qev.Response.Body); sig != "" && sqlErrorSignature(base.Response.Body) == "" {
-			base.Note = "baseline request with the original parameter value"
-			qev.Note = fmt.Sprintf("appending a single quote produced a SQL error (%q) absent from the baseline", sig)
+			base.Note = appendNote(base.Note, "baseline request with the original parameter value")
+			qev.Note = appendNote(qev.Note, fmt.Sprintf("appending a single quote produced a SQL error (%q) absent from the baseline", sig))
 			return sqliFinding(rawURL, param, "error-based", base, qev), nil
 		}
 	}
@@ -144,6 +148,10 @@ func CheckSQLi(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, 
 	if !ok || same(base, orig, fev, falseVal) {
 		return nil, nil
 	}
+	switch fev.Response.Status {
+	case 429, 502, 503, 504:
+		return nil, nil // throttling / upstream failure, not a boolean signal
+	}
 	fev2, ok, err := send(falseVal)
 	if err != nil {
 		return nil, err
@@ -151,9 +159,17 @@ func CheckSQLi(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, 
 	if !ok || !same(fev, falseVal, fev2, falseVal) {
 		return nil, nil // false response not reproducible
 	}
-	base.Note = "baseline request with the original parameter value"
-	tev.Note = "AND-true condition: response equivalent to the baseline"
-	fev.Note = "AND-false condition: response differs materially from the baseline (reproduced on a repeat request)"
+	// Bracket: the baseline must be unchanged after the false probes.
+	base3, ok, err := send(orig)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || !same(base, orig, base3, orig) {
+		return nil, nil // baseline shifted mid-run: differential not attributable
+	}
+	base.Note = appendNote(base.Note, "baseline request with the original parameter value")
+	tev.Note = appendNote(tev.Note, "AND-true condition: response equivalent to the baseline")
+	fev.Note = appendNote(fev.Note, "AND-false condition: response differs materially from the baseline (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)")
 	return sqliFinding(rawURL, param, "boolean-based", base, tev, fev), nil
 }
 
@@ -189,4 +205,13 @@ func sqliFinding(rawURL, param, kind string, ev ...finding.Evidence) *finding.Fi
 		Remediation: "Use parameterized queries / prepared statements for all database access, never concatenate user input into SQL, and avoid returning database error details to clients.",
 		Evidence:    ev,
 	}
+}
+
+// appendNote appends add to an existing note (e.g. an engine redirect note)
+// instead of overwriting it.
+func appendNote(existing, add string) string {
+	if existing == "" {
+		return add
+	}
+	return existing + "; " + add
 }

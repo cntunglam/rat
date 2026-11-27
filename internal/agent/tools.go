@@ -128,7 +128,7 @@ func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {
 		return "", err
 	}
 	if f == nil {
-		return `{"result":"no finding: access appears properly controlled"}`, nil
+		return `{"result":"no finding from this check; absence of a signal is not proof the endpoint is secure"}`, nil
 	}
 	a.candidates = append(a.candidates, *f) // raw candidate retained
 	// Send a redacted copy to the provider; the retained candidate stays raw.
