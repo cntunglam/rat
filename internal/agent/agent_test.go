@@ -711,15 +711,34 @@ func TestRawEvidenceFor_DifferentClassSameEndpointNotVerified(t *testing.T) {
 	f3 := e3.store.List()[0]
 	assert.False(t, f3.Unverified, "the gate must keep scanning past a wrong-class match to the matching candidate")
 	assert.NotEmpty(t, f3.Evidence)
+
+	// Synonym case: the native check emits "broken-access-control" but the model
+	// records the equivalent "idor"; canonicalization must still verify it.
+	e4 := setup(t, 20)
+	ag4 := e4.agent(llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "record_finding", finding.Finding{
+			Title: "IDOR", Class: "idor", Severity: "high",
+			Endpoint: target, Consequence: "c", Remediation: "r",
+		})}},
+		llm.Response{Text: "done"},
+	), config.Budgets{})
+	ag4.candidates = []finding.Finding{{Class: "broken-access-control", Endpoint: target, Evidence: ev}}
+	require.NoError(t, ag4.Run(context.Background()))
+	require.Len(t, e4.store.List(), 1)
+	f4 := e4.store.List()[0]
+	assert.False(t, f4.Unverified, "a synonym class (idor) must canonicalize and verify against broken-access-control")
+	assert.NotEmpty(t, f4.Evidence)
 }
 
-// TestRun_SurfaceSourceURLQueryStrippedToProvider proves redactSurface strips
-// query strings from secret SourceURLs so a token there is not sent to the
-// provider, while the agent's raw surface is left unmutated.
+// TestRun_SurfaceSourceURLQueryStrippedToProvider proves redactSurface keeps a
+// token in a surface URL query from reaching the provider: a secret candidate's
+// SourceURL is stripped whole, while an endpoint's query VALUES are redacted but
+// its param NAMES are kept so the model can still choose a param to probe. The
+// agent's raw surface is left unmutated.
 func TestRun_SurfaceSourceURLQueryStrippedToProvider(t *testing.T) {
 	e := setup(t, 20)
 	surface := recon.Surface{
-		Endpoints:       []string{"https://app/api?session=LEAKTOKEN"},
+		Endpoints:       []string{"https://app/api?id=1&session=LEAKTOKEN#frag"},
 		FrontendSecrets: []recon.SecretCandidate{{Value: "someval", Kind: "token", SourceURL: "https://app/x?token=LEAKTOKEN"}},
 	}
 	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
@@ -732,11 +751,13 @@ func TestRun_SurfaceSourceURLQueryStrippedToProvider(t *testing.T) {
 
 	joined := toolMessages(p)
 	assert.NotContains(t, joined, "LEAKTOKEN", "a token in a surface URL query must not reach the provider")
-	// These substrings are only produced when the query/fragment is stripped:
-	// the base URL is immediately followed by a closing quote.
+	assert.NotContains(t, joined, "frag", "the fragment must be dropped")
+	// SourceURL is stripped whole: base URL immediately followed by a closing quote.
 	assert.Contains(t, joined, `"SourceURL":"https://app/x"`, "secret SourceURL query must be stripped")
-	assert.Contains(t, joined, `"Endpoints":["https://app/api"]`, "endpoint URL query must be stripped")
+	// Endpoint param NAMES survive (value redacted) so the model can pick a param.
+	assert.Contains(t, joined, "id=REDACTED", "endpoint param name must survive with value redacted")
+	assert.Contains(t, joined, "session=REDACTED", "endpoint param name must survive with value redacted")
 	// The agent's raw surface stays intact for the store/report.
 	assert.Equal(t, "https://app/x?token=LEAKTOKEN", ag.surface.FrontendSecrets[0].SourceURL)
-	assert.Equal(t, "https://app/api?session=LEAKTOKEN", ag.surface.Endpoints[0])
+	assert.Equal(t, "https://app/api?id=1&session=LEAKTOKEN#frag", ag.surface.Endpoints[0])
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/checks"
@@ -36,7 +37,7 @@ func toolDefs() []llm.ToolDef {
 		{Name: "scan_source_secrets", Description: "Scan the configured source repository for committed secrets (gitleaks + trufflehog).",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
-			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string"},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
+			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, exposed-secret, exposed-secret-source, cve, misconfig."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
 }
 
@@ -223,7 +224,9 @@ func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native
 		// A candidate verifies f only when both endpoint AND class match. A
 		// same-endpoint candidate of a different class (e.g. a sql-injection
 		// probe) must never vouch for an unrelated finding (e.g. reflected-xss).
-		if a.candidates[i].Endpoint == f.Endpoint && a.candidates[i].Class == f.Class {
+		// Classes are canonicalized so a model synonym (idor, sqli, xss) still
+		// matches the canonical class the native check emits.
+		if a.candidates[i].Endpoint == f.Endpoint && canonClass(a.candidates[i].Class) == canonClass(f.Class) {
 			return a.candidates[i].Evidence, true
 		}
 	}
@@ -234,6 +237,26 @@ func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native
 		return a.lastEvidence, false
 	}
 	return nil, false
+}
+
+// canonClass normalizes a vulnerability-class string and maps common synonyms
+// to the canonical class the native checks emit, so the credibility gate is not
+// defeated by the model labelling a finding with an equivalent name (e.g. idor
+// for broken-access-control). Unknown classes pass through in normalized form.
+func canonClass(s string) string {
+	n := strings.ToLower(strings.TrimSpace(s))
+	n = strings.ReplaceAll(n, "_", "-")
+	n = strings.ReplaceAll(n, " ", "-")
+	switch n {
+	case "idor", "bola", "bfla":
+		return "broken-access-control"
+	case "sqli", "sql-injection":
+		return "sql-injection"
+	case "xss", "reflected-xss":
+		return "reflected-xss"
+	default:
+		return n
+	}
 }
 
 // redactEvidence returns a deep copy of ev with secret-bearing string fields
@@ -291,17 +314,18 @@ func redactHeaderValue(name, value string) string {
 
 // redactSurface returns a copy of the recon surface with frontend secret values
 // masked; a bare secret (AKIA…, a JWT) has no key context for llm.Redact, so
-// the whole value is replaced. Kind is kept so the model can act; endpoint and
-// SourceURL have their query/fragment stripped in case a token rides there.
+// the whole value is replaced. Kind is kept so the model can act. A secret
+// candidate's SourceURL has its whole query/fragment stripped (a leaked token
+// may ride there and the model only needs the asset path); endpoint query
+// VALUES are redacted but the param NAMES are kept, because the model needs
+// them to pick the param to probe with test_sqli/test_reflected_xss.
 func redactSurface(s recon.Surface) recon.Surface {
 	var out recon.Surface
-	// Endpoints are URL-ish references scraped from href/src/fetch and may carry
-	// a token in a query string, so strip the query/fragment before the provider
-	// sees them. Copy into a new slice so the raw surface is never mutated.
+	// Copy into fresh slices so the raw surface is never mutated.
 	if s.Endpoints != nil {
 		out.Endpoints = make([]string, len(s.Endpoints))
 		for i, e := range s.Endpoints {
-			out.Endpoints[i] = stripURLQueryFragment(e)
+			out.Endpoints[i] = redactEndpointURL(e)
 		}
 	}
 	if s.FrontendSecrets != nil {
@@ -313,6 +337,26 @@ func redactSurface(s recon.Surface) recon.Surface {
 		}
 	}
 	return out
+}
+
+// redactEndpointURL redacts each query parameter's VALUE and drops the fragment
+// while preserving the param names, so a token in the query is not sent to the
+// provider but the model can still see which params an endpoint takes. If the
+// URL cannot be parsed, it falls back to dropping the whole query/fragment.
+func redactEndpointURL(e string) string {
+	u, err := url.Parse(e)
+	if err != nil {
+		return stripURLQueryFragment(e)
+	}
+	u.Fragment = ""
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			q[k] = []string{"REDACTED"}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 func isBudget(err error) bool { return errors.Is(err, httpengine.ErrBudget) }
