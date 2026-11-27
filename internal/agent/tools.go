@@ -24,6 +24,8 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"owner_id":{"type":"string"},"other_id":{"type":"string"},"url":{"type":"string"}},"required":["owner_id","other_id","url"]}`)},
 		{Name: "test_unauthenticated_access", Description: "Fetch a resource with no credentials; reports a finding if it is served.",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`)},
+		{Name: "test_sqli", Description: "Test a URL query parameter for SQL injection (non-destructive, GET-only).",
+			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
 			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string"},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
@@ -89,6 +91,16 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
 		f, err := checks.CheckUnauthenticatedAccess(a.eng, args.URL)
+		return a.checkResult(f, err)
+	case "test_sqli":
+		var args struct {
+			URL   string `json:"url"`
+			Param string `json:"param"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		f, err := checks.CheckSQLi(a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
 	case "record_finding":
 		var f finding.Finding

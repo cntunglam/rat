@@ -355,3 +355,46 @@ func TestRun_AppendsAssistantToolCallsAndNativeToHistory(t *testing.T) {
 	assert.Equal(t, "recon", asst.ToolCalls[0].Name)
 	assert.Equal(t, native, asst.Native)
 }
+
+func TestRun_ScriptedSQLiThenRecordProducesVerifiedFinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		if strings.Count(id, "'")%2 == 1 {
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte("You have an error in your SQL syntax; check the manual near '''"))
+			return
+		}
+		_, _ = w.Write([]byte("item " + id))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	e := env{srv, httpengine.New(nil, pol, 20), finding.NewStore()}
+	target := srv.URL + "/item?id=1"
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "test_sqli", map[string]string{"url": target, "param": "id"})}},
+		llm.Response{ToolCalls: []llm.ToolCall{call("2", "record_finding", finding.Finding{Title: "SQLi", Class: "sql-injection", Severity: "high", Endpoint: target, Consequence: "c", Remediation: "r"})}},
+		llm.Response{Text: "done"},
+	)
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Len(t, e.store.List(), 1)
+	f := e.store.List()[0]
+	assert.Equal(t, "sql-injection", f.Class)
+	assert.False(t, f.Unverified)
+	assert.NotEmpty(t, f.Evidence)
+}
+
+func TestRun_SQLiUnknownArgsDoesNotCrash(t *testing.T) {
+	e := setup(t, 20)
+	bad := llm.ToolCall{ID: "7", Name: "test_sqli", Args: []byte(`{"url":`)}
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{bad}},
+		llm.Response{Text: "ok"},
+	)
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Len(t, p.Calls, 2)
+	last := p.Calls[1].Msgs[len(p.Calls[1].Msgs)-1]
+	assert.Equal(t, "tool", last.Role)
+	assert.Equal(t, "7", last.ToolCallID)
+	assert.Contains(t, last.Text, "invalid args")
+}
