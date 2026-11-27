@@ -37,17 +37,17 @@ func (e *Engine) Check(method, rawURL string) Decision {
 	if err != nil || u.Hostname() == "" {
 		return deny("invalid or hostless URL %q: out of scope", rawURL)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	p := path.Clean("/" + u.Path)
 
 	for _, pat := range e.scope.OutOfScope {
-		if matchPattern(pat, host, p) {
+		if matchPattern(pat, host, p, true) {
 			return deny("%s%s is out of scope (matches out-of-scope pattern %q)", host, p, pat)
 		}
 	}
 	inScope := false
 	for _, pat := range e.scope.InScope {
-		if matchPattern(pat, host, p) {
+		if matchPattern(pat, host, p, false) {
 			inScope = true
 			break
 		}
@@ -57,7 +57,7 @@ func (e *Engine) Check(method, rawURL string) Decision {
 	}
 
 	for _, bp := range e.pc.BlockedPaths {
-		if matchPath(bp, p) {
+		if matchPath(bp, p, true) {
 			return deny("%s is a blocked path (matches %q)", p, bp)
 		}
 	}
@@ -77,21 +77,39 @@ func isIdempotent(method string) bool {
 }
 
 // matchPattern matches a "host" or "host/path*" glob against host and path.
-func matchPattern(pattern, host, p string) bool {
-	hostPat, pathPat, hasPath := strings.Cut(strings.ToLower(pattern), "/")
-	if ok, _ := path.Match(hostPat, host); !ok {
+// Deny rules (deny=true) are case-insensitive on the path, treat malformed
+// patterns as a match (fail closed), and also match the bare directory of a
+// trailing "/*". Allow rules are case-sensitive on the path and a malformed
+// pattern is simply no match.
+func matchPattern(pattern, host, p string, deny bool) bool {
+	hostPat, pathPat, hasPath := strings.Cut(pattern, "/")
+	if !globMatch(strings.ToLower(hostPat), host, deny) {
 		return false
 	}
 	if !hasPath {
 		return true
 	}
-	return matchPath("/"+pathPat, p)
+	return matchPath("/"+pathPat, p, deny)
+}
+
+func globMatch(pattern, s string, deny bool) bool {
+	ok, err := path.Match(pattern, s)
+	if err != nil {
+		return deny
+	}
+	return ok
 }
 
 // matchPath uses path.Match semantics; a trailing "*" additionally matches
 // across "/" (prefix match) so deeper paths cannot slip past a scope rule.
-func matchPath(pattern, p string) bool {
-	if ok, _ := path.Match(pattern, p); ok {
+func matchPath(pattern, p string, deny bool) bool {
+	if deny {
+		pattern, p = strings.ToLower(pattern), strings.ToLower(p)
+		if dir, ok := strings.CutSuffix(pattern, "/*"); ok && (p == dir || p == dir+"/") {
+			return true
+		}
+	}
+	if globMatch(pattern, p, deny) {
 		return true
 	}
 	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {

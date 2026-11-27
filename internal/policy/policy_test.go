@@ -56,3 +56,58 @@ func TestCheck_InvalidURLBlocked(t *testing.T) {
 	d := newEngine(config.PolicyConfig{}).Check("GET", "://bad")
 	require.False(t, d.Allowed)
 }
+
+func denyEngine(oos []string, blocked []string) *Engine {
+	return New(config.Scope{InScope: []string{"*.example.com"}, OutOfScope: oos},
+		config.PolicyConfig{BlockedPaths: blocked})
+}
+
+func TestCheck_DenyListCaseInsensitive(t *testing.T) {
+	e := denyEngine([]string{"app.example.com/Admin/*"}, []string{"/LogOut"})
+	for _, u := range []string{"https://app.example.com/Admin/x", "https://app.example.com/admin/x", "https://APP.example.com/ADMIN/x"} {
+		require.False(t, e.Check("GET", u).Allowed, u)
+	}
+	require.False(t, e.Check("GET", "https://app.example.com/logout").Allowed)
+	require.False(t, e.Check("GET", "https://app.example.com/LOGOUT").Allowed)
+}
+
+func TestCheck_MalformedDenyPatternFailsClosed(t *testing.T) {
+	require.False(t, denyEngine([]string{"app.example.com/[x"}, nil).Check("GET", "https://app.example.com/a").Allowed)
+	require.False(t, denyEngine(nil, []string{"[bad"}).Check("GET", "https://app.example.com/a").Allowed)
+}
+
+func TestCheck_MalformedInScopeDenies(t *testing.T) {
+	e := New(config.Scope{InScope: []string{"[bad"}}, config.PolicyConfig{})
+	require.False(t, e.Check("GET", "https://app.example.com/").Allowed)
+}
+
+func TestCheck_DenyDirGlobMatchesBareDir(t *testing.T) {
+	e := denyEngine([]string{"app.example.com/internal/*"}, nil)
+	require.False(t, e.Check("GET", "https://app.example.com/internal").Allowed)
+	require.False(t, e.Check("GET", "https://app.example.com/internal/").Allowed)
+	require.True(t, e.Check("GET", "https://app.example.com/internals").Allowed)
+}
+
+func TestCheck_TrailingDotHost(t *testing.T) {
+	e := denyEngine([]string{"admin.example.com"}, nil)
+	require.False(t, e.Check("GET", "https://admin.example.com./x").Allowed)
+	require.True(t, e.Check("GET", "https://app.example.com./x").Allowed)
+}
+
+func TestCheck_SafeMethodsAllowedReadOnly(t *testing.T) {
+	e := newEngine(config.PolicyConfig{ReadOnly: true})
+	for _, m := range []string{"HEAD", "OPTIONS", "get"} {
+		require.True(t, e.Check(m, "https://app.example.com/home").Allowed, m)
+	}
+}
+
+func TestCheck_PostAllowedWhenNotReadOnly(t *testing.T) {
+	require.True(t, newEngine(config.PolicyConfig{}).Check("POST", "https://app.example.com/home").Allowed)
+}
+
+func TestCheck_PathTraversalAndHostCase(t *testing.T) {
+	e := newEngine(config.PolicyConfig{})
+	require.True(t, e.Check("GET", "https://app.example.com/internal/../home").Allowed)
+	require.False(t, e.Check("GET", "https://app.example.com/a/../internal/x").Allowed)
+	require.True(t, e.Check("GET", "https://APP.Example.COM/home").Allowed)
+}
