@@ -730,6 +730,38 @@ func TestRawEvidenceFor_DifferentClassSameEndpointNotVerified(t *testing.T) {
 	assert.NotEmpty(t, f4.Evidence)
 }
 
+// TestRawEvidenceFor_MissingAuthenticationVerifies proves a native
+// missing-authentication candidate verifies a finding the model records with
+// the canonical class or a synonym, while a genuine class mismatch stays
+// unverified.
+func TestRawEvidenceFor_MissingAuthenticationVerifies(t *testing.T) {
+	target := "http://app.test/admin/users"
+	ev := []finding.Evidence{{
+		Request:  finding.CapturedRequest{Method: "GET", URL: target},
+		Response: finding.CapturedResponse{Status: 200},
+		Note:     "served without credentials",
+	}}
+	run := func(class, candClass string) finding.Finding {
+		e := setup(t, 20)
+		ag := e.agent(llm.NewFake(
+			llm.Response{ToolCalls: []llm.ToolCall{call("1", "record_finding", finding.Finding{
+				Title: "Unauth", Class: class, Severity: "high",
+				Endpoint: target, Consequence: "c", Remediation: "r",
+			})}},
+			llm.Response{Text: "done"},
+		), config.Budgets{})
+		ag.candidates = []finding.Finding{{Class: candClass, Endpoint: target, Evidence: ev}}
+		require.NoError(t, ag.Run(context.Background()))
+		require.Len(t, e.store.List(), 1)
+		return e.store.List()[0]
+	}
+	for _, c := range []string{"missing-authentication", "unauthenticated-access", "missing_auth", "No Auth"} {
+		assert.False(t, run(c, "missing-authentication").Unverified, "class %q must verify", c)
+	}
+	assert.True(t, run("reflected-xss", "missing-authentication").Unverified, "genuine mismatch must stay unverified")
+	assert.True(t, run("broken-access-control", "missing-authentication").Unverified, "distinct classes must not cross-verify")
+}
+
 // TestRun_SurfaceSourceURLQueryStrippedToProvider proves redactSurface keeps a
 // token in a surface URL query from reaching the provider: a secret candidate's
 // SourceURL is stripped whole, while an endpoint's query VALUES are redacted but
@@ -760,4 +792,11 @@ func TestRun_SurfaceSourceURLQueryStrippedToProvider(t *testing.T) {
 	// The agent's raw surface stays intact for the store/report.
 	assert.Equal(t, "https://app/x?token=LEAKTOKEN", ag.surface.FrontendSecrets[0].SourceURL)
 	assert.Equal(t, "https://app/api?id=1&session=LEAKTOKEN#frag", ag.surface.Endpoints[0])
+}
+
+func TestRedactEndpointURL_DropsUserinfo(t *testing.T) {
+	got := redactEndpointURL("https://user:hunter2@host.test/x?id=1#frag")
+	assert.NotContains(t, got, "hunter2")
+	assert.NotContains(t, got, "user")
+	assert.Contains(t, got, "id=REDACTED")
 }

@@ -37,7 +37,7 @@ func toolDefs() []llm.ToolDef {
 		{Name: "scan_source_secrets", Description: "Scan the configured source repository for committed secrets (gitleaks + trufflehog).",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
-			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, exposed-secret, exposed-secret-source, cve, misconfig."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
+			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
 }
 
@@ -250,6 +250,8 @@ func canonClass(s string) string {
 	switch n {
 	case "idor", "bola", "bfla":
 		return "broken-access-control"
+	case "missing-authentication", "missing-auth", "unauthenticated-access", "unauthenticated", "no-authentication", "no-auth":
+		return "missing-authentication"
 	case "sqli", "sql-injection":
 		return "sql-injection"
 	case "xss", "reflected-xss":
@@ -349,6 +351,7 @@ func redactEndpointURL(e string) string {
 		return stripURLQueryFragment(e)
 	}
 	u.Fragment = ""
+	u.User = nil
 	if u.RawQuery != "" {
 		q := u.Query()
 		for k := range q {
