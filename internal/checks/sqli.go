@@ -1,0 +1,192 @@
+package checks
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/httpengine"
+)
+
+// sqlErrorSignatures are database error texts that indicate a query was broken
+// by injected input. Kept in one place; all are specific enough that ordinary
+// prose does not match.
+var sqlErrorSignatures = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)you have an error in your sql syntax`),
+	regexp.MustCompile(`(?i)SQL syntax`),
+	regexp.MustCompile(`SQLSTATE\[?[0-9A-Za-z]`),
+	regexp.MustCompile(`\bORA-[0-9]{5}\b`),
+	regexp.MustCompile(`(?i)\bpsql:`),
+	regexp.MustCompile(`(?i)mysql_fetch_\w+`),
+	regexp.MustCompile(`(?i)unterminated quoted string`),
+	regexp.MustCompile(`(?i)sqlite3\.OperationalError`),
+	regexp.MustCompile(`(?i)unclosed quotation mark`),
+	regexp.MustCompile(`(?i)quoted string not properly terminated`),
+	regexp.MustCompile(`(?i)pg_query\(\)|PG::SyntaxError|org\.postgresql\.util\.PSQLException`),
+	regexp.MustCompile(`(?i)System\.Data\.SqlClient\.SqlException`),
+	regexp.MustCompile(`(?i)SQLite(3)?::\w*Exception|near ".*": syntax error`),
+}
+
+func sqlErrorSignature(body string) string {
+	for _, re := range sqlErrorSignatures {
+		if m := re.FindString(body); m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
+// CheckSQLi probes the query parameter param of rawURL for SQL injection using
+// three non-destructive, GET-only probe families: error-based (a lone quote),
+// and boolean-based (AND-true / AND-false conditions).
+//
+// A finding is returned only on a clear signal (conservative by design):
+//   - Error-based: the quote probe's body contains a known SQL error signature
+//     that the baseline body does not.
+//   - Boolean-based: the baseline is stable (two fetches equal); the TRUE
+//     probe equals the baseline (same status, same body) while the FALSE probe
+//     differs from both (status or body) and is itself stable (two fetches
+//     equal). Bodies are compared after (a) un-reflecting the probe value (any
+//     raw/HTML/URL/JSON-escaped copy of the probe value is replaced by the
+//     original value, so input echoes do not register) and (b) whitespace
+//     collapsing. Any residual per-request noise (timestamps, nonces) makes
+//     the baseline or true probe unequal, so noisy endpoints yield no finding.
+//     The baseline must be 2xx so error pages are never read as a differential.
+//
+// Engine errors (ErrBlocked, ErrBudget, transport) are returned to the caller.
+// An auth failure (401/403/login redirect) on the baseline is returned wrapped
+// as httpengine.ErrAuthFailed; on a probe it is treated as no signal.
+func CheckSQLi(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
+	if param == "" {
+		return nil, errors.New("CheckSQLi requires a non-empty param")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse %q: %w", rawURL, err)
+	}
+	orig := u.Query().Get(param)
+
+	// send returns (evidence, ok, err); ok=false means an auth failure that is
+	// not an engine error (no signal).
+	send := func(value string) (finding.Evidence, bool, error) {
+		q := u.Query()
+		q.Set(param, value)
+		pu := *u
+		pu.RawQuery = q.Encode()
+		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: pu.String()})
+		if err != nil {
+			if errors.Is(err, httpengine.ErrAuthFailed) {
+				return ev, false, nil
+			}
+			return ev, false, fmt.Errorf("probe %s=%q on %s: %w", param, value, rawURL, err)
+		}
+		return ev, true, nil
+	}
+
+	base, ok, err := send(orig)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("baseline fetch of %s failed authentication: %w", rawURL, httpengine.ErrAuthFailed)
+	}
+
+	// Error-based.
+	quoteVal := orig + "'"
+	qev, ok, err := send(quoteVal)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if sig := sqlErrorSignature(qev.Response.Body); sig != "" && sqlErrorSignature(base.Response.Body) == "" {
+			base.Note = "baseline request with the original parameter value"
+			qev.Note = fmt.Sprintf("appending a single quote produced a SQL error (%q) absent from the baseline", sig)
+			return sqliFinding(rawURL, param, "error-based", base, qev), nil
+		}
+	}
+
+	// Boolean-based.
+	if base.Response.Status < 200 || base.Response.Status >= 300 {
+		return nil, nil
+	}
+	trueVal := orig + "' AND '1'='1"
+	falseVal := orig + "' AND '1'='2"
+	norm := func(ev finding.Evidence, probe string) string {
+		return normalizeProbeBody(ev.Response.Body, probe, orig)
+	}
+	same := func(a finding.Evidence, pa string, b finding.Evidence, pb string) bool {
+		return a.Response.Status == b.Response.Status && norm(a, pa) == norm(b, pb)
+	}
+
+	base2, ok, err := send(orig)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || !same(base, orig, base2, orig) {
+		return nil, nil // unstable baseline: noisy endpoint
+	}
+	tev, ok, err := send(trueVal)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || !same(base, orig, tev, trueVal) {
+		return nil, nil
+	}
+	fev, ok, err := send(falseVal)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || same(base, orig, fev, falseVal) {
+		return nil, nil
+	}
+	fev2, ok, err := send(falseVal)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || !same(fev, falseVal, fev2, falseVal) {
+		return nil, nil // false response not reproducible
+	}
+	base.Note = "baseline request with the original parameter value"
+	tev.Note = "AND-true condition: response equivalent to the baseline"
+	fev.Note = "AND-false condition: response differs materially from the baseline (reproduced on a repeat request)"
+	return sqliFinding(rawURL, param, "boolean-based", base, tev, fev), nil
+}
+
+// normalizeProbeBody un-reflects the probe value (replacing every raw, HTML-,
+// URL- and JSON-escaped copy of it with the original value) then collapses
+// whitespace.
+func normalizeProbeBody(body, probe, orig string) string {
+	if probe != orig {
+		jsonEsc := func(s string) string {
+			b, _ := json.Marshal(s)
+			return strings.Trim(string(b), `"`)
+		}
+		for _, enc := range []func(string) string{
+			func(s string) string { return s },
+			html.EscapeString,
+			url.QueryEscape,
+			url.PathEscape,
+			jsonEsc,
+		} {
+			body = strings.ReplaceAll(body, enc(probe), enc(orig))
+		}
+	}
+	return normalize(body)
+}
+
+func sqliFinding(rawURL, param, kind string, ev ...finding.Evidence) *finding.Finding {
+	return &finding.Finding{
+		Title:       fmt.Sprintf("SQL injection (%s) in parameter %q", kind, param),
+		Class:       "sql-injection",
+		Severity:    "high",
+		Endpoint:    rawURL,
+		Consequence: fmt.Sprintf("Input in the %q parameter is interpreted as SQL, so an attacker can alter the query to read or modify database contents and potentially bypass authentication.", param),
+		Remediation: "Use parameterized queries / prepared statements for all database access, never concatenate user input into SQL, and avoid returning database error details to clients.",
+		Evidence:    ev,
+	}
+}
