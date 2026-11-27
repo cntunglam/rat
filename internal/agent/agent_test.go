@@ -137,3 +137,33 @@ func TestRun_RedactsEvidenceBeforeSendingToProvider(t *testing.T) {
 	raw, _ := json.Marshal(e.store.List()[0])
 	assert.Contains(t, string(raw), rawToken)
 }
+
+func TestRun_RecordFindingDoesNotAttachUnrelatedOrModelEvidence(t *testing.T) {
+	e := setup(t, 20)
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "http_request", map[string]string{"method": "GET", "url": e.srv.URL + "/other"})}},
+		llm.Response{ToolCalls: []llm.ToolCall{call("2", "record_finding", map[string]any{
+			"title": "X", "class": "bola", "severity": "high", "endpoint": e.srv.URL + "/target",
+			"consequence": "c", "remediation": "r",
+			"evidence": []finding.Evidence{{Note: "model-fabricated"}},
+		})}},
+		llm.Response{},
+	)
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Len(t, e.store.List(), 1)
+	assert.Empty(t, e.store.List()[0].Evidence)
+}
+
+type alwaysTool struct{ n int }
+
+func (a *alwaysTool) Chat(ctx context.Context, _ []llm.Message, _ []llm.ToolDef) (llm.Response, error) {
+	a.n++
+	return llm.Response{ToolCalls: []llm.ToolCall{call("r", "recon", nil)}}, nil
+}
+
+func TestRun_IterationCapStopsRunawayLoop(t *testing.T) {
+	e := setup(t, 20)
+	p := &alwaysTool{}
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	assert.Equal(t, maxIterations, p.n)
+}

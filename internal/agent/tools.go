@@ -91,6 +91,7 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 		}
 		// The model only ever sees redacted evidence, so attach the raw
 		// originals captured by the native tools instead of its copy.
+		// Model-supplied evidence is never accepted.
 		f.Evidence = a.rawEvidenceFor(f)
 		id := a.store.Add(f)
 		return marshal(map[string]string{"recorded": id})
@@ -116,10 +117,12 @@ func (a *Agent) rawEvidenceFor(f finding.Finding) []finding.Evidence {
 			return a.candidates[i].Evidence
 		}
 	}
-	if len(f.Evidence) > 0 {
-		return f.Evidence
+	// Only reuse the last http_request evidence if it is for this endpoint;
+	// no evidence is better than unrelated evidence.
+	if len(a.lastEvidence) > 0 && a.lastEvidence[0].Request.URL == f.Endpoint {
+		return a.lastEvidence
 	}
-	return a.lastEvidence
+	return nil
 }
 
 func isBudget(err error) bool { return errors.Is(err, httpengine.ErrBudget) }

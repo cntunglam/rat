@@ -15,6 +15,11 @@ import (
 
 const systemPrompt = "You are an authorized security tester. Use the tools to find and verify broken access control and exposed secrets, then record verified findings with record_finding. Stop when done."
 
+// maxIterations is a hard cap on model turns, independent of all budgets.
+// recon and record_finding consume no engine request budget, so without this
+// a model looping on them (with MaxTokens/MaxDuration unset) would never stop.
+const maxIterations = 100
+
 // Agent drives the model against the target within budgets.
 type Agent struct {
 	p        llm.Provider
@@ -57,7 +62,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	for _, m := range msgs {
 		tokens += estimateTokens(m.Text)
 	}
-	for {
+	for iter := 0; iter < maxIterations; iter++ {
 		if a.budgets.MaxTokens > 0 && tokens > a.budgets.MaxTokens {
 			return nil
 		}
@@ -90,4 +95,5 @@ func (a *Agent) Run(ctx context.Context) error {
 			return nil
 		}
 	}
+	return nil // iteration cap reached
 }
