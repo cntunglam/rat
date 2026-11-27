@@ -123,3 +123,73 @@ func TestUnauthenticatedAccess_NoFindingWhenAuthRequired(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
+
+// engineFor serves h and returns an engine with alice/bob (valid) accounts.
+func engineFor(t *testing.T, h http.HandlerFunc) (*httpengine.Engine, string) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	return httpengine.New([]config.Account{
+		{ID: "alice", BearerToken: "a"}, {ID: "bob", BearerToken: "b"}, {ID: "pro", BearerToken: "p"},
+	}, pol, 100), srv.URL
+}
+
+func TestCompareAccess_RejectsSameOrEmptyAccounts(t *testing.T) {
+	eng, base := newApp(t, true)
+	for _, c := range [][2]string{{"alice", "alice"}, {"", "bob"}, {"alice", ""}} {
+		f, err := CompareAccess(eng, c[0], c[1], base+"/invoices/1")
+		require.Error(t, err, c)
+		assert.Nil(t, f)
+	}
+}
+
+func TestCompareAccess_NoFindingWhenOwnerIDOnlyCollidesWithBodyText(t *testing.T) {
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"plans":["free","pro"]}`))
+	})
+	f, err := CompareAccess(eng, "pro", "bob", base+"/plans")
+	require.NoError(t, err)
+	assert.Nil(t, f)
+}
+
+func TestCompareAccess_OwnerLoginPage200IsAuthError(t *testing.T) {
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><form action="/session">Sign in <input name="user"></form></html>`))
+	})
+	f, err := CompareAccess(eng, "alice", "bob", base+"/invoices/1")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, httpengine.ErrAuthFailed)
+	assert.Nil(t, f)
+}
+
+func TestCompareAccess_OtherGetsErrorEnvelopeIsNoFinding(t *testing.T) {
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer a" {
+			_, _ = w.Write([]byte(`{"owner":"alice","total":1}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+	})
+	f, err := CompareAccess(eng, "alice", "bob", base+"/x")
+	require.NoError(t, err)
+	assert.Nil(t, f)
+}
+
+func TestUnauthenticatedAccess_NoFindingOnNonDataResponses(t *testing.T) {
+	bodies := map[string]string{
+		"error envelope": `{"error":"unauthenticated"}`,
+		"message denial": `{"message":"Unauthorized"}`,
+		"spa shell":      `<!doctype html><html><body><div id="root"></div><script src="/app.js"></script></body></html>`,
+		"sso login":      `<html><body><a href="/sso">Sign in with SSO</a></body></html>`,
+	}
+	for name, body := range bodies {
+		body := body
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
+		f, err := CheckUnauthenticatedAccess(eng, base+"/x")
+		require.NoError(t, err, name)
+		assert.Nil(t, f, name)
+	}
+}

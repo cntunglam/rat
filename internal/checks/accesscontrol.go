@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
@@ -28,9 +29,21 @@ import (
 //     whitespace normalisation (or are JSON-equal). Auth failures, forbidden
 //     statuses, empty bodies and differing bodies are "properly scoped".
 //   - Shared/public: if the responses are equivalent but the body contains no
-//     owner-specific marker (the owner's account ID, case-insensitive), the
-//     resource is treated as public and no finding is produced.
+//     owner-specific marker, the resource is treated as public and no finding
+//     is produced. A marker is the owner's ID as the value of an owner-ish JSON
+//     key (owner, user, account, author, customer, email, created_by, ...), or,
+//     for non-JSON bodies, the ID as a whole token (not inside a longer word).
+//   - A 2xx body that looks like a login page or an error/denial envelope is
+//     not data: for the owner it is an auth failure (wrapped error), for the
+//     other account it is a denial (no finding).
+//   - ownerID and otherID must be non-empty and different (else error).
 func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string) (*finding.Finding, error) {
+	if ownerID == "" || otherID == "" {
+		return nil, errors.New("CompareAccess requires non-empty ownerID and otherID")
+	}
+	if ownerID == otherID {
+		return nil, fmt.Errorf("CompareAccess requires two different accounts, got %q for both", ownerID)
+	}
 	req := httpengine.Request{Method: "GET", URL: resourceURL}
 
 	ownerEv, err := eng.Do(ownerID, req)
@@ -43,6 +56,9 @@ func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string)
 	if !isSuccess(ownerEv) {
 		return nil, nil
 	}
+	if notData(ownerEv.Response.Body) {
+		return nil, fmt.Errorf("owner account %q got a login/error page (session dead?) for %s: %w", ownerID, resourceURL, httpengine.ErrAuthFailed)
+	}
 
 	otherEv, err := eng.Do(otherID, req)
 	if err != nil {
@@ -51,7 +67,7 @@ func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string)
 		}
 		return nil, fmt.Errorf("other-account fetch of %s: %w", resourceURL, err)
 	}
-	if !isSuccess(otherEv) || !equivalent(ownerEv, otherEv) {
+	if !isSuccess(otherEv) || notData(otherEv.Response.Body) || !equivalent(ownerEv, otherEv) {
 		return nil, nil
 	}
 	if !hasOwnerMarker(ownerEv.Response.Body, ownerID) {
@@ -82,7 +98,7 @@ func CheckUnauthenticatedAccess(eng *httpengine.Engine, resourceURL string) (*fi
 		}
 		return nil, fmt.Errorf("anonymous fetch of %s: %w", resourceURL, err)
 	}
-	if !isSuccess(ev) || looksLikeLoginPage(ev.Response.Body) {
+	if !isSuccess(ev) || notData(ev.Response.Body) {
 		return nil, nil
 	}
 	ev.Note = "request sent with no credentials"
@@ -115,8 +131,76 @@ func equivalent(a, b finding.Evidence) bool {
 
 func normalize(s string) string { return strings.Join(strings.Fields(s), " ") }
 
+var ownerKeyRe = regexp.MustCompile(`(?i)owner|user|account|author|customer|member|email|created_?by|uid`)
+
+// hasOwnerMarker reports whether body carries ownerID as an owner-specific value.
 func hasOwnerMarker(body, ownerID string) bool {
-	return ownerID != "" && strings.Contains(strings.ToLower(body), strings.ToLower(ownerID))
+	var v any
+	if json.Unmarshal([]byte(body), &v) == nil {
+		return jsonHasOwner(v, "", strings.ToLower(ownerID))
+	}
+	re := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])` + regexp.QuoteMeta(ownerID) + `($|[^A-Za-z0-9_-])`)
+	return re.MatchString(body)
+}
+
+func jsonHasOwner(v any, key, owner string) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, c := range t {
+			if jsonHasOwner(c, k, owner) {
+				return true
+			}
+		}
+	case []any:
+		for _, c := range t {
+			if jsonHasOwner(c, key, owner) {
+				return true
+			}
+		}
+	case string:
+		return ownerKeyRe.MatchString(key) && strings.ToLower(t) == owner
+	case float64:
+		return ownerKeyRe.MatchString(key) && fmt.Sprint(t) == owner
+	}
+	return false
+}
+
+var (
+	denialRe = regexp.MustCompile(`(?i)unauthori[sz]ed|unauthenticated|not authenticated|forbidden|access denied|permission denied|login required|please (log|sign) ?in|invalid token|token expired|session expired`)
+	loginRe  = regexp.MustCompile(`(?i)sign[ -]?in|log[ -]?in|single sign-on|\bsso\b`)
+	spaRe    = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']`)
+)
+
+// notData reports whether a 2xx body is clearly not application data: a login
+// page (password field, or HTML mentioning sign in/login/SSO), a SPA shell, or
+// a JSON error/denial envelope. Intentionally conservative: when unsure it
+// says "not data" so no finding is raised.
+func notData(body string) bool {
+	if looksLikeLoginPage(body) {
+		return true
+	}
+	lb := strings.ToLower(body)
+	if strings.Contains(lb, "<html") || strings.Contains(lb, "<!doctype html") || strings.Contains(lb, "<form") {
+		return loginRe.MatchString(body) || spaRe.MatchString(body)
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(body), &m) == nil {
+		if e, ok := m["error"]; ok && e != nil && e != "" && e != false {
+			return true
+		}
+		if e, ok := m["errors"]; ok && e != nil {
+			return true
+		}
+		if m["success"] == false {
+			return true
+		}
+		for _, k := range []string{"message", "detail", "status", "error_description"} {
+			if sv, ok := m[k].(string); ok && denialRe.MatchString(sv) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func looksLikeLoginPage(body string) bool {
