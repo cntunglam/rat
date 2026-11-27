@@ -62,6 +62,14 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 		if json.Unmarshal([]byte(line), &res) != nil || res.TemplateID == "" {
 			continue
 		}
+		ep := res.MatchedAt
+		if ep == "" {
+			ep = res.Host
+		}
+		// nuclei may follow redirects or probe other hosts; never report off-scope results.
+		if !pol.Check("GET", ep).Allowed {
+			continue
+		}
 		findings = append(findings, nucleiFinding(res, line))
 	}
 	if runErr != nil && len(findings) == 0 {
@@ -72,7 +80,7 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 
 func nucleiFinding(res nucleiResult, raw string) finding.Finding {
 	class := "misconfig"
-	if nucleiCVERe.MatchString(res.TemplateID) || res.Info.Classification.CVEID != nil {
+	if nucleiCVERe.MatchString(res.TemplateID) || nonEmptyCVEID(res.Info.Classification.CVEID) {
 		class = "cve"
 	}
 	endpoint := res.MatchedAt
@@ -94,7 +102,7 @@ func nucleiFinding(res nucleiResult, raw string) finding.Finding {
 	return finding.Finding{
 		Title:       title,
 		Class:       class,
-		Severity:    strings.ToLower(res.Info.Severity),
+		Severity:    normSeverity(res.Info.Severity),
 		Endpoint:    endpoint,
 		Consequence: consequence,
 		Remediation: remediation,
@@ -103,4 +111,27 @@ func nucleiFinding(res nucleiResult, raw string) finding.Finding {
 			Note:     "detected by nuclei template " + res.TemplateID,
 		}},
 	}
+}
+
+func nonEmptyCVEID(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []any:
+		for _, e := range x {
+			if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normSeverity(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
+	case "critical", "high", "medium", "low", "info":
+		return s
+	}
+	return "info"
 }

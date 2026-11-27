@@ -123,3 +123,34 @@ func indexOf(s []string, v string) int {
 	}
 	return -1
 }
+
+func TestRunNuclei_DropsOffScopeMatchedAt(t *testing.T) {
+	off := `{"template-id":"CVE-2020-1","info":{"name":"Off","severity":"high"},"matched-at":"http://b.test/x"}`
+	nonURL := `{"template-id":"tcp-thing","info":{"name":"Net","severity":"low"},"matched-at":"b.test:22"}`
+	empty := `{"template-id":"nothing","info":{"name":"E","severity":"low"}}`
+	r := fakeNuclei(off + "\n" + nonURL + "\n" + empty + "\n" + nucleiMisconfig + "\n")
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "http://a.test/.env", fs[0].Endpoint)
+}
+
+func TestRunNuclei_EmptyCveIDNotCve(t *testing.T) {
+	for _, cid := range []string{`[]`, `""`, `[""]`} {
+		line := `{"template-id":"exposed-x","info":{"name":"X","severity":"low","classification":{"cve-id":` + cid + `}},"matched-at":"http://a.test/x"}`
+		fs, _, err := RunNuclei(context.Background(), fakeNuclei(line), nucleiPolicy(), []string{"http://a.test"})
+		require.NoError(t, err)
+		require.Len(t, fs, 1)
+		assert.Equal(t, "misconfig", fs[0].Class, cid)
+	}
+}
+
+func TestRunNuclei_SeverityNormalized(t *testing.T) {
+	for in, want := range map[string]string{"HIGH": "high", "unknown": "info", "": "info", "Critical": "critical"} {
+		line := `{"template-id":"t","info":{"name":"X","severity":"` + in + `"},"matched-at":"http://a.test/x"}`
+		fs, _, err := RunNuclei(context.Background(), fakeNuclei(line), nucleiPolicy(), []string{"http://a.test"})
+		require.NoError(t, err)
+		require.Len(t, fs, 1)
+		assert.Equal(t, want, fs[0].Severity, in)
+	}
+}
