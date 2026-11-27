@@ -30,6 +30,7 @@ const (
 	OutcomeTruncated     = "stopped: model output truncated (max tokens)"
 	OutcomeRefused       = "stopped: model refused"
 	OutcomeProviderLimit = "stopped: provider limit reached"
+	OutcomeProviderError = "stopped: provider error"
 )
 
 // Agent drives the model against the target within budgets.
@@ -99,6 +100,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.outcome = OutcomeProviderLimit
 				return nil
 			}
+			// A genuine, non-recoverable provider error: record a distinct
+			// outcome so a failed run is never reported as "completed".
+			a.outcome = OutcomeProviderError
 			return fmt.Errorf("llm chat: %w", err)
 		}
 		// Prefer provider-reported usage; fall back to chars/4 when absent.

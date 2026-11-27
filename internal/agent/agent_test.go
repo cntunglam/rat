@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -297,6 +298,26 @@ func TestRun_ProviderLimitErrorIsCleanOutcome(t *testing.T) {
 	require.NoError(t, ag.Run(context.Background()))
 	assert.Equal(t, OutcomeProviderLimit, ag.Outcome())
 	assert.Len(t, e.store.List(), 1)
+}
+
+// errProvider always returns a plain (non-ErrProviderLimit) error, modelling a
+// genuine transport/API failure.
+type errProvider struct{}
+
+func (errProvider) Chat(context.Context, []llm.Message, []llm.ToolDef) (llm.Response, error) {
+	return llm.Response{}, errors.New("boom: upstream failed")
+}
+
+// TestRun_ProviderErrorIsNotCompleted proves I1: a genuine provider error ends
+// the run with a non-nil error AND the OutcomeProviderError outcome, never the
+// default OutcomeCompleted that would read as "model finished".
+func TestRun_ProviderErrorIsNotCompleted(t *testing.T) {
+	e := setup(t, 20)
+	ag := e.agent(errProvider{}, config.Budgets{})
+	err := ag.Run(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, OutcomeProviderError, ag.Outcome())
+	assert.NotEqual(t, OutcomeCompleted, ag.Outcome())
 }
 
 func TestRun_AccumulatesRealUsageAgainstMaxTokens(t *testing.T) {
