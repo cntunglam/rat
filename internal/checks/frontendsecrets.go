@@ -1,8 +1,9 @@
 package checks
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 
@@ -24,14 +25,9 @@ const (
 
 type secretRule struct {
 	value    *regexp.Regexp // matched against the trimmed value (nil = skip)
-	kind     *regexp.Regexp // matched against Kind (nil = skip)
 	class    SecretClass
 	severity string
 }
-
-var (
-	kindSecretish = regexp.MustCompile(`(?i)secret|password|passwd|token`)
-)
 
 // secretRules is checked in order; the first match wins. Publishable rules come
 // first so a publishable key can never be reported as sensitive.
@@ -43,7 +39,9 @@ var secretRules = []secretRule{
 
 	{value: regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`), class: Sensitive, severity: "critical"},
 	{value: regexp.MustCompile(`^AKIA[0-9A-Z]{16}$`), class: Sensitive, severity: "critical"},
-	{value: regexp.MustCompile(`^(sk|rk)_(live|test)_[0-9A-Za-z]+`), class: Sensitive, severity: "critical"},
+	{value: regexp.MustCompile(`^ASIA[0-9A-Z]{16}$`), class: Sensitive, severity: "critical"},
+	{value: regexp.MustCompile(`^(sk|rk)_live_[0-9A-Za-z]+`), class: Sensitive, severity: "critical"},
+	{value: regexp.MustCompile(`^(sk|rk)_test_[0-9A-Za-z]+`), class: Sensitive, severity: "medium"},
 
 	{value: regexp.MustCompile(`^(ghp|gho|ghs)_[0-9A-Za-z]{20,}`), class: Sensitive, severity: "high"},
 	{value: regexp.MustCompile(`^github_pat_[0-9A-Za-z_]{20,}`), class: Sensitive, severity: "high"},
@@ -58,31 +56,12 @@ func ClassifySecret(c recon.SecretCandidate) (SecretClass, string) {
 		if r.value != nil && !r.value.MatchString(v) {
 			continue
 		}
-		if r.kind != nil && !r.kind.MatchString(c.Kind) {
-			continue
-		}
 		return r.class, r.severity
 	}
-	// Generic: high-entropy value under a secret/password/token-like key.
-	if kindSecretish.MatchString(c.Kind) && len(v) >= 16 && shannonEntropy(v) >= 3.5 {
-		return Sensitive, "high"
-	}
+	// A generic high-entropy value under a secret-like key is only a lead: it
+	// may be a publishable key (Supabase anon JWT, Algolia search key), so it is
+	// left Unknown for model triage and never becomes a verified finding.
 	return Unknown, ""
-}
-
-func shannonEntropy(s string) float64 {
-	counts := map[rune]int{}
-	n := 0
-	for _, r := range s {
-		counts[r]++
-		n++
-	}
-	h := 0.0
-	for _, c := range counts {
-		p := float64(c) / float64(n)
-		h -= p * math.Log2(p)
-	}
-	return h
 }
 
 // FrontendSecretFindings turns recon's secret candidates into findings for
@@ -98,7 +77,7 @@ func FrontendSecretFindings(s recon.Surface) (sensitive []finding.Finding, unkno
 				Title:       fmt.Sprintf("Exposed %s in frontend asset", c.Kind),
 				Class:       "exposed-secret",
 				Severity:    sev,
-				Endpoint:    c.SourceURL,
+				Endpoint:    secretEndpoint(c),
 				Consequence: "A server-side credential is served to every visitor of the frontend, so anyone can extract and use it to access the backing service or data as the application.",
 				Remediation: "Revoke and rotate the credential immediately, remove it from the frontend bundle, and keep it server-side behind an authenticated backend.",
 				Evidence: []finding.Evidence{{
@@ -111,4 +90,12 @@ func FrontendSecretFindings(s recon.Surface) (sensitive []finding.Finding, unkno
 		}
 	}
 	return sensitive, unknown
+}
+
+// secretEndpoint makes each sensitive finding's endpoint unique per value by
+// appending a short hash of the value (never the value itself), so two secrets
+// in the same asset do not collapse under the store's class|endpoint dedup.
+func secretEndpoint(c recon.SecretCandidate) string {
+	sum := sha256.Sum256([]byte(c.Value))
+	return c.SourceURL + "#" + hex.EncodeToString(sum[:])[:8]
 }

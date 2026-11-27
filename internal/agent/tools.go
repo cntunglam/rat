@@ -133,7 +133,7 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 		for _, c := range unknown {
 			// Bare secrets have no key context for llm.Redact, so the whole
 			// value is replaced; the provider never sees it.
-			masked = append(masked, maskedCandidate{Kind: c.Kind, SourceURL: c.SourceURL, ValueMasked: "[REDACTED]"})
+			masked = append(masked, maskedCandidate{Kind: c.Kind, SourceURL: stripURLQueryFragment(c.SourceURL), ValueMasked: "[REDACTED]"})
 		}
 		return marshal(map[string]any{"recorded": len(sensitive), "unknown": masked})
 	case "record_finding":
@@ -259,3 +259,12 @@ func redactSurface(s recon.Surface) recon.Surface {
 }
 
 func isBudget(err error) bool { return errors.Is(err, httpengine.ErrBudget) }
+
+// stripURLQueryFragment drops the query and fragment from a URL, which may
+// carry tokens, before it is sent to the provider.
+func stripURLQueryFragment(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		return u[:i]
+	}
+	return u
+}

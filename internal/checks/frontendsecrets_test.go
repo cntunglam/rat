@@ -1,8 +1,10 @@
 package checks
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/recon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,9 +57,45 @@ func TestClassifySecret_Sensitive(t *testing.T) {
 		assert.Equal(t, Sensitive, class, tc.v)
 		assert.Equal(t, tc.sev, sev, tc.v)
 	}
-	class, sev := ClassifySecret(recon.SecretCandidate{Value: "Zk3pQ9vL2xR8mT5wN7bY4cH1", Kind: "client_secret"})
+	class, sev := ClassifySecret(recon.SecretCandidate{Value: "ASIAIOSFODNN7EXAMPLE", Kind: "x"})
 	assert.Equal(t, Sensitive, class)
-	assert.Equal(t, "high", sev)
+	assert.Equal(t, "critical", sev)
+}
+
+func TestClassifySecret_StripeTestKeysAreMedium(t *testing.T) {
+	for _, v := range []string{"sk_test_51H8abcdefghijklmnop", "rk_test_51H8abcdefghijklmnop"} {
+		class, sev := ClassifySecret(recon.SecretCandidate{Value: v, Kind: "x"})
+		assert.Equal(t, Sensitive, class, v)
+		assert.Equal(t, "medium", sev, v)
+	}
+}
+
+func TestClassifySecret_GenericEntropyIsUnknownNotSensitive(t *testing.T) {
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIn0.abcDEF123xyz456"
+	class, sev := ClassifySecret(recon.SecretCandidate{Value: jwt, Kind: "token"})
+	assert.Equal(t, Unknown, class)
+	assert.Empty(t, sev)
+	class, _ = ClassifySecret(recon.SecretCandidate{Value: "Zk3pQ9vL2xR8mT5wN7bY4cH1", Kind: "client_secret"})
+	assert.Equal(t, Unknown, class)
+}
+
+func TestFrontendSecretFindings_SameAssetSecretsGetDistinctEndpoints(t *testing.T) {
+	aws, stripe := "AKIAIOSFODNN7EXAMPLE", "sk_live_51H8abcdefghijklmnop"
+	s := recon.Surface{FrontendSecrets: []recon.SecretCandidate{
+		{Value: aws, Kind: "aws", SourceURL: "https://a/app.js"},
+		{Value: stripe, Kind: "stripe", SourceURL: "https://a/app.js"},
+	}}
+	sens, _ := FrontendSecretFindings(s)
+	require.Len(t, sens, 2)
+	assert.NotEqual(t, sens[0].Endpoint, sens[1].Endpoint)
+	st := finding.NewStore()
+	for _, f := range sens {
+		assert.NotContains(t, f.Endpoint, aws)
+		assert.NotContains(t, f.Endpoint, stripe)
+		assert.True(t, strings.HasPrefix(f.Endpoint, "https://a/app.js#"))
+		st.Add(f)
+	}
+	assert.Len(t, st.List(), 2)
 }
 
 func TestClassifySecret_Unknown(t *testing.T) {
@@ -93,7 +131,7 @@ func TestFrontendSecretFindings_FindingHasSourceAndKind(t *testing.T) {
 	sens, _ := FrontendSecretFindings(s)
 	require.Len(t, sens, 1)
 	f := sens[0]
-	assert.Equal(t, "https://a/app.js", f.Endpoint)
+	assert.True(t, strings.HasPrefix(f.Endpoint, "https://a/app.js#"))
 	assert.Equal(t, "Exposed aws in frontend asset", f.Title)
 	assert.NotEmpty(t, f.Consequence)
 	assert.NotEmpty(t, f.Remediation)

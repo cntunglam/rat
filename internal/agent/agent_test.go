@@ -455,7 +455,7 @@ func TestRun_ScanFrontendSecretsRecordsSensitiveAsVerified(t *testing.T) {
 	require.Len(t, fs, 1)
 	assert.Equal(t, "exposed-secret", fs[0].Class)
 	assert.False(t, fs[0].Unverified)
-	assert.Equal(t, "http://t/app.js", fs[0].Endpoint)
+	assert.True(t, strings.HasPrefix(fs[0].Endpoint, "http://t/app.js#"))
 	b, _ := json.Marshal(fs[0].Evidence)
 	assert.Contains(t, string(b), "sk_live_SECRETVALUE1234567890")
 }
@@ -485,4 +485,25 @@ func TestRun_ScanFrontendSecretsEmptySurfaceNoCrash(t *testing.T) {
 	ag, _ := scanSurfaceAgent(t, e)
 	require.NoError(t, ag.Run(context.Background()))
 	assert.Empty(t, e.store.List())
+}
+
+func TestRun_ScanFrontendSecretsRecordsAllSameAssetSecrets(t *testing.T) {
+	e := setup(t, 20)
+	ag, p := scanSurfaceAgent(t, e,
+		recon.SecretCandidate{Value: "AKIAIOSFODNN7EXAMPLE", Kind: "aws", SourceURL: "http://t/app.js"},
+		recon.SecretCandidate{Value: "sk_live_SECRETVALUE1234567890", Kind: "stripe", SourceURL: "http://t/app.js"})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Len(t, e.store.List(), 2)
+	assert.Contains(t, p.Calls[1].Msgs[len(p.Calls[1].Msgs)-1].Text, `"recorded":2`)
+}
+
+func TestRun_ScanFrontendSecretsStripsQueryFromProviderURL(t *testing.T) {
+	e := setup(t, 20)
+	ag, p := scanSurfaceAgent(t, e,
+		recon.SecretCandidate{Value: "Zk3pQ9vL2xR8mT5wN7bY4cH1", Kind: "token", SourceURL: "http://t/b.js?tok=LEAKME#frag"})
+	require.NoError(t, ag.Run(context.Background()))
+	last := p.Calls[1].Msgs[len(p.Calls[1].Msgs)-1].Text
+	assert.Contains(t, last, "http://t/b.js")
+	assert.NotContains(t, last, "LEAKME")
+	assert.NotContains(t, last, "frag")
 }
