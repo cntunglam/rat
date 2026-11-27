@@ -26,6 +26,8 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`)},
 		{Name: "test_sqli", Description: "Test a URL query parameter for SQL injection (non-destructive, GET-only).",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
+		{Name: "test_reflected_xss", Description: "Test a URL query parameter for reflected XSS (non-destructive, GET-only).",
+			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
 			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string"},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
@@ -101,6 +103,16 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
 		f, err := checks.CheckSQLi(a.eng, args.URL, args.Param)
+		return a.checkResult(f, err)
+	case "test_reflected_xss":
+		var args struct {
+			URL   string `json:"url"`
+			Param string `json:"param"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		f, err := checks.CheckReflectedXSS(a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
 	case "record_finding":
 		var f finding.Finding

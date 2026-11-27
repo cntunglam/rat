@@ -398,3 +398,41 @@ func TestRun_SQLiUnknownArgsDoesNotCrash(t *testing.T) {
 	assert.Equal(t, "7", last.ToolCallID)
 	assert.Contains(t, last.Text, "invalid args")
 }
+
+func TestRun_ScriptedXSSThenRecordProducesVerifiedFinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>You searched for " + r.URL.Query().Get("q") + "</body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	e := env{srv, httpengine.New(nil, pol, 20), finding.NewStore()}
+	target := srv.URL + "/search?q=x"
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "test_reflected_xss", map[string]string{"url": target, "param": "q"})}},
+		llm.Response{ToolCalls: []llm.ToolCall{call("2", "record_finding", finding.Finding{Title: "XSS", Class: "reflected-xss", Severity: "medium", Endpoint: target, Consequence: "c", Remediation: "r"})}},
+		llm.Response{Text: "done"},
+	)
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Len(t, e.store.List(), 1)
+	f := e.store.List()[0]
+	assert.Equal(t, "reflected-xss", f.Class)
+	assert.False(t, f.Unverified)
+	assert.NotEmpty(t, f.Evidence)
+}
+
+func TestRun_XSSMalformedArgsDoesNotCrash(t *testing.T) {
+	e := setup(t, 20)
+	bad := llm.ToolCall{ID: "8", Name: "test_reflected_xss", Args: []byte(`{"url":`)}
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{bad}},
+		llm.Response{Text: "ok"},
+	)
+	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
+	require.Len(t, p.Calls, 2)
+	last := p.Calls[1].Msgs[len(p.Calls[1].Msgs)-1]
+	assert.Equal(t, "tool", last.Role)
+	assert.Equal(t, "8", last.ToolCallID)
+	assert.Contains(t, last.Text, "invalid args")
+}
