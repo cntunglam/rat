@@ -1,0 +1,125 @@
+package checks
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/lamcao/aipentest/internal/toolexec"
+)
+
+const nucleiCVE = `{"template-id":"CVE-2021-1234","info":{"name":"Some CVE","severity":"high","description":"bad","classification":{"cve-id":["CVE-2021-1234"]}},"type":"http","host":"http://a.test","matched-at":"http://a.test/vuln","matcher-status":true}`
+const nucleiMisconfig = `{"template-id":"exposed-config","info":{"name":"Exposed config","severity":"medium"},"matched-at":"http://a.test/.env"}`
+
+func nucleiPolicy() *policy.Engine {
+	return policy.New(config.Scope{InScope: []string{"a.test"}}, config.PolicyConfig{})
+}
+
+func fakeNuclei(out string) *toolexec.FakeRunner {
+	return &toolexec.FakeRunner{
+		Avail:  map[string]bool{"nuclei": true},
+		Stdout: map[string][]byte{"nuclei": []byte(out)},
+	}
+}
+
+func TestRunNuclei_ParsesCveAndMisconfig(t *testing.T) {
+	r := fakeNuclei(nucleiCVE + "\n" + nucleiMisconfig + "\n")
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	assert.False(t, skipped)
+	require.Len(t, fs, 2)
+	assert.Equal(t, "cve", fs[0].Class)
+	assert.Equal(t, "high", fs[0].Severity)
+	assert.Equal(t, "http://a.test/vuln", fs[0].Endpoint)
+	assert.Equal(t, "Some CVE", fs[0].Title)
+	assert.Equal(t, "misconfig", fs[1].Class)
+	assert.Equal(t, "medium", fs[1].Severity)
+	assert.Equal(t, "http://a.test/.env", fs[1].Endpoint)
+	require.Len(t, fs[0].Evidence, 1)
+	assert.Equal(t, nucleiCVE, fs[0].Evidence[0].Response.Body)
+	assert.Contains(t, fs[0].Evidence[0].Note, "CVE-2021-1234")
+	assert.NotEmpty(t, fs[1].Consequence)
+	assert.NotEmpty(t, fs[1].Remediation)
+}
+
+func TestRunNuclei_SkipsWhenNucleiAbsent(t *testing.T) {
+	r := &toolexec.FakeRunner{Avail: map[string]bool{}}
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	assert.True(t, skipped)
+	assert.Nil(t, fs)
+	assert.Empty(t, r.Calls)
+}
+
+func TestRunNuclei_RefusesOutOfScopeTarget(t *testing.T) {
+	r := fakeNuclei(nucleiCVE)
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test", "http://b.test"})
+	require.NoError(t, err)
+	assert.False(t, skipped)
+	assert.NotEmpty(t, fs)
+	require.Len(t, r.Calls, 1)
+	assert.NotContains(t, strings.Join(r.Calls[0], " "), "b.test")
+	assert.Contains(t, strings.Join(r.Calls[0], " "), "http://a.test")
+}
+
+func TestRunNuclei_PassesNonDestructiveExcludeTags(t *testing.T) {
+	r := fakeNuclei("")
+	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	require.Len(t, r.Calls, 1)
+	args := r.Calls[0]
+	i := indexOf(args, "-exclude-tags")
+	require.GreaterOrEqual(t, i, 0)
+	assert.Equal(t, "dos,intrusive,fuzzing", args[i+1])
+	assert.Contains(t, args, "-jsonl")
+	assert.Contains(t, args, "-silent")
+	assert.Contains(t, args, "-disable-update-check")
+}
+
+func TestRunNuclei_MalformedLineIgnored(t *testing.T) {
+	r := fakeNuclei("not json\n\n" + nucleiMisconfig + "\n{broken\n")
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "misconfig", fs[0].Class)
+}
+
+func TestRunNuclei_SkipsWhenNoInScopeTargets(t *testing.T) {
+	r := fakeNuclei(nucleiCVE)
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://b.test"})
+	require.NoError(t, err)
+	assert.True(t, skipped)
+	assert.Nil(t, fs)
+	assert.Empty(t, r.Calls)
+}
+
+func TestRunNuclei_NonZeroExitWithOutputStillParsed(t *testing.T) {
+	r := fakeNuclei(nucleiCVE)
+	r.Errs = map[string]error{"nuclei": errors.New("exit status 1")}
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	assert.Len(t, fs, 1)
+}
+
+func TestRunNuclei_ErrorWithNoOutputIsReturned(t *testing.T) {
+	r := fakeNuclei("")
+	r.Errs = map[string]error{"nuclei": errors.New("boom")}
+	_, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	assert.Error(t, err)
+	assert.False(t, skipped)
+}
+
+func indexOf(s []string, v string) int {
+	for i, x := range s {
+		if x == v {
+			return i
+		}
+	}
+	return -1
+}

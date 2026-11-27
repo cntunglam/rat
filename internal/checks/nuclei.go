@@ -1,0 +1,106 @@
+package checks
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"regexp"
+	"strings"
+
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/lamcao/aipentest/internal/toolexec"
+)
+
+var nucleiCVERe = regexp.MustCompile(`(?i)^cve-`)
+
+type nucleiResult struct {
+	TemplateID string `json:"template-id"`
+	Info       struct {
+		Name           string `json:"name"`
+		Severity       string `json:"severity"`
+		Description    string `json:"description"`
+		Remediation    string `json:"remediation"`
+		Classification struct {
+			CVEID any `json:"cve-id"`
+		} `json:"classification"`
+	} `json:"info"`
+	Host      string `json:"host"`
+	MatchedAt string `json:"matched-at"`
+}
+
+// RunNuclei runs nuclei (non-destructive templates only) against the
+// policy-approved subset of targets and converts its JSONL output to findings.
+// nuclei runs outside our HTTP engine, so only in-scope targets are ever passed.
+// skipped is true when nuclei is absent or no target is in scope.
+func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string) (findings []finding.Finding, skipped bool, err error) {
+	if !r.Available("nuclei") {
+		return nil, true, nil
+	}
+	args := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing"}
+	n := 0
+	for _, t := range targets {
+		if pol.Check("GET", t).Allowed {
+			args = append(args, "-target", t)
+			n++
+		}
+	}
+	if n == 0 {
+		return nil, true, nil
+	}
+
+	stdout, _, runErr := r.Run(ctx, "nuclei", args...)
+	sc := bufio.NewScanner(bytes.NewReader(stdout))
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var res nucleiResult
+		if json.Unmarshal([]byte(line), &res) != nil || res.TemplateID == "" {
+			continue
+		}
+		findings = append(findings, nucleiFinding(res, line))
+	}
+	if runErr != nil && len(findings) == 0 {
+		return nil, false, runErr
+	}
+	return findings, false, nil
+}
+
+func nucleiFinding(res nucleiResult, raw string) finding.Finding {
+	class := "misconfig"
+	if nucleiCVERe.MatchString(res.TemplateID) || res.Info.Classification.CVEID != nil {
+		class = "cve"
+	}
+	endpoint := res.MatchedAt
+	if endpoint == "" {
+		endpoint = res.Host
+	}
+	title := res.Info.Name
+	if title == "" {
+		title = res.TemplateID
+	}
+	consequence := res.Info.Description
+	if consequence == "" {
+		consequence = "nuclei template " + res.TemplateID + " matched, indicating a known vulnerability or misconfiguration that may be exploitable."
+	}
+	remediation := res.Info.Remediation
+	if remediation == "" {
+		remediation = "Review the nuclei template " + res.TemplateID + " references, then patch or reconfigure the affected component."
+	}
+	return finding.Finding{
+		Title:       title,
+		Class:       class,
+		Severity:    strings.ToLower(res.Info.Severity),
+		Endpoint:    endpoint,
+		Consequence: consequence,
+		Remediation: remediation,
+		Evidence: []finding.Evidence{{
+			Response: finding.CapturedResponse{Body: raw},
+			Note:     "detected by nuclei template " + res.TemplateID,
+		}},
+	}
+}
