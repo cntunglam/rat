@@ -164,8 +164,8 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		ev, native := a.rawEvidenceFor(f)
 		f.Evidence = ev
 		// Credibility gate: a finding is verified only when a successful
-		// endpoint-matched native check backs it. Otherwise it is kept but
-		// flagged unverified so it is never presented as proven.
+		// endpoint- and class-matched native check backs it. Otherwise it is
+		// kept but flagged unverified so it is never presented as proven.
 		f.Unverified = !native
 		id := a.store.Add(f)
 		return marshal(map[string]string{"recorded": id})
@@ -213,12 +213,17 @@ func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {
 }
 
 // rawEvidenceFor returns the raw evidence to attach to f and whether it came
-// from a successful native check. Native-check evidence verifies the finding;
-// a plain http_request capture may be attached as support but never verifies,
-// so the finding is flagged unverified in that case.
+// from a successful native check. A native candidate verifies f only when it
+// matches on BOTH endpoint and class, so a same-endpoint probe of a different
+// class never vouches for an unrelated finding. A plain http_request capture
+// may be attached as support but never verifies, so the finding is flagged
+// unverified in that case.
 func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native bool) {
 	for i := len(a.candidates) - 1; i >= 0; i-- {
-		if a.candidates[i].Endpoint == f.Endpoint {
+		// A candidate verifies f only when both endpoint AND class match. A
+		// same-endpoint candidate of a different class (e.g. a sql-injection
+		// probe) must never vouch for an unrelated finding (e.g. reflected-xss).
+		if a.candidates[i].Endpoint == f.Endpoint && a.candidates[i].Class == f.Class {
 			return a.candidates[i].Evidence, true
 		}
 	}
@@ -286,13 +291,24 @@ func redactHeaderValue(name, value string) string {
 
 // redactSurface returns a copy of the recon surface with frontend secret values
 // masked; a bare secret (AKIA…, a JWT) has no key context for llm.Redact, so
-// the whole value is replaced. Kind and SourceURL are kept so the model can act.
+// the whole value is replaced. Kind is kept so the model can act; endpoint and
+// SourceURL have their query/fragment stripped in case a token rides there.
 func redactSurface(s recon.Surface) recon.Surface {
-	out := recon.Surface{Endpoints: s.Endpoints}
+	var out recon.Surface
+	// Endpoints are URL-ish references scraped from href/src/fetch and may carry
+	// a token in a query string, so strip the query/fragment before the provider
+	// sees them. Copy into a new slice so the raw surface is never mutated.
+	if s.Endpoints != nil {
+		out.Endpoints = make([]string, len(s.Endpoints))
+		for i, e := range s.Endpoints {
+			out.Endpoints[i] = stripURLQueryFragment(e)
+		}
+	}
 	if s.FrontendSecrets != nil {
 		out.FrontendSecrets = make([]recon.SecretCandidate, len(s.FrontendSecrets))
 		for i, c := range s.FrontendSecrets {
 			c.Value = "[REDACTED]"
+			c.SourceURL = stripURLQueryFragment(c.SourceURL)
 			out.FrontendSecrets[i] = c
 		}
 	}

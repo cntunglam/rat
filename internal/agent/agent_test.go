@@ -62,7 +62,9 @@ func compareCall(e env) llm.ToolCall {
 }
 
 func recordCall(e env) llm.ToolCall {
-	return call("2", "record_finding", finding.Finding{Title: "IDOR", Class: "bola", Severity: "high", Endpoint: e.srv.URL + "/orders/1", Consequence: "c", Remediation: "r"})
+	// Class must match the native check's emitted class (compare_access ->
+	// "broken-access-control") for the finding to be verified under the class gate.
+	return call("2", "record_finding", finding.Finding{Title: "IDOR", Class: "broken-access-control", Severity: "high", Endpoint: e.srv.URL + "/orders/1", Consequence: "c", Remediation: "r"})
 }
 
 func TestRun_ScriptedCompareThenRecordProducesFinding(t *testing.T) {
@@ -648,4 +650,93 @@ func TestRun_VariedProductiveWorkNotStalled(t *testing.T) {
 	require.NoError(t, ag.Run(context.Background()))
 	assert.Equal(t, OutcomeCompleted, ag.Outcome())
 	assert.Len(t, e.store.List(), 1)
+}
+
+// TestRawEvidenceFor_DifferentClassSameEndpointNotVerified proves the class
+// gate: a native candidate verifies a record_finding only when BOTH Endpoint
+// and Class match. A sql-injection candidate must not verify a reflected-xss
+// finding at the same endpoint; a same-class candidate must.
+func TestRawEvidenceFor_DifferentClassSameEndpointNotVerified(t *testing.T) {
+	target := "http://app.test/item?id=1"
+	ev := []finding.Evidence{{
+		Request:  finding.CapturedRequest{Method: "GET", URL: target},
+		Response: finding.CapturedResponse{Status: 500},
+		Note:     "sql error signature",
+	}}
+	recordXSS := call("1", "record_finding", finding.Finding{
+		Title: "XSS", Class: "reflected-xss", Severity: "medium",
+		Endpoint: target, Consequence: "c", Remediation: "r",
+	})
+
+	// Different class, same endpoint: not verified.
+	e := setup(t, 20)
+	ag := e.agent(llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{recordXSS}},
+		llm.Response{Text: "done"},
+	), config.Budgets{})
+	ag.candidates = []finding.Finding{{Class: "sql-injection", Endpoint: target, Evidence: ev}}
+	require.NoError(t, ag.Run(context.Background()))
+	require.Len(t, e.store.List(), 1)
+	f := e.store.List()[0]
+	assert.Equal(t, "reflected-xss", f.Class)
+	assert.True(t, f.Unverified, "a different-class candidate must not verify the finding")
+
+	// Same class, same endpoint: verified (positive contrast).
+	e2 := setup(t, 20)
+	ag2 := e2.agent(llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{recordXSS}},
+		llm.Response{Text: "done"},
+	), config.Budgets{})
+	ag2.candidates = []finding.Finding{{Class: "reflected-xss", Endpoint: target, Evidence: ev}}
+	require.NoError(t, ag2.Run(context.Background()))
+	require.Len(t, e2.store.List(), 1)
+	f2 := e2.store.List()[0]
+	assert.False(t, f2.Unverified, "a same-class candidate must verify the finding")
+	assert.NotEmpty(t, f2.Evidence)
+
+	// Keep-scanning case: the newest candidate at the endpoint is the wrong
+	// class; the gate must skip it and still find the older matching candidate
+	// rather than stopping at the first endpoint match.
+	e3 := setup(t, 20)
+	ag3 := e3.agent(llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{recordXSS}},
+		llm.Response{Text: "done"},
+	), config.Budgets{})
+	ag3.candidates = []finding.Finding{
+		{Class: "reflected-xss", Endpoint: target, Evidence: ev},
+		{Class: "sql-injection", Endpoint: target, Evidence: ev}, // newest, wrong class
+	}
+	require.NoError(t, ag3.Run(context.Background()))
+	require.Len(t, e3.store.List(), 1)
+	f3 := e3.store.List()[0]
+	assert.False(t, f3.Unverified, "the gate must keep scanning past a wrong-class match to the matching candidate")
+	assert.NotEmpty(t, f3.Evidence)
+}
+
+// TestRun_SurfaceSourceURLQueryStrippedToProvider proves redactSurface strips
+// query strings from secret SourceURLs so a token there is not sent to the
+// provider, while the agent's raw surface is left unmutated.
+func TestRun_SurfaceSourceURLQueryStrippedToProvider(t *testing.T) {
+	e := setup(t, 20)
+	surface := recon.Surface{
+		Endpoints:       []string{"https://app/api?session=LEAKTOKEN"},
+		FrontendSecrets: []recon.SecretCandidate{{Value: "someval", Kind: "token", SourceURL: "https://app/x?token=LEAKTOKEN"}},
+	}
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
+		llm.Response{},
+	)
+	ag.p = p
+	require.NoError(t, ag.Run(context.Background()))
+
+	joined := toolMessages(p)
+	assert.NotContains(t, joined, "LEAKTOKEN", "a token in a surface URL query must not reach the provider")
+	// These substrings are only produced when the query/fragment is stripped:
+	// the base URL is immediately followed by a closing quote.
+	assert.Contains(t, joined, `"SourceURL":"https://app/x"`, "secret SourceURL query must be stripped")
+	assert.Contains(t, joined, `"Endpoints":["https://app/api"]`, "endpoint URL query must be stripped")
+	// The agent's raw surface stays intact for the store/report.
+	assert.Equal(t, "https://app/x?token=LEAKTOKEN", ag.surface.FrontendSecrets[0].SourceURL)
+	assert.Equal(t, "https://app/api?session=LEAKTOKEN", ag.surface.Endpoints[0])
 }
