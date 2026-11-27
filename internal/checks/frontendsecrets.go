@@ -31,7 +31,6 @@ type secretRule struct {
 
 var (
 	kindSecretish = regexp.MustCompile(`(?i)secret|password|passwd|token`)
-	kindFirebase  = regexp.MustCompile(`(?i)firebase`)
 )
 
 // secretRules is checked in order; the first match wins. Publishable rules come
@@ -39,8 +38,8 @@ var (
 var secretRules = []secretRule{
 	{value: regexp.MustCompile(`^pk_(live|test)_`), class: Publishable},
 	{value: regexp.MustCompile(`^AIza[0-9A-Za-z_-]{20,}`), class: Publishable},
+	{value: regexp.MustCompile(`^pk\.eyJ`), class: Publishable}, // Mapbox public token
 	{value: regexp.MustCompile(`^6L[0-9A-Za-z_-]{30,}$`), class: Publishable},
-	{kind: kindFirebase, class: Publishable}, // Firebase config apiKey
 
 	{value: regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`), class: Sensitive, severity: "critical"},
 	{value: regexp.MustCompile(`^AKIA[0-9A-Z]{16}$`), class: Sensitive, severity: "critical"},

@@ -19,8 +19,23 @@ func TestClassifySecret_Publishable(t *testing.T) {
 		assert.Equal(t, Publishable, class, v)
 		assert.Empty(t, sev, v)
 	}
-	class, _ := ClassifySecret(recon.SecretCandidate{Value: "anything-opaque", Kind: "firebase_apikey"})
+	// Firebase web config apiKey is AIza..., covered by the value rule.
+	class, _ := ClassifySecret(recon.SecretCandidate{Value: "AIzaSyA1234567890abcdefghijklmnopqrstuv", Kind: "firebase_apikey"})
 	assert.Equal(t, Publishable, class)
+}
+
+func TestClassifySecret_MapboxPublicTokenPublishable(t *testing.T) {
+	class, sev := ClassifySecret(recon.SecretCandidate{Value: "pk.eyJ1IjoiZXhhbXBsZSIsImEiOiJhYmMxMjMifQ.abcdEFGH", Kind: "token"})
+	assert.Equal(t, Publishable, class)
+	assert.Empty(t, sev)
+}
+
+func TestClassifySecret_FirebaseKindDoesNotMaskSensitiveValue(t *testing.T) {
+	for _, v := range []string{"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "AKIAIOSFODNN7EXAMPLE", "sk_live_51H8abcdefghijklmnop"} {
+		class, sev := ClassifySecret(recon.SecretCandidate{Value: v, Kind: "firebase_admin"})
+		assert.Equal(t, Sensitive, class, v)
+		assert.Equal(t, "critical", sev, v)
+	}
 }
 
 func TestClassifySecret_Sensitive(t *testing.T) {
