@@ -83,17 +83,14 @@ func TestDiscover_MergesOpenAPISpecEndpoints(t *testing.T) {
 }
 
 func TestDiscover_StaysInScope(t *testing.T) {
-	var offHits int
-	off := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		offHits++
-		_, _ = w.Write([]byte(`<script>fetch("/api/offscope")</script>`))
-	}))
-	defer off.Close()
-	// Different hostname for the off-scope server: localhost vs 127.0.0.1.
-	offURL := "http://localhost:" + off.Listener.Addr().String()[len("127.0.0.1:"):]
-	srv := site(t, `<a href="`+offURL+`/x">x</a><a href="/in">in</a>`, ``)
-	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	// An absolute link to a genuinely out-of-scope (non-loopback) host must be
+	// refused by the engine, not crawled. (Loopback aliases like localhost vs
+	// 127.0.0.1 are treated as in scope by design, so the off-scope host here is
+	// a real external name.)
+	srv := site(t, `<a href="http://offscope.example.com/x">x</a><a href="/in">in</a>`, ``)
+	eng := newEngine(t, srv.URL)
+	_, err := Discover(context.Background(), eng, []string{srv.URL + "/"}, "")
 	require.NoError(t, err)
-	assert.Equal(t, 0, offHits, "off-scope host must not be contacted")
-	assert.NotContains(t, s.Endpoints, "/api/offscope")
+	assert.Positive(t, eng.BlockedOutOfScope(),
+		"the off-scope link must be blocked by the engine, not silently skipped")
 }

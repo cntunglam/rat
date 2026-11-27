@@ -37,7 +37,7 @@ func (e *Engine) Check(method, rawURL string) Decision {
 	if err != nil || u.Hostname() == "" {
 		return deny("invalid or hostless URL %q: out of scope", rawURL)
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := canonLoopback(strings.TrimSuffix(strings.ToLower(u.Hostname()), "."))
 	p := path.Clean("/" + u.Path)
 
 	for _, pat := range e.scope.OutOfScope {
@@ -68,6 +68,21 @@ func (e *Engine) Check(method, rawURL string) Decision {
 	return Decision{Allowed: true, Reason: "in scope and permitted by policy"}
 }
 
+// canonLoopback maps every loopback host form to a single token so that a
+// scope entry written as "localhost" matches a request to "127.0.0.1" (and
+// vice versa, incl. IPv6 ::1 and the 127.0.0.0/8 range). Non-loopback hosts —
+// and host globs like "*.example.com" — are returned unchanged.
+func canonLoopback(h string) string {
+	switch h {
+	case "localhost", "127.0.0.1", "::1", "0.0.0.0":
+		return "127.0.0.1"
+	}
+	if strings.HasPrefix(h, "127.") {
+		return "127.0.0.1"
+	}
+	return h
+}
+
 func isIdempotent(method string) bool {
 	switch strings.ToUpper(method) {
 	case "GET", "HEAD", "OPTIONS":
@@ -83,7 +98,7 @@ func isIdempotent(method string) bool {
 // pattern is simply no match.
 func matchPattern(pattern, host, p string, deny bool) bool {
 	hostPat, pathPat, hasPath := strings.Cut(pattern, "/")
-	if !globMatch(strings.ToLower(hostPat), host, deny) {
+	if !globMatch(canonLoopback(strings.ToLower(hostPat)), host, deny) {
 		return false
 	}
 	if !hasPath {

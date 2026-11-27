@@ -2,7 +2,9 @@
 
 ## Executive Summary
 
-{{if .}}{{range .}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
+{{if gt .OutOfScopeBlocked 0}}> ⚠ **{{.OutOfScopeBlocked}} request(s) were blocked as out of scope.** No findings here does NOT mean the target is clean — confirm the scope covers the hosts actually under test, then re-run.
+
+{{end}}{{if .Findings}}{{range .Findings}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
 
 - **Severity:** {{.Severity}}
 - **Why it matters:** {{.Consequence}}
@@ -12,7 +14,7 @@
 
 {{end}}## Technical Report
 
-{{range .}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
+{{range .Findings}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
 
 - **Class:** {{.Class}}
 - **Severity:** {{.Severity}}

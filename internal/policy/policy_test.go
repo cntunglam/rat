@@ -111,3 +111,19 @@ func TestCheck_PathTraversalAndHostCase(t *testing.T) {
 	require.False(t, e.Check("GET", "https://app.example.com/a/../internal/x").Allowed)
 	require.True(t, e.Check("GET", "https://APP.Example.COM/home").Allowed)
 }
+
+func TestCheck_LoopbackAliasesAreEquivalent(t *testing.T) {
+	// in_scope uses 127.0.0.1; a request to localhost/::1 must still be allowed.
+	e := New(config.Scope{InScope: []string{"127.0.0.1"}}, config.PolicyConfig{})
+	for _, u := range []string{
+		"http://localhost:8080/api/invoices/1",
+		"http://127.0.0.1:8080/api/invoices/1",
+		"http://[::1]:8080/api/x",
+	} {
+		require.True(t, e.Check("GET", u).Allowed, u)
+	}
+	// reverse: in_scope localhost matches a 127.0.0.1 request; non-loopback still rejected.
+	e2 := New(config.Scope{InScope: []string{"localhost"}}, config.PolicyConfig{})
+	require.True(t, e2.Check("GET", "http://127.0.0.1:8080/x").Allowed)
+	require.False(t, e2.Check("GET", "http://example.com/x").Allowed)
+}

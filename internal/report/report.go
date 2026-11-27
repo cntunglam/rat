@@ -36,13 +36,29 @@ func fence(s string) string {
 
 func inc(i int) int { return i + 1 }
 
+// RunStats carries run-level context the report surfaces alongside findings.
+type RunStats struct {
+	// OutOfScopeBlocked is how many requests were refused for being out of
+	// scope. A high count — especially with zero findings — warns the reader
+	// that the scope may not cover the hosts under test, so "no findings" is
+	// not a clean bill of health.
+	OutOfScopeBlocked int
+}
+
+// reportData is the template root: findings plus run-level context.
+type reportData struct {
+	Findings          []finding.Finding
+	OutOfScopeBlocked int
+}
+
 // Render writes report.md, report.html and findings.json into outDir,
 // creating it if needed.
-func Render(store *finding.Store, outDir string) error {
+func Render(store *finding.Store, stats RunStats, outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
 	findings := store.List()
+	data := reportData{Findings: findings, OutOfScopeBlocked: stats.OutOfScopeBlocked}
 
 	mdSrc, err := templates.ReadFile("templates/report.md.tmpl")
 	if err != nil {
@@ -53,7 +69,7 @@ func Render(store *finding.Store, outDir string) error {
 		return err
 	}
 	var md bytes.Buffer
-	if err := mdT.Execute(&md, findings); err != nil {
+	if err := mdT.Execute(&md, data); err != nil {
 		return err
 	}
 
@@ -66,7 +82,7 @@ func Render(store *finding.Store, outDir string) error {
 		return err
 	}
 	var html bytes.Buffer
-	if err := htmlT.Execute(&html, findings); err != nil {
+	if err := htmlT.Execute(&html, data); err != nil {
 		return err
 	}
 

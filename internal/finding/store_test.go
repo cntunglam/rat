@@ -46,3 +46,16 @@ func TestStore_ExportJSONRoundTrips(t *testing.T) {
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
 	require.Equal(t, s.List(), got)
 }
+
+func TestStore_DedupesSameClassEndpointDifferentTitle(t *testing.T) {
+	s := NewStore()
+	f1 := sample()
+	f1.Title = "IDOR on users"
+	f2 := sample()
+	f2.Title = "Broken access control (IDOR) - users endpoint"
+	a := s.Add(f1)
+	b := s.Add(f2)
+	require.Equal(t, a, b)            // same class+endpoint -> deduped despite different titles
+	require.Len(t, s.List(), 1)
+	require.Equal(t, "IDOR on users", s.List()[0].Title) // first one wins
+}

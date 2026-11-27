@@ -30,7 +30,7 @@ func sampleStore() *finding.Store {
 func render(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	require.NoError(t, Render(sampleStore(), dir))
+	require.NoError(t, Render(sampleStore(), RunStats{}, dir))
 	return dir
 }
 
@@ -83,7 +83,7 @@ func TestRender_MarksUnverifiedFindingsInBothTiers(t *testing.T) {
 		Unverified: true,
 	})
 	dir := t.TempDir()
-	require.NoError(t, Render(s, dir))
+	require.NoError(t, Render(s, RunStats{}, dir))
 
 	for _, name := range []string{"report.md", "report.html"} {
 		body := read(t, dir, name)
@@ -102,4 +102,17 @@ func TestRender_HTMLEscapesEvidence(t *testing.T) {
 	html := read(t, render(t), "report.html")
 	require.NotContains(t, html, "<script>alert(1)</script>")
 	require.Contains(t, html, "&lt;script&gt;alert(1)&lt;/script&gt;")
+}
+
+func TestRender_WarnsOnOutOfScopeBlocks(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, Render(finding.NewStore(), RunStats{OutOfScopeBlocked: 42}, dir))
+	md, err := os.ReadFile(filepath.Join(dir, "report.md"))
+	require.NoError(t, err)
+	require.Contains(t, string(md), "42")
+	require.Contains(t, string(md), "out of scope")
+	html, err := os.ReadFile(filepath.Join(dir, "report.html"))
+	require.NoError(t, err)
+	require.Contains(t, string(html), "42")
+	require.Contains(t, string(html), "out of scope")
 }

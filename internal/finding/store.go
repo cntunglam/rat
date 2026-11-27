@@ -19,13 +19,15 @@ func NewStore() *Store {
 	return &Store{byKey: map[string]string{}}
 }
 
-// Add stores f and returns its ID. A finding with the same
-// Class+Endpoint+Title as an existing one is not added again; the existing ID
-// is returned.
+// Add stores f and returns its ID. A finding identified by the same
+// Class+Endpoint as an existing one is not added again (the first, evidence-
+// bearing one wins); the existing ID is returned. Keying on class+endpoint
+// (not the title) collapses the same vulnerability re-reported with different
+// wording — a finding IS its (class, endpoint).
 func (s *Store) Add(f Finding) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := f.Class + "|" + f.Endpoint + "|" + f.Title
+	key := f.Class + "|" + f.Endpoint
 	if id, ok := s.byKey[key]; ok {
 		return id
 	}

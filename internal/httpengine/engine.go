@@ -42,12 +42,23 @@ type Request struct {
 
 // Engine sends policy-checked, budgeted requests and captures evidence.
 type Engine struct {
-	accounts map[string]config.Account
-	pol      *policy.Engine
-	max      int64
-	used     atomic.Int64
-	client   *http.Client
+	accounts     map[string]config.Account
+	pol          *policy.Engine
+	max          int64
+	used         atomic.Int64
+	blockedScope atomic.Int64 // requests denied for being out of scope
+	blockedOther atomic.Int64 // requests denied by other policy (read-only, blocked path)
+	client       *http.Client
 }
+
+// BlockedOutOfScope reports how many requests the engine refused because the
+// URL was out of scope. A large count on a run that found nothing usually means
+// the scope config does not cover the hosts actually under test.
+func (e *Engine) BlockedOutOfScope() int { return int(e.blockedScope.Load()) }
+
+// BlockedByOtherPolicy reports requests denied for non-scope reasons
+// (read-only policy, blocked paths).
+func (e *Engine) BlockedByOtherPolicy() int { return int(e.blockedOther.Load()) }
 
 // New builds an Engine. maxRequests bounds total requests actually sent
 // (including followed redirect hops).
@@ -107,6 +118,11 @@ func (e *Engine) do(acct *config.Account, req Request) (finding.Evidence, error)
 		method = http.MethodGet
 	}
 	if d := e.pol.Check(method, req.URL); !d.Allowed {
+		if strings.Contains(d.Reason, "out of scope") {
+			e.blockedScope.Add(1)
+		} else {
+			e.blockedOther.Add(1)
+		}
 		return finding.Evidence{}, fmt.Errorf("%w: %s", ErrBlocked, d.Reason)
 	}
 	hr, err := http.NewRequest(method, req.URL, strings.NewReader(req.Body))

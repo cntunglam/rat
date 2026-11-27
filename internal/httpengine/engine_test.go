@@ -148,3 +148,11 @@ func TestDo_FlagsAuthFailure(t *testing.T) {
 		assert.NotZero(t, ev.Response.Status, "evidence still returned for %s", p)
 	}
 }
+
+func TestDo_CountsOutOfScopeBlocks(t *testing.T) {
+	e := New(nil, polFor(t, "127.0.0.1"), 10)
+	_, err := e.DoAnonymous(Request{Method: "GET", URL: "http://evil.example.com/x"})
+	require.ErrorIs(t, err, ErrBlocked)
+	require.Equal(t, 1, e.BlockedOutOfScope())
+	require.Equal(t, 0, e.BlockedByOtherPolicy())
+}
