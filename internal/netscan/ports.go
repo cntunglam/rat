@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -70,7 +72,9 @@ var sensitiveServices = []sensitiveService{
 	{title: "Elasticsearch", severity: "critical", names: []string{"elasticsearch"}},
 	{title: "Cassandra", severity: "critical", names: []string{"cassandra"}},
 	{title: "CouchDB", severity: "critical", names: []string{"couchdb"}},
-	{title: "Oracle Database", severity: "critical", names: []string{"oracle"}},
+	// oracle-tns is the Oracle DB listener; bare "oracle" would mislabel Oracle
+	// HTTP Server / WebLogic / GlassFish (whose product strings contain "oracle").
+	{title: "Oracle Database", severity: "critical", names: []string{"oracle-tns"}},
 	{title: "Microsoft SQL Server", severity: "critical", names: []string{"ms-sql", "mssql"}},
 	// critical — infrastructure control planes (port-only)
 	{title: "Docker Engine API", severity: "critical", ports: []int{2375, 2376}},
@@ -116,6 +120,9 @@ type nmapPort struct {
 		Name    string `xml:"name,attr"`
 		Product string `xml:"product,attr"`
 		Version string `xml:"version,attr"`
+		// Method is how nmap identified the service: "probed" (a real banner was
+		// matched) or "table" (guessed from the port number, no banner).
+		Method string `xml:"method,attr"`
 	} `xml:"service"`
 }
 
@@ -126,6 +133,7 @@ type openPort struct {
 	name    string
 	product string
 	version string
+	method  string // nmap service detection method: "probed" or "table".
 }
 
 // PortScan runs an edge-aware, non-aggressive nmap scan over the in-scope IPs
@@ -146,9 +154,16 @@ func PortScan(ctx context.Context, r toolexec.Runner, pol *policy.Engine, ips []
 
 	var scoped []string
 	for _, ip := range ips {
-		if pol.CheckIP(ip) {
-			scoped = append(scoped, ip)
+		if !pol.CheckIP(ip) {
+			continue
 		}
+		// IPv6 is a non-goal: nmap needs -6 for v6 targets, which buildRuns does
+		// not pass, so a v6 IP would be silently skipped and look "scanned clean".
+		// Drop v6 addresses outright instead.
+		if parsed := net.ParseIP(ip); parsed == nil || parsed.To4() == nil {
+			continue
+		}
+		scoped = append(scoped, ip)
 	}
 	if len(scoped) == 0 {
 		return nil, true, nil
@@ -197,6 +212,7 @@ func PortScan(ctx context.Context, r toolexec.Runner, pol *policy.Engine, ips []
 					name:    p.Service.Name,
 					product: p.Service.Product,
 					version: p.Service.Version,
+					method:  p.Service.Method,
 				}
 			}
 		}
@@ -213,13 +229,30 @@ func PortScan(ctx context.Context, r toolexec.Runner, pol *policy.Engine, ips []
 	for ip, byPort := range merged {
 		edge := len(byPort) > edgePortThreshold
 		for _, p := range byPort {
-			svc, matchedBy, ok := classify(p)
+			svc, matchedByName, desc, ok := classify(p)
 			if !ok {
 				continue // bare / non-sensitive open port is never a finding.
 			}
-			findings = append(findings, buildFinding(ip, p, svc, matchedBy, edge))
+			// Edge adaptation by match confidence: a probe-confirmed service
+			// (name matched AND nmap got a real banner) is believed even on an
+			// edge host — a load balancer does not speak Postgres. A port-only
+			// match, or a service nmap merely guessed from the port (method
+			// "table"), is low-confidence and, on an edge-fronted host, is
+			// downgraded to "low" rather than reported at full severity.
+			probeConfirmed := matchedByName && p.method == "probed"
+			downgrade := edge && !probeConfirmed
+			findings = append(findings, buildFinding(ip, p, svc, desc, edge, downgrade))
 		}
 	}
+	// Deterministic order: map iteration is random, so sort by IP then port.
+	slices.SortFunc(findings, func(a, b finding.Finding) int {
+		ai, ap := splitEndpoint(a.Endpoint)
+		bi, bp := splitEndpoint(b.Endpoint)
+		if c := strings.Compare(ai, bi); c != 0 {
+			return c
+		}
+		return ap - bp
+	})
 	return findings, false, nil
 }
 
@@ -252,38 +285,44 @@ func buildRuns(ips []string, opts ScanOpts) [][]string {
 	return runs
 }
 
-// classify matches an open port against the sensitiveServices table, returning
-// the matched rule and a human description of what matched (fingerprint vs.
-// well-known port). Port-number rules apply only to TCP.
-func classify(p openPort) (sensitiveService, string, bool) {
+// classify matches an open port against the sensitiveServices table. It returns
+// the matched rule, whether the match was by service name/product (matchedByName
+// — as opposed to by port number), a human description of what matched, and
+// whether anything matched. Port-number rules apply only to TCP.
+func classify(p openPort) (svc sensitiveService, matchedByName bool, desc string, ok bool) {
 	svcText := strings.ToLower(p.name + " " + p.product)
 	for _, s := range sensitiveServices {
 		for _, n := range s.names {
 			if strings.Contains(svcText, n) {
-				return s, fmt.Sprintf("service fingerprint %q", strings.TrimSpace(p.name+" "+p.product)), true
+				return s, true, fmt.Sprintf("service fingerprint %q", strings.TrimSpace(p.name+" "+p.product)), true
 			}
 		}
 		if p.proto == "tcp" {
 			for _, port := range s.ports {
 				if port == p.port {
-					return s, fmt.Sprintf("well-known %s port %d", s.title, p.port), true
+					return s, false, fmt.Sprintf("well-known %s port %d", s.title, p.port), true
 				}
 			}
 		}
 	}
-	return sensitiveService{}, "", false
+	return sensitiveService{}, false, "", false
 }
 
-func buildFinding(ip string, p openPort, svc sensitiveService, matchedBy string, edge bool) finding.Finding {
+func buildFinding(ip string, p openPort, svc sensitiveService, desc string, edge, downgrade bool) finding.Finding {
 	endpoint := fmt.Sprintf("%s:%d", ip, p.port)
-	note := fmt.Sprintf("nmap found %s exposed on %s (matched by %s).", svc.title, endpoint, matchedBy)
-	if edge {
-		note += fmt.Sprintf(" Host %s has more than %d open ports and is likely an edge/CDN/load-balancer front, so interpret this cautiously: the open port may belong to the fronting device rather than the origin.", ip, edgePortThreshold)
+	severity := svc.severity
+	note := fmt.Sprintf("nmap found %s exposed on %s (matched by %s).", svc.title, endpoint, desc)
+	switch {
+	case downgrade:
+		severity = "low"
+		note += fmt.Sprintf(" Port open on an edge-fronted host (%s, more than %d open ports); service not probe-confirmed — likely edge/LB noise, verify manually.", ip, edgePortThreshold)
+	case edge:
+		note += fmt.Sprintf(" Host %s is edge-fronted (more than %d open ports), but this service is probe-confirmed; verify it is the origin and not the fronting device.", ip, edgePortThreshold)
 	}
 	return finding.Finding{
 		Title:       fmt.Sprintf("Exposed %s on %s", svc.title, endpoint),
 		Class:       "exposed-service",
-		Severity:    svc.severity,
+		Severity:    severity,
 		Endpoint:    endpoint,
 		Consequence: fmt.Sprintf("%s is reachable on %s. A %s service exposed to the network can leak or allow tampering with its data and is a common initial-access or lateral-movement target.", svc.title, endpoint, svc.title),
 		Remediation: fmt.Sprintf("Restrict access to %s so it is reachable only from trusted hosts (firewall / security group / bind to a private interface) and require authentication; do not expose it directly to the network.", endpoint),
@@ -323,6 +362,16 @@ func hostIP(h nmapHost) string {
 		return h.Addresses[0].Addr
 	}
 	return ""
+}
+
+// splitEndpoint splits an "ip:port" endpoint into its IP and numeric port.
+func splitEndpoint(ep string) (string, int) {
+	i := strings.LastIndex(ep, ":")
+	if i < 0 {
+		return ep, 0
+	}
+	port, _ := strconv.Atoi(ep[i+1:])
+	return ep[:i], port
 }
 
 func portCSV(ports []int) string {

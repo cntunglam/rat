@@ -11,15 +11,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// nmapXML wraps a set of <port> fragments in a single up host at addr.
-func nmapXML(addr string, ports string) []byte {
-	return []byte(`<nmaprun><host><status state="up"/><address addr="` + addr +
-		`" addrtype="ipv4"/><ports>` + ports + `</ports></host></nmaprun>`)
+// hostXML wraps a set of <port> fragments in a single up host at addr.
+func hostXML(addr, ports string) string {
+	return `<host><status state="up"/><address addr="` + addr +
+		`" addrtype="ipv4"/><ports>` + ports + `</ports></host>`
+}
+
+// nmapXML is a single-host nmaprun document.
+func nmapXML(addr, ports string) []byte {
+	return []byte(`<nmaprun>` + hostXML(addr, ports) + `</nmaprun>`)
+}
+
+// nmapXMLHosts is a multi-host nmaprun document.
+func nmapXMLHosts(hosts ...string) []byte {
+	return []byte(`<nmaprun>` + strings.Join(hosts, "") + `</nmaprun>`)
 }
 
 func portXML(proto, portid, state, name, product, version string) string {
+	return portXMLm(proto, portid, state, name, product, version, "")
+}
+
+// portXMLm adds the nmap service detection "method" attr ("probed" | "table").
+func portXMLm(proto, portid, state, name, product, version, method string) string {
+	m := ""
+	if method != "" {
+		m = ` method="` + method + `"`
+	}
 	return `<port protocol="` + proto + `" portid="` + portid + `"><state state="` + state +
-		`"/><service name="` + name + `" product="` + product + `" version="` + version + `"/></port>`
+		`"/><service name="` + name + `" product="` + product + `" version="` + version + `"` + m + `/></port>`
 }
 
 // openScope allows any IP so tests exercise scanning, not scope filtering.
@@ -60,21 +79,85 @@ func TestPortScan_BareOpenPortNotFlagged(t *testing.T) {
 	require.Empty(t, got)
 }
 
-func TestPortScan_EdgeHostDowngradesNonSensitive(t *testing.T) {
+// edgeHostXML builds a 25-open-port edge host: 24 non-sensitive filler ports
+// plus one redis described by the given detection method.
+func edgeHostXML(redisMethod string) []byte {
 	var b strings.Builder
-	// 24 non-sensitive filler ports (10000..10023) + one sensitive redis = 25 open.
 	for p := 10000; p < 10024; p++ {
 		b.WriteString(portXML("tcp", itoa(p), "open", "http", "", ""))
 	}
-	b.WriteString(portXML("tcp", "6379", "open", "redis", "Redis key-value store", "7.0.5"))
-	fr := fakeNmap(nmapXML("10.0.0.9", b.String()))
+	b.WriteString(portXMLm("tcp", "6379", "open", "redis", "Redis key-value store", "7.0.5", redisMethod))
+	return nmapXML("10.0.0.9", b.String())
+}
 
-	got, _, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.9"}, ScanOpts{})
+func TestPortScan_DowngradesLowConfidenceMatches(t *testing.T) {
+	// Low-confidence (nmap only guessed redis from the port, method="table") on
+	// an edge-fronted host => downgraded to "low" with the edge note.
+	t.Run("table-guessed match on edge host is downgraded", func(t *testing.T) {
+		fr := fakeNmap(edgeHostXML("table"))
+		got, _, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.9"}, ScanOpts{})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, "10.0.0.9:6379", got[0].Endpoint)
+		require.Equal(t, "low", got[0].Severity)
+		require.Contains(t, strings.ToLower(got[0].Evidence[0].Note), "edge")
+	})
+
+	// Probe-confirmed redis (a real banner) on the same edge host keeps its full
+	// critical severity — a load balancer does not actually speak Redis.
+	t.Run("probe-confirmed match on edge host keeps severity", func(t *testing.T) {
+		fr := fakeNmap(edgeHostXML("probed"))
+		got, _, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.9"}, ScanOpts{})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, "10.0.0.9:6379", got[0].Endpoint)
+		require.Equal(t, "critical", got[0].Severity)
+	})
+}
+
+func TestPortScan_OracleTNSMatchOnly(t *testing.T) {
+	// oracle-https is an HTTP server, not the DB listener: must NOT match.
+	frHTTP := fakeNmap(nmapXML("10.0.0.5", portXMLm("tcp", "443", "open", "oracle-https", "Oracle HTTP Server", "12c", "probed")))
+	got, _, err := PortScan(context.Background(), frHTTP, openScope(), []string{"10.0.0.5"}, ScanOpts{})
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	// oracle-tns is the Oracle DB listener: must match critical.
+	frTNS := fakeNmap(nmapXML("10.0.0.5", portXMLm("tcp", "1521", "open", "oracle-tns", "Oracle TNS listener", "11.2", "probed")))
+	got, _, err = PortScan(context.Background(), frTNS, openScope(), []string{"10.0.0.5"}, ScanOpts{})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	require.Equal(t, "10.0.0.9:6379", got[0].Endpoint)
 	require.Equal(t, "critical", got[0].Severity)
-	require.Contains(t, strings.ToLower(got[0].Evidence[0].Note), "edge")
+	require.Contains(t, got[0].Title, "Oracle Database")
+}
+
+func TestPortScan_SkipsIPv6(t *testing.T) {
+	// Host-only scope => CheckIP admits any IP; the v6 filter must still drop
+	// them so nmap is never invoked.
+	pol := policy.New(config.Scope{}, config.PolicyConfig{})
+	fr := fakeNmap(nmapXML("::1", ""))
+
+	got, skipped, err := PortScan(context.Background(), fr, pol, []string{"2001:db8::1", "::1"}, ScanOpts{})
+	require.NoError(t, err)
+	require.True(t, skipped)
+	require.Empty(t, got)
+	require.Empty(t, fr.Calls)
+}
+
+func TestPortScan_DeterministicOrder(t *testing.T) {
+	// Two hosts, each with one sensitive service; findings must come back sorted
+	// by IP then port regardless of map iteration order.
+	xml := nmapXMLHosts(
+		hostXML("10.0.0.9", portXMLm("tcp", "3306", "open", "mysql", "MySQL", "8.0", "probed")),
+		hostXML("10.0.0.5", portXMLm("tcp", "5432", "open", "postgresql", "PostgreSQL DB", "14.2", "probed")),
+	)
+	fr := fakeNmap(xml)
+
+	got, _, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.5", "10.0.0.9"}, ScanOpts{})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, "10.0.0.5:5432", got[0].Endpoint)
+	require.Equal(t, "10.0.0.9:3306", got[1].Endpoint)
 }
 
 func TestPortScan_SkipsWhenNmapAbsent(t *testing.T) {
