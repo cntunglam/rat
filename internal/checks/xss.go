@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 
+	xhtml "golang.org/x/net/html"
+
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 )
@@ -16,8 +18,8 @@ import (
 // XSS with a single non-destructive, GET-only request. A random marker wrapped
 // in HTML-significant characters (`"><marker>`) is injected; a finding is
 // returned only when the response is HTML (Content-Type contains text/html, or
-// is empty) and the literal, un-escaped `"><marker>` sequence appears in the
-// body. Escaped reflection, non-reflection and non-HTML content types yield
+// is empty) and tokenizing the body yields a start tag named after the marker
+// (the injected `<marker>` became a real element). Escaped reflection, non-reflection and non-HTML content types yield
 // nil, nil. A baseline fetch of the original value confirms the marker is not
 // already present. Engine errors are returned to the caller.
 func CheckReflectedXSS(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
@@ -49,10 +51,7 @@ func CheckReflectedXSS(eng *httpengine.Engine, rawURL, param string) (*finding.F
 
 	base, err := send(u.Query().Get(param))
 	if err != nil {
-		if errors.Is(err, httpengine.ErrAuthFailed) {
-			return nil, nil // no signal on an unauthenticated baseline
-		}
-		return nil, err
+		return nil, err // includes a wrapped ErrAuthFailed, as in sqli.go
 	}
 	if strings.Contains(base.Response.Body, marker) {
 		return nil, nil // impossible for a random marker; guards against echo-everything oracles
@@ -64,10 +63,10 @@ func CheckReflectedXSS(eng *httpengine.Engine, rawURL, param string) (*finding.F
 		}
 		return nil, err
 	}
-	if !htmlish(ev.Response.Headers) || !strings.Contains(ev.Response.Body, payload) {
+	if !htmlish(ev.Response.Headers) || !hasMarkerStartTag(ev.Response.Body, marker) {
 		return nil, nil
 	}
-	ev.Note = appendNote(ev.Note, "injected marker reflected with < > \" characters un-escaped in an HTML response")
+	ev.Note = appendNote(ev.Note, "HTML tokenization of the response shows the injected <marker> became a real start tag (un-escaped reflection in element context)")
 	return &finding.Finding{
 		Title:       fmt.Sprintf("Reflected XSS in parameter %q", param),
 		Class:       "reflected-xss",
@@ -77,6 +76,24 @@ func CheckReflectedXSS(eng *httpengine.Engine, rawURL, param string) (*finding.F
 		Remediation: "Contextually HTML-encode all user-controlled output (or use an auto-escaping template engine), validate input, and add a restrictive Content-Security-Policy.",
 		Evidence:    []finding.Evidence{ev},
 	}, nil
+}
+
+// hasMarkerStartTag reports whether body tokenizes to a start tag whose name
+// begins with marker, i.e. the injected markup became a real element. Text,
+// attribute values and raw-text elements (script/style) never yield one.
+func hasMarkerStartTag(body, marker string) bool {
+	z := xhtml.NewTokenizer(strings.NewReader(body))
+	for {
+		switch z.Next() {
+		case xhtml.ErrorToken:
+			return false
+		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
+			name, _ := z.TagName()
+			if strings.HasPrefix(string(name), marker) {
+				return true
+			}
+		}
+	}
 }
 
 // htmlish reports whether the Content-Type header is HTML or absent.

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"html"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -95,4 +96,51 @@ func TestCheckReflectedXSS_PropagatesEngineError(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, httpengine.ErrBlocked))
 	assert.Nil(t, f)
+}
+
+// reflect serves a handler that wraps the (marker-bearing) q value via tmpl.
+func xssApp(t *testing.T, ct string, wrap func(q string) string) (*httpengine.Engine, string) {
+	return engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		if ct == "" {
+			w.Header()["Content-Type"] = nil // suppress sniffing: truly empty
+		} else {
+			w.Header().Set("Content-Type", ct)
+		}
+		_, _ = w.Write([]byte(wrap(r.URL.Query().Get("q"))))
+	})
+}
+
+func TestCheckReflectedXSS_FlagsElementContextWithEscapedQuote(t *testing.T) {
+	eng, base := xssApp(t, "text/html", func(q string) string {
+		return "<div>" + strings.ReplaceAll(q, `"`, "&quot;") + "</div>"
+	})
+	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	require.NoError(t, err)
+	require.NotNil(t, f)
+	assert.Equal(t, "reflected-xss", f.Class)
+}
+
+func TestCheckReflectedXSS_NoFindingInQuotedAttributeEscapingOnlyQuote(t *testing.T) {
+	eng, base := xssApp(t, "text/html", func(q string) string {
+		return `<input value="` + strings.ReplaceAll(q, `"`, "&quot;") + `">`
+	})
+	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	require.NoError(t, err)
+	assert.Nil(t, f)
+}
+
+func TestCheckReflectedXSS_NoFindingInScriptStringContext(t *testing.T) {
+	eng, base := xssApp(t, "text/html", func(q string) string {
+		return `<script>var q = "` + strings.ReplaceAll(q, `"`, `\"`) + `";</script>`
+	})
+	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	require.NoError(t, err)
+	assert.Nil(t, f)
+}
+
+func TestCheckReflectedXSS_FlagsWithEmptyContentType(t *testing.T) {
+	eng, base := xssApp(t, "", func(q string) string { return "<p>" + q + "</p>" })
+	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	require.NoError(t, err)
+	require.NotNil(t, f)
 }
