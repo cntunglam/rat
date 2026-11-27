@@ -56,6 +56,13 @@ type PolicyConfig struct {
 	BlockedPaths   []string `yaml:"blocked_paths"`
 }
 
+// Provider names accepted in provider.name.
+const (
+	ProviderAnthropic        = "anthropic"
+	ProviderOpenAI           = "openai"
+	ProviderOpenAICompatible = "openai-compatible"
+)
+
 // ProviderConfig selects the LLM provider and model.
 type ProviderConfig struct {
 	Name      string `yaml:"name"`
@@ -84,7 +91,7 @@ func Load(path string) (*Engagement, error) {
 }
 
 func (e *Engagement) validate() error {
-	if e.Provider.Name == "openai-compatible" && e.Provider.BaseURL == "" {
+	if e.Provider.Name == ProviderOpenAICompatible && e.Provider.BaseURL == "" {
 		return errors.New("provider.base_url is required: openai-compatible provider requires base_url")
 	}
 	if len(e.Accounts) < 2 {
