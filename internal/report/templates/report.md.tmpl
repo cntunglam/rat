@@ -2,22 +2,25 @@
 
 ## Executive Summary
 
-{{if .}}{{range .}}### {{.ID}}: {{.Title}}
+{{if .}}{{range .}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
 
 - **Severity:** {{.Severity}}
 - **Why it matters:** {{.Consequence}}
-
+{{if .Unverified}}- **Status:** UNVERIFIED — not backed by a native check; treat as a lead, not a proven issue.
+{{end}}
 {{end}}{{else}}No findings were recorded.
 
 {{end}}## Technical Report
 
-{{range .}}### {{.ID}}: {{.Title}}
+{{range .}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
 
 - **Class:** {{.Class}}
 - **Severity:** {{.Severity}}
 - **Endpoint:** {{.Endpoint}}
 - **Remediation:** {{.Remediation}}
-
+{{if .Unverified}}
+> This finding was recorded WITHOUT supporting native-check evidence and has not been verified. It must not be treated as proven.
+{{end}}
 {{range $i, $e := .Evidence}}#### Evidence {{inc $i}}
 {{if $e.Note}}
 {{$e.Note}}

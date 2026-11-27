@@ -6,29 +6,32 @@
 <style>
 body{font-family:sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}
 pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}
+.unverified{color:#b00;font-weight:bold}
 </style>
 </head>
 <body>
 <h1>Security Assessment Report</h1>
 <section id="executive-summary">
 <h2>Executive Summary</h2>
-{{range .}}<h3>{{.ID}}: {{.Title}}</h3>
+{{range .}}<h3>{{.ID}}: {{.Title}}{{if .Unverified}} <span class="unverified">[UNVERIFIED]</span>{{end}}</h3>
 <ul>
 <li><strong>Severity:</strong> {{.Severity}}</li>
 <li><strong>Why it matters:</strong> {{.Consequence}}</li>
-</ul>
+{{if .Unverified}}<li><strong>Status:</strong> UNVERIFIED — not backed by a native check; treat as a lead, not a proven issue.</li>
+{{end}}</ul>
 {{else}}<p>No findings were recorded.</p>
 {{end}}</section>
 <section id="technical-report">
 <h2>Technical Report</h2>
-{{range .}}<h3>{{.ID}}: {{.Title}}</h3>
+{{range .}}<h3>{{.ID}}: {{.Title}}{{if .Unverified}} <span class="unverified">[UNVERIFIED]</span>{{end}}</h3>
 <ul>
 <li><strong>Class:</strong> {{.Class}}</li>
 <li><strong>Severity:</strong> {{.Severity}}</li>
 <li><strong>Endpoint:</strong> {{.Endpoint}}</li>
 <li><strong>Remediation:</strong> {{.Remediation}}</li>
 </ul>
-{{range $i, $e := .Evidence}}<h4>Evidence {{inc $i}}</h4>
+{{if .Unverified}}<p class="unverified">This finding was recorded WITHOUT supporting native-check evidence and has not been verified. It must not be treated as proven.</p>
+{{end}}{{range $i, $e := .Evidence}}<h4>Evidence {{inc $i}}</h4>
 {{if $e.Note}}<p>{{$e.Note}}</p>
 {{end}}<p>Request: <code>{{$e.Request.Method}} {{$e.Request.URL}}</code></p>
 <pre>{{$e.Request.Body}}</pre>

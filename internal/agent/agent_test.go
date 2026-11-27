@@ -19,7 +19,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const rawToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlc2ln"
+const (
+	rawToken     = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlc2ln"
+	bodySecret   = "hunter2bodysecret"
+	cookieSecret = "sess-secret-value-xyz"
+)
 
 type env struct {
 	srv   *httptest.Server
@@ -30,7 +34,10 @@ type env struct {
 func setup(t *testing.T, maxReq int) env {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"owner":"alice","note":"private order 1234"}`))
+		// A non-keyword cookie name (session) and a secret in the body: both
+		// must be masked for the provider but kept raw in the store.
+		w.Header().Set("Set-Cookie", "session="+cookieSecret+"; Path=/")
+		_, _ = w.Write([]byte(`{"owner":"alice","note":"private order 1234","password":"` + bodySecret + `"}`))
 	}))
 	t.Cleanup(srv.Close)
 	u, _ := url.Parse(srv.URL)
@@ -67,6 +74,8 @@ func TestRun_ScriptedCompareThenRecordProducesFinding(t *testing.T) {
 	require.Len(t, e.store.List(), 1)
 	assert.Equal(t, "IDOR", e.store.List()[0].Title)
 	assert.NotEmpty(t, e.store.List()[0].Evidence)
+	// Backed by a successful native check (compare_access) => verified.
+	assert.False(t, e.store.List()[0].Unverified)
 }
 
 func TestRun_StopsOnEmptyToolCalls(t *testing.T) {
@@ -131,11 +140,64 @@ func TestRun_RedactsEvidenceBeforeSendingToProvider(t *testing.T) {
 	require.NotEmpty(t, toolMsgs)
 	joined := strings.Join(toolMsgs, "\n")
 	assert.Contains(t, joined, "[REDACTED]")
-	assert.NotContains(t, joined, rawToken)
+	// Authorization bearer token, response-body secret, and Set-Cookie
+	// credential must all be masked in what the provider received.
+	assert.NotContains(t, joined, rawToken, "bearer token leaked to provider")
+	assert.NotContains(t, joined, bodySecret, "response-body secret leaked to provider")
+	assert.NotContains(t, joined, cookieSecret, "Set-Cookie credential leaked to provider")
 
 	require.Len(t, e.store.List(), 1)
 	raw, _ := json.Marshal(e.store.List()[0])
+	// The stored copy stays RAW for reproduction.
 	assert.Contains(t, string(raw), rawToken)
+	assert.Contains(t, string(raw), bodySecret)
+	assert.Contains(t, string(raw), cookieSecret)
+}
+
+// TestRun_ReconSecretValuesRedactedToProvider proves fix 2 for recon: frontend
+// secret values must be masked for the provider while a.surface stays raw.
+func TestRun_ReconSecretValuesRedactedToProvider(t *testing.T) {
+	e := setup(t, 20)
+	const awsKey = "AKIAABCDEFGHIJKLMNOP"
+	surface := recon.Surface{
+		Endpoints:       []string{"/api/x"},
+		FrontendSecrets: []recon.SecretCandidate{{Value: awsKey, Kind: "aws_access_key", SourceURL: "http://t/app.js"}},
+	}
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{})
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
+		llm.Response{},
+	)
+	ag.p = p
+	require.NoError(t, ag.Run(context.Background()))
+
+	var joined string
+	for _, c := range p.Calls {
+		for _, m := range c.Msgs {
+			if m.Role == "tool" {
+				joined += m.Text + "\n"
+			}
+		}
+	}
+	assert.NotContains(t, joined, awsKey, "recon secret value leaked to provider")
+	assert.Contains(t, joined, "aws_access_key", "kind should still reach the model")
+	// a.surface stays raw for the store/report.
+	assert.Equal(t, awsKey, ag.surface.FrontendSecrets[0].Value)
+}
+
+func TestRun_ReportsOutcome(t *testing.T) {
+	t.Run("completed", func(t *testing.T) {
+		e := setup(t, 20)
+		ag := e.agent(llm.NewFake(llm.Response{Text: "done"}), config.Budgets{})
+		require.NoError(t, ag.Run(context.Background()))
+		assert.Equal(t, OutcomeCompleted, ag.Outcome())
+	})
+	t.Run("request budget", func(t *testing.T) {
+		e := setup(t, 1) // compare_access needs 2 requests
+		ag := e.agent(llm.NewFake(llm.Response{ToolCalls: []llm.ToolCall{compareCall(e)}}), config.Budgets{})
+		require.NoError(t, ag.Run(context.Background()))
+		assert.Equal(t, OutcomeRequestBudget, ag.Outcome())
+	})
 }
 
 func TestRun_RecordFindingDoesNotAttachUnrelatedOrModelEvidence(t *testing.T) {
@@ -152,6 +214,38 @@ func TestRun_RecordFindingDoesNotAttachUnrelatedOrModelEvidence(t *testing.T) {
 	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
 	require.Len(t, e.store.List(), 1)
 	assert.Empty(t, e.store.List()[0].Evidence)
+	// No matching native evidence => stored but flagged unverified, not dropped.
+	assert.True(t, e.store.List()[0].Unverified)
+}
+
+// TestRun_ErroredHTTPRequestDoesNotBecomeFindingEvidence proves fix 1(a): an
+// http_request that errors (here a 401 -> ErrAuthFailed, whose evidence IS
+// returned by the engine) must not be retained as lastEvidence, so a later
+// record_finding on that endpoint gets no evidence and is flagged unverified.
+func TestRun_ErroredHTTPRequestDoesNotBecomeFindingEvidence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	accts := []config.Account{{ID: "alice", Role: "user", BearerToken: rawToken}, {ID: "bob", Role: "user", BearerToken: "bobtoken"}}
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{})
+
+	res := srv.URL + "/secret"
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "http_request", map[string]string{"account_id": "alice", "method": "GET", "url": res})}},
+		llm.Response{ToolCalls: []llm.ToolCall{call("2", "record_finding", finding.Finding{Title: "leak", Class: "info", Severity: "high", Endpoint: res, Consequence: "c", Remediation: "r"})}},
+		llm.Response{},
+	)
+	ag.p = p
+	require.NoError(t, ag.Run(context.Background()))
+	require.Len(t, store.List(), 1)
+	assert.Empty(t, store.List()[0].Evidence, "401 capture must not back the finding")
+	assert.True(t, store.List()[0].Unverified)
 }
 
 type alwaysTool struct{ n int }

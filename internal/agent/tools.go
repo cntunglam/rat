@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/lamcao/aipentest/internal/checks"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/recon"
 )
 
 func toolDefs() []llm.ToolDef {
@@ -37,7 +39,8 @@ func marshal(v any) (string, error) {
 func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 	switch tc.Name {
 	case "recon":
-		return marshal(a.surface)
+		// The provider never sees raw frontend secret values; a.surface stays raw.
+		return marshal(redactSurface(a.surface))
 	case "http_request":
 		var args struct {
 			AccountID string            `json:"account_id"`
@@ -57,13 +60,16 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 		} else {
 			ev, err = a.eng.Do(args.AccountID, req)
 		}
-		if ev.Request.URL != "" {
-			a.lastEvidence = []finding.Evidence{ev}
-		}
+		// A request that errored (blocked/auth-failed/budget) must never be
+		// retained as evidence: a 401/403/blocked capture cannot back a finding.
 		if err != nil {
 			return "", err
 		}
-		return marshal(ev)
+		if ev.Request.URL != "" {
+			a.lastEvidence = []finding.Evidence{ev}
+		}
+		// Send a redacted copy to the provider; the retained copy stays raw.
+		return marshal(redactEvidence(ev))
 	case "compare_access":
 		var args struct {
 			OwnerID string `json:"owner_id"`
@@ -90,9 +96,14 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
 		// The model only ever sees redacted evidence, so attach the raw
-		// originals captured by the native tools instead of its copy.
-		// Model-supplied evidence is never accepted.
-		f.Evidence = a.rawEvidenceFor(f)
+		// originals captured by the tools instead of its copy. Model-supplied
+		// evidence and the model-supplied Unverified flag are never accepted.
+		ev, native := a.rawEvidenceFor(f)
+		f.Evidence = ev
+		// Credibility gate: a finding is verified only when a successful
+		// endpoint-matched native check backs it. Otherwise it is kept but
+		// flagged unverified so it is never presented as proven.
+		f.Unverified = !native
 		id := a.store.Add(f)
 		return marshal(map[string]string{"recorded": id})
 	default:
@@ -107,22 +118,98 @@ func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {
 	if f == nil {
 		return `{"result":"no finding: access appears properly controlled"}`, nil
 	}
-	a.candidates = append(a.candidates, *f)
-	return marshal(f)
+	a.candidates = append(a.candidates, *f) // raw candidate retained
+	// Send a redacted copy to the provider; the retained candidate stays raw.
+	fc := *f
+	fc.Evidence = redactEvidenceSlice(f.Evidence)
+	return marshal(&fc)
 }
 
-func (a *Agent) rawEvidenceFor(f finding.Finding) []finding.Evidence {
+// rawEvidenceFor returns the raw evidence to attach to f and whether it came
+// from a successful native check. Native-check evidence verifies the finding;
+// a plain http_request capture may be attached as support but never verifies,
+// so the finding is flagged unverified in that case.
+func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native bool) {
 	for i := len(a.candidates) - 1; i >= 0; i-- {
 		if a.candidates[i].Endpoint == f.Endpoint {
-			return a.candidates[i].Evidence
+			return a.candidates[i].Evidence, true
 		}
 	}
 	// Only reuse the last http_request evidence if it is for this endpoint;
-	// no evidence is better than unrelated evidence.
+	// no evidence is better than unrelated evidence. http_request is not a
+	// verification, so a finding backed only by it stays unverified.
 	if len(a.lastEvidence) > 0 && a.lastEvidence[0].Request.URL == f.Endpoint {
-		return a.lastEvidence
+		return a.lastEvidence, false
 	}
-	return nil
+	return nil, false
+}
+
+// redactEvidence returns a deep copy of ev with secret-bearing string fields
+// masked, for sending to the provider. It never mutates ev or its maps: the
+// retained/stored originals stay raw.
+func redactEvidence(ev finding.Evidence) finding.Evidence {
+	ev.Note = llm.Redact(ev.Note)
+	ev.Request.Body = llm.Redact(ev.Request.Body)
+	ev.Response.Body = llm.Redact(ev.Response.Body)
+	ev.Request.Headers = redactHeaders(ev.Request.Headers)
+	ev.Response.Headers = redactHeaders(ev.Response.Headers)
+	return ev
+}
+
+func redactEvidenceSlice(in []finding.Evidence) []finding.Evidence {
+	if in == nil {
+		return nil
+	}
+	out := make([]finding.Evidence, len(in))
+	for i := range in {
+		out[i] = redactEvidence(in[i])
+	}
+	return out
+}
+
+// redactHeaders returns a NEW map with sensitive header values masked. The
+// key=value regex alone misses Cookie/Set-Cookie credentials (e.g. session=...)
+// and Basic/raw tokens, so sensitive headers are masked by name.
+func redactHeaders(h map[string]string) map[string]string {
+	if h == nil {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		out[k] = redactHeaderValue(k, v)
+	}
+	return out
+}
+
+func redactHeaderValue(name, value string) string {
+	n := strings.ToLower(name)
+	switch {
+	case n == "cookie" || n == "set-cookie":
+		return "[REDACTED]"
+	case n == "authorization" || n == "proxy-authorization":
+		return llm.Redact(value) // preserves Bearer/Basic/Token masking
+	case strings.Contains(n, "token") || strings.Contains(n, "secret") ||
+		strings.Contains(n, "api-key") || strings.Contains(n, "apikey") ||
+		strings.Contains(n, "api_key") || strings.Contains(n, "password"):
+		return "[REDACTED]"
+	default:
+		return llm.Redact(value)
+	}
+}
+
+// redactSurface returns a copy of the recon surface with frontend secret values
+// masked; a bare secret (AKIA…, a JWT) has no key context for llm.Redact, so
+// the whole value is replaced. Kind and SourceURL are kept so the model can act.
+func redactSurface(s recon.Surface) recon.Surface {
+	out := recon.Surface{Endpoints: s.Endpoints}
+	if s.FrontendSecrets != nil {
+		out.FrontendSecrets = make([]recon.SecretCandidate, len(s.FrontendSecrets))
+		for i, c := range s.FrontendSecrets {
+			c.Value = "[REDACTED]"
+			out.FrontendSecrets[i] = c
+		}
+	}
+	return out
 }
 
 func isBudget(err error) bool { return errors.Is(err, httpengine.ErrBudget) }

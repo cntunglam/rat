@@ -34,4 +34,8 @@ type Finding struct {
 	Consequence string     `json:"consequence"`
 	Remediation string     `json:"remediation"`
 	Evidence    []Evidence `json:"evidence"`
+	// Unverified is true when no successful endpoint-matched native check
+	// backs this finding. Such findings are kept but must be presented as
+	// unproven so they are never reported as verified.
+	Unverified bool `json:"unverified,omitempty"`
 }

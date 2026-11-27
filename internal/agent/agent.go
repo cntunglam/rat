@@ -20,6 +20,15 @@ const systemPrompt = "You are an authorized security tester. Use the tools to fi
 // a model looping on them (with MaxTokens/MaxDuration unset) would never stop.
 const maxIterations = 100
 
+// Outcome values describe why Run stopped, for operator-visible reporting.
+const (
+	OutcomeCompleted     = "completed (model finished)"
+	OutcomeRequestBudget = "stopped: request budget exhausted"
+	OutcomeTokenBudget   = "stopped: token budget exhausted"
+	OutcomeDuration      = "stopped: duration/context limit reached"
+	OutcomeIterationCap  = "stopped: iteration cap reached"
+)
+
 // Agent drives the model against the target within budgets.
 type Agent struct {
 	p        llm.Provider
@@ -31,6 +40,16 @@ type Agent struct {
 
 	candidates   []finding.Finding // raw findings returned by native checks
 	lastEvidence []finding.Evidence
+	outcome      string
+}
+
+// Outcome reports why the last Run stopped. It is only meaningful after Run
+// returns; before any run it reports completion.
+func (a *Agent) Outcome() string {
+	if a.outcome == "" {
+		return OutcomeCompleted
+	}
+	return a.outcome
 }
 
 // New builds an Agent.
@@ -64,17 +83,20 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	for iter := 0; iter < maxIterations; iter++ {
 		if a.budgets.MaxTokens > 0 && tokens > a.budgets.MaxTokens {
+			a.outcome = OutcomeTokenBudget
 			return nil
 		}
 		resp, err := a.p.Chat(ctx, msgs, tools)
 		if err != nil {
 			if ctx.Err() != nil {
+				a.outcome = OutcomeDuration
 				return nil
 			}
 			return fmt.Errorf("llm chat: %w", err)
 		}
 		tokens += estimateTokens(resp.Text)
 		if len(resp.ToolCalls) == 0 {
+			a.outcome = OutcomeCompleted
 			return nil
 		}
 		msgs = append(msgs, llm.Message{Role: "assistant", Text: resp.Text})
@@ -82,18 +104,27 @@ func (a *Agent) Run(ctx context.Context) error {
 			tokens += estimateTokens(string(tc.Args))
 			out, err := a.dispatch(tc)
 			if err != nil {
-				if isBudget(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				if isBudget(err) {
+					a.outcome = OutcomeRequestBudget
+					return nil
+				}
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					a.outcome = OutcomeDuration
 					return nil
 				}
 				out = "error: " + err.Error()
 			}
+			// Secondary net over error strings, Notes and URLs; evidence and
+			// recon secrets are already redacted structurally in dispatch.
 			out = llm.Redact(out)
 			tokens += estimateTokens(out)
 			msgs = append(msgs, llm.Message{Role: "tool", Text: out, ToolCallID: tc.ID})
 		}
 		if ctx.Err() != nil {
+			a.outcome = OutcomeDuration
 			return nil
 		}
 	}
+	a.outcome = OutcomeIterationCap
 	return nil // iteration cap reached
 }

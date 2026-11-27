@@ -70,6 +70,34 @@ func TestRender_TechnicalSectionHasEvidenceRequestResponse(t *testing.T) {
 	}
 }
 
+func TestRender_MarksUnverifiedFindingsInBothTiers(t *testing.T) {
+	s := finding.NewStore()
+	s.Add(finding.Finding{
+		ID: "x", Title: "Proven IDOR", Class: "idor", Severity: "high",
+		Endpoint: "/api/orders/2", Consequence: "Proven consequence.", Remediation: "Fix it.",
+		Evidence: []finding.Evidence{{Response: finding.CapturedResponse{Status: 200, Body: "data"}}},
+	})
+	s.Add(finding.Finding{
+		ID: "y", Title: "Suspected secret leak", Class: "secret", Severity: "medium",
+		Endpoint: "/app.js", Consequence: "Possible consequence.", Remediation: "Rotate.",
+		Unverified: true,
+	})
+	dir := t.TempDir()
+	require.NoError(t, Render(s, dir))
+
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		exec, tech, ok := strings.Cut(body, "Technical")
+		require.True(t, ok, name)
+		// Unverified finding marked in BOTH tiers.
+		require.Contains(t, exec, "UNVERIFIED", name)
+		require.Contains(t, tech, "UNVERIFIED", name)
+		require.Contains(t, tech, "WITHOUT supporting native-check evidence", name)
+		// The verified finding's title is not tagged UNVERIFIED.
+		require.NotContains(t, body, "Proven IDOR [UNVERIFIED]", name)
+	}
+}
+
 func TestRender_HTMLEscapesEvidence(t *testing.T) {
 	html := read(t, render(t), "report.html")
 	require.NotContains(t, html, "<script>alert(1)</script>")
