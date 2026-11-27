@@ -28,6 +28,11 @@ func TestLoad_RejectsMissingAuthorizationAck(t *testing.T) {
 	require.ErrorContains(t, err, "authorization_ack")
 }
 
+func TestLoad_RejectsNonPositiveMaxRequests(t *testing.T) {
+	_, err := Load("testdata/zero_budget.yaml")
+	require.ErrorContains(t, err, "max_requests")
+}
+
 func TestLoad_RejectsUnknownKey(t *testing.T) {
 	_, err := Load("testdata/unknown_key.yaml")
 	require.Error(t, err)

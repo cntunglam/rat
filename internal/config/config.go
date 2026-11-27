@@ -90,5 +90,8 @@ func (e *Engagement) validate() error {
 	if !e.AuthorizationAck {
 		return errors.New("authorization_ack must be true: you must confirm you are authorized to test the targets")
 	}
+	if e.Budgets.MaxRequests <= 0 {
+		return fmt.Errorf("budgets.max_requests must be positive (an autonomous run needs a request bound to avoid a silent false-clean with no requests sent), got %d", e.Budgets.MaxRequests)
+	}
 	return nil
 }
