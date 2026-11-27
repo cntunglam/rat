@@ -28,6 +28,8 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "test_reflected_xss", Description: "Test a URL query parameter for reflected XSS (non-destructive, GET-only).",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
+		{Name: "scan_frontend_secrets", Description: "Classify frontend secret candidates found during recon; records clearly-sensitive exposed secrets and returns the ambiguous ones for your triage.",
+			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
 			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string"},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
@@ -114,6 +116,26 @@ func (a *Agent) dispatch(tc llm.ToolCall) (string, error) {
 		}
 		f, err := checks.CheckReflectedXSS(a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
+	case "scan_frontend_secrets":
+		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
+		for _, f := range sensitive {
+			// Deterministic native classification: verified. The raw value
+			// stays in the store's local evidence only.
+			f.Unverified = false
+			a.store.Add(f)
+		}
+		type maskedCandidate struct {
+			Kind        string `json:"kind"`
+			SourceURL   string `json:"source_url"`
+			ValueMasked string `json:"value_masked"`
+		}
+		masked := make([]maskedCandidate, 0, len(unknown))
+		for _, c := range unknown {
+			// Bare secrets have no key context for llm.Redact, so the whole
+			// value is replaced; the provider never sees it.
+			masked = append(masked, maskedCandidate{Kind: c.Kind, SourceURL: c.SourceURL, ValueMasked: "[REDACTED]"})
+		}
+		return marshal(map[string]any{"recorded": len(sensitive), "unknown": masked})
 	case "record_finding":
 		var f finding.Finding
 		if err := json.Unmarshal(tc.Args, &f); err != nil {

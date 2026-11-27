@@ -436,3 +436,53 @@ func TestRun_XSSMalformedArgsDoesNotCrash(t *testing.T) {
 	assert.Equal(t, "8", last.ToolCallID)
 	assert.Contains(t, last.Text, "invalid args")
 }
+
+func scanSurfaceAgent(t *testing.T, e env, cands ...recon.SecretCandidate) (*Agent, *llm.FakeProvider) {
+	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{})
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "scan_frontend_secrets", nil)}},
+		llm.Response{},
+	)
+	ag.p = p
+	return ag, p
+}
+
+func TestRun_ScanFrontendSecretsRecordsSensitiveAsVerified(t *testing.T) {
+	e := setup(t, 20)
+	ag, _ := scanSurfaceAgent(t, e, recon.SecretCandidate{Value: "sk_live_SECRETVALUE1234567890", Kind: "stripe_secret_key", SourceURL: "http://t/app.js"})
+	require.NoError(t, ag.Run(context.Background()))
+	fs := e.store.List()
+	require.Len(t, fs, 1)
+	assert.Equal(t, "exposed-secret", fs[0].Class)
+	assert.False(t, fs[0].Unverified)
+	assert.Equal(t, "http://t/app.js", fs[0].Endpoint)
+	b, _ := json.Marshal(fs[0].Evidence)
+	assert.Contains(t, string(b), "sk_live_SECRETVALUE1234567890")
+}
+
+func TestRun_ScanFrontendSecretsMasksValuesToProvider(t *testing.T) {
+	e := setup(t, 20)
+	ag, p := scanSurfaceAgent(t, e,
+		recon.SecretCandidate{Value: "sk_live_SECRETVALUE", Kind: "stripe_secret_key", SourceURL: "http://t/app.js"},
+		recon.SecretCandidate{Value: "AMBIGUOUSSECRETVALUE9", Kind: "generic_token", SourceURL: "http://t/b.js"})
+	require.NoError(t, ag.Run(context.Background()))
+	var joined string
+	for _, c := range p.Calls {
+		for _, m := range c.Msgs {
+			if m.Role == "tool" {
+				joined += m.Text + "\n"
+			}
+		}
+	}
+	assert.NotContains(t, joined, "SECRETVALUE")
+	require.NotEmpty(t, e.store.List())
+	b, _ := json.Marshal(e.store.List()[0].Evidence)
+	assert.Contains(t, string(b), "SECRETVALUE")
+}
+
+func TestRun_ScanFrontendSecretsEmptySurfaceNoCrash(t *testing.T) {
+	e := setup(t, 20)
+	ag, _ := scanSurfaceAgent(t, e)
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Empty(t, e.store.List())
+}
