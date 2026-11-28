@@ -40,7 +40,7 @@ Response: status {{$e.Response.Status}}
 {{end}}{{end}}
 {{if .Unresolved}}## Unresolved / Needs Re-run
 
-These active findings were not confirmed by the results gate and are NOT reported as proven.
+These findings were not confirmed and are NOT reported as proven. Some were not confirmed by the results gate; review candidates are passive injection-risk concerns on which no active test was performed.
 
-{{range .Unresolved}}- {{.ID}}: {{.Title}} ({{.Endpoint}}){{if .Unverified}} — [UNVERIFIED] no native-check evidence{{else if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}
+{{range .Unresolved}}- {{.ID}}: {{.Title}} ({{.Endpoint}}){{if eq .Verification "concern"}} — review candidate — no active test performed; manually verify{{range .Evidence}}{{if .Note}} — Signal: {{.Note}}{{end}}{{end}}{{else if .Unverified}} — [UNVERIFIED] no native-check evidence{{else if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}
 {{end}}{{end}}

@@ -43,9 +43,9 @@ pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}
 {{end}}{{end}}</section>
 {{if .Unresolved}}<section id="unresolved">
 <h2>Unresolved / Needs Re-run</h2>
-<p>These active findings were not confirmed by the results gate and are NOT reported as proven.</p>
+<p>These findings were not confirmed and are NOT reported as proven. Some were not confirmed by the results gate; review candidates are passive injection-risk concerns on which no active test was performed.</p>
 <ul>
-{{range .Unresolved}}<li>{{.ID}}: {{.Title}} ({{.Endpoint}}){{if .Unverified}} — [UNVERIFIED] no native-check evidence{{else if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}</li>
+{{range .Unresolved}}<li>{{.ID}}: {{.Title}} ({{.Endpoint}}){{if eq .Verification "concern"}} — review candidate — no active test performed; manually verify{{range .Evidence}}{{if .Note}} — Signal: {{.Note}}{{end}}{{end}}{{else if .Unverified}} — [UNVERIFIED] no native-check evidence{{else if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}</li>
 {{end}}</ul>
 </section>
 {{end}}</body>

@@ -248,6 +248,12 @@ func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace
 	b.WriteString("Findings:\n")
 	if store != nil {
 		for _, f := range store.List() {
+			// A passive injection-risk concern is terminal: it is a manual-review
+			// candidate, not a result to re-verify, so it is never fed through the
+			// gate (the gate must not loop the engagement on an unproven concern).
+			if f.Verification == "concern" {
+				continue
+			}
 			// Only summary fields, each redacted; the endpoint is a URL (a native
 			// finding's endpoint can embed a leaked secret in its query, e.g. a
 			// frontend secret's source URL), so it goes through redactURL. Raw

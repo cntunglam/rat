@@ -54,7 +54,7 @@ type RunStats struct {
 // reportData is the template root: findings plus run-level context.
 type reportData struct {
 	Findings          []finding.Finding // reported: passive + active-verified
-	Unresolved        []finding.Finding // active findings the verifier asked to re-run
+	Unresolved        []finding.Finding // needs-rerun/unverified actives + passive review-candidate concerns
 	OutOfScopeBlocked int
 	Loopbacks         int
 	Outcome           string
@@ -64,10 +64,18 @@ type reportData struct {
 // verified by the results gate are reported; rejected ones are dropped; those
 // marked needs_rerun are listed separately as unresolved. An active finding
 // with no verification yet (e.g. a loop-capped partial report) is unresolved
-// rather than silently reported as proven.
+// rather than silently reported as proven. Passive injection-risk concerns
+// (Verification=="concern") are manual-review candidates and are also routed to
+// the unresolved tier, never to the reported/verified list.
 func partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
 	for _, f := range all {
 		switch {
+		case f.Verification == "concern":
+			// A passive injection-risk concern is a manual-review candidate,
+			// never a proven finding. It is terminal (not re-verified), so it
+			// routes here regardless of Active — a concern recorded after the
+			// discover snapshot can be flipped Active by MarkActiveExcept.
+			unresolved = append(unresolved, f)
 		case f.Active && f.Unverified:
 			// No native evidence: a gate verdict does not make it proven.
 			unresolved = append(unresolved, f)

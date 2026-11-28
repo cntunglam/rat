@@ -175,6 +175,34 @@ func TestModelVerifier_RedactsInputs(t *testing.T) {
 	assertNoRawSecret(t, resFake, unkeyed)
 }
 
+func TestModelVerifier_ResultsGateSkipsConcerns(t *testing.T) {
+	// A passive injection-risk concern is terminal: it must never be fed through
+	// the results gate (which could otherwise loop the engagement on an unproven
+	// lead). A normal finding alongside it is still summarised for the gate.
+	fake := llm.NewFake(llm.Response{Text: `{"action":"advance"}`})
+	v := ModelVerifier{P: fake}
+	w := resultsWS(t,
+		finding.Finding{Title: "Possible reflected XSS", Class: "concern-xss-marker",
+			Endpoint: "http://h/search", Unverified: true, Verification: "concern"},
+		finding.Finding{Title: "Verified SQLi", Class: "sql-injection", Endpoint: "http://h/b",
+			Active: true, Verification: "verified"},
+	)
+	_, err := v.ReviewResults(context.Background(), w)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, fake.Calls)
+	var sentReal bool
+	for _, call := range fake.Calls {
+		for _, m := range call.Msgs {
+			assert.NotContains(t, m.Text, "concern-xss-marker", "a concern was fed through the results gate")
+			if strings.Contains(m.Text, "sql-injection") {
+				sentReal = true
+			}
+		}
+	}
+	assert.True(t, sentReal, "a non-concern finding must still reach the gate")
+}
+
 // assertNoRawSecret fails if any message sent to the fake provider contains the
 // raw secret, and requires that the redaction marker is present somewhere (so
 // the secret was actually seen and masked, not merely absent).

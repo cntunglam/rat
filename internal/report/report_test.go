@@ -177,6 +177,71 @@ func TestRender_NativeUnverifiedActiveIsNeverProven(t *testing.T) {
 	}
 }
 
+func TestReport_ConcernGoesToReviewTier(t *testing.T) {
+	// A passive injection-risk concern: Unverified, Verification "concern",
+	// grounded on a signal carried in Evidence.Note.
+	const signal = "reflected input observed at /search param q (grounding signal); no active test performed"
+	s := finding.NewStore()
+	s.Add(context.Background(), finding.Finding{
+		Title: "Possible reflected XSS", Class: "xss", Severity: "medium", Endpoint: "/search",
+		Consequence: "Input may be reflected unescaped.", Remediation: "Encode output.",
+		Unverified: true, Verification: "concern",
+		Evidence: []finding.Evidence{{Note: signal}},
+	})
+	// A concern recorded after the discover snapshot can be flipped Active by
+	// MarkActiveExcept; it must still route to the review tier by its sentinel.
+	s.Add(context.Background(), finding.Finding{
+		Title: "Possible SSTI", Class: "ssti", Severity: "medium", Endpoint: "/render",
+		Consequence: "Template expression may be evaluated.", Remediation: "Sandbox templates.",
+		Active: true, Unverified: true, Verification: "concern",
+		Evidence: []finding.Evidence{{Note: "template metacharacters echoed back (grounding signal)"}},
+	})
+	dir := t.TempDir()
+	require.NoError(t, Render(s, RunStats{}, dir))
+
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		head, review, ok := strings.Cut(body, "Unresolved / Needs Re-run")
+		require.True(t, ok, name)
+		// Concern lives ONLY in the review tier, never in the Executive Summary
+		// or Technical Report above the heading.
+		require.NotContains(t, head, "Possible reflected XSS", name)
+		require.NotContains(t, head, "Possible SSTI", name)
+		require.Contains(t, review, "Possible reflected XSS", name)
+		require.Contains(t, review, "Possible SSTI", name)
+		// Labeled as a review candidate with the no-active-test wording.
+		require.Contains(t, review, "review candidate", name)
+		require.Contains(t, review, "no active test performed", name)
+		// Grounding signal from Evidence.Note surfaced.
+		require.Contains(t, review, "grounding signal", name)
+		// A concern must NOT read as the native-check "UNVERIFIED" kind.
+		require.NotContains(t, review, "no native-check evidence", name)
+	}
+	// It still exports with its sentinel (not dropped like rejected).
+	js := read(t, dir, "findings.json")
+	require.Contains(t, js, "\"concern\"")
+}
+
+func TestReport_VerifiedStillReported(t *testing.T) {
+	// Regression: a verified active finding and a passive non-concern finding
+	// both still land in the reported tier, not the review tier.
+	s := finding.NewStore()
+	s.Add(context.Background(), finding.Finding{Title: "Verified SQLi", Class: "sqli", Severity: "high",
+		Endpoint: "/b", Consequence: "c2", Remediation: "r2", Active: true, Verification: "verified"})
+	s.Add(context.Background(), finding.Finding{Title: "Passive header leak", Class: "headers", Severity: "low",
+		Endpoint: "/a", Consequence: "c1", Remediation: "r1"})
+	dir := t.TempDir()
+	require.NoError(t, Render(s, RunStats{}, dir))
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		head, review, _ := strings.Cut(body, "Unresolved / Needs Re-run")
+		require.Contains(t, head, "Verified SQLi", name)
+		require.Contains(t, head, "Passive header leak", name)
+		require.NotContains(t, review, "Verified SQLi", name)
+		require.NotContains(t, review, "Passive header leak", name)
+	}
+}
+
 func TestRender_FindingsJSONExcludesRejected(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, Render(lifecycleStore(), RunStats{}, dir))
