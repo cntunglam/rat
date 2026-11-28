@@ -34,6 +34,25 @@ import (
 // an engine/transport failure only; an auth failure on the baseline or a probe
 // is treated as no signal, not an error.
 func CheckSSTI(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
+	return checkSSTIAt(ctx, eng, rawURL, param, "GET")
+}
+
+// CheckSSTIBody probes a BODY form field (field) of rawURL for server-side
+// template injection, submitting the canary as an application/x-www-form-
+// urlencoded body with the given method (the login/search POST case). It runs
+// the exact same arithmetic-evaluation detector as CheckSSTI; only the injection
+// location differs. Because it issues a non-GET request it is destructive-capable
+// and must only be called behind the allow_destructive gate with an approved
+// mutating plan item.
+func CheckSSTIBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method string) (finding.Finding, error) {
+	return checkSSTIAt(ctx, eng, rawURL, field, method)
+}
+
+// checkSSTIAt is the shared SSTI core. method selects the injection location:
+// GET (empty/"GET") injects param into the query string; any other method
+// injects it into a urlencoded body (see inject.go). The detector below is
+// identical for both.
+func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckSSTI requires a non-empty param")
 	}
@@ -48,14 +67,18 @@ func CheckSSTI(ctx context.Context, eng *httpengine.Engine, rawURL, param string
 	product := strconv.Itoa(a * b)
 	inner := strconv.Itoa(a) + "*" + strconv.Itoa(b)
 
-	// send issues one GET probe. ok=false signals an auth failure (no signal),
-	// distinct from an engine/transport error.
+	// send issues one probe at the configured location (query param or body
+	// field). ok=false signals an auth failure (no signal), distinct from an
+	// engine/transport error.
 	send := func(value string) (finding.Evidence, bool, error) {
-		q := u.Query()
-		q.Set(param, value)
-		pu := *u
-		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
+		var fields url.Values
+		if isGETLocation(method) {
+			fields = u.Query()
+			fields.Set(param, value)
+		} else {
+			fields = url.Values{param: {value}}
+		}
+		ev, err := eng.DoAnonymous(ctx, injectProbe(u, method, fields))
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil

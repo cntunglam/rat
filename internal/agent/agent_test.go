@@ -1325,6 +1325,55 @@ func TestDispatch_HTTPRequestMutationGate(t *testing.T) {
 	})
 }
 
+// Task 7: a body/mutating injection (a non-GET method on an injection tool) is
+// destructive-capable, so it is refused outright when allow_destructive is off —
+// naming allow_destructive and spending no request budget — even though an
+// approved mutating plan item covers it. With the switch on and the approved
+// item, the probe runs.
+func TestMutatingInjectionRefusedWhenSwitchOff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	target := srv.URL + "/search"
+	approved := plan.Item{Class: "ssti", Target: target, Param: "q", Mutating: true, Status: plan.StatusApproved}
+	newAgent := func(allow bool) *Agent {
+		return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
+			[]string{srv.URL}, "", nil, NetworkOptions{},
+			PhaseOptions{Phase: "execute", Plan: []plan.Item{approved}, AllowDestructive: allow})
+	}
+	bodyInject := call("1", "test_ssti", map[string]string{"url": target, "param": "q", "method": "POST", "field": "q"})
+
+	t.Run("switch off refuses and makes no probe", func(t *testing.T) {
+		ag := newAgent(false)
+		out, err := ag.dispatch(context.Background(), bodyInject)
+		require.NoError(t, err)
+		assert.Contains(t, out, httpGateRefusalPrefix)
+		assert.Contains(t, out, "allow_destructive", "the refusal must name the kill-switch")
+		assert.Zero(t, ag.eng.RequestsUsed(), "no probe may be sent on refusal")
+	})
+
+	t.Run("switch on with an approved mutating item runs the probe", func(t *testing.T) {
+		ag := newAgent(true)
+		out, err := ag.dispatch(context.Background(), bodyInject)
+		require.NoError(t, err)
+		assert.NotContains(t, out, "refused")
+		assert.Positive(t, ag.eng.RequestsUsed(), "the approved body injection must actually probe")
+	})
+
+	t.Run("switch on but no approved mutating item still refuses", func(t *testing.T) {
+		ag := New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
+			[]string{srv.URL}, "", nil, NetworkOptions{},
+			PhaseOptions{Phase: "execute", Plan: nil, AllowDestructive: true})
+		out, err := ag.dispatch(context.Background(), bodyInject)
+		require.NoError(t, err)
+		assert.Contains(t, out, httpGateRefusalPrefix)
+		assert.Zero(t, ag.eng.RequestsUsed())
+	})
+}
+
 // gitConfigServer serves a realistic exposed /.git/config (200) and 404s
 // everything else, for the native stack-check tests.
 func gitConfigServer(t *testing.T) *httptest.Server {

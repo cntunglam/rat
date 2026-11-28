@@ -19,6 +19,18 @@ import (
 	"github.com/lamcao/aipentest/internal/recon"
 )
 
+// injectionSchema is the shared JSON schema for the active injection tools
+// (test_sqli / test_ssti / test_nosqli). Beyond the GET query-param path (url +
+// param) it exposes an OPTIONAL body/mutating injection location: a non-GET
+// method plus a form field. A non-GET method is destructive-capable and is gated
+// on allow_destructive plus an approved mutating plan item in dispatch.
+const injectionSchema = `{"type":"object","properties":{` +
+	`"url":{"type":"string"},` +
+	`"param":{"type":"string","description":"Query-parameter name to inject (GET path)."},` +
+	`"method":{"type":"string","description":"HTTP method. Omit or GET for the non-destructive query-param probe. A non-GET method (e.g. POST) injects into a form BODY field and is destructive-capable: it runs only when allow_destructive is enabled AND an approved mutating plan item covers it."},` +
+	`"field":{"type":"string","description":"Body form-field name to inject when method is non-GET (defaults to param)."}` +
+	`},"required":["url","param"]}`
+
 func toolDefs() []llm.ToolDef {
 	obj := func(s string) json.RawMessage { return json.RawMessage(s) }
 	return []llm.ToolDef{
@@ -30,18 +42,18 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"owner_id":{"type":"string"},"other_id":{"type":"string"},"url":{"type":"string"}},"required":["owner_id","other_id","url"]}`)},
 		{Name: "test_unauthenticated_access", Description: "Fetch a resource with no credentials; reports a finding if it is served.",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`)},
-		{Name: "test_sqli", Description: "Test a URL query parameter for SQL injection (non-destructive, GET-only).",
-			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
+		{Name: "test_sqli", Description: "Test an injection point for SQL injection. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login/search body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
+			Schema: obj(injectionSchema)},
 		{Name: "test_reflected_xss", Description: "Test a URL query parameter for reflected XSS (non-destructive, GET-only).",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
-		{Name: "test_ssti", Description: "Test a URL query parameter for server-side template injection (non-destructive, GET-only).",
-			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
+		{Name: "test_ssti", Description: "Test an injection point for server-side template injection. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
+			Schema: obj(injectionSchema)},
 		{Name: "test_open_redirect", Description: "Test a URL query parameter for an open redirect (non-destructive, GET-only; the injected off-scope target is never followed).",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "test_crlf", Description: "Test a URL query parameter for CRLF injection / HTTP response splitting (non-destructive, GET-only).",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
-		{Name: "test_nosqli", Description: "Test a URL query parameter for NoSQL (operator) injection (non-destructive, GET-only; the parameter is sent as a Mongo-style $ne operator object).",
-			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
+		{Name: "test_nosqli", Description: "Test an injection point for NoSQL (operator) injection; the location is sent as a Mongo-style $ne operator object. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
+			Schema: obj(injectionSchema)},
 		{Name: "scan_frontend_secrets", Description: "Classify frontend secret candidates found during recon; records clearly-sensitive exposed secrets and returns the ambiguous ones for your triage.",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "run_nuclei", Description: "Run the nuclei scanner against in-scope targets for known CVEs and misconfigurations (non-destructive).",
@@ -63,8 +75,8 @@ func toolDefs() []llm.ToolDef {
 // checks) are not offered in discover, so this is the only way to queue one.
 func proposeActionDef() llm.ToolDef {
 	return llm.ToolDef{Name: "propose_action",
-		Description: "Propose an intrusive test for human approval (discover phase). Nothing runs now: the test is only queued. Use one of the record_finding vulnerability classes for class (including dom-xss for a DOM-based XSS check, run in execute by a real browser against a browser-harvested endpoint/param), the in-scope URL from recon for target, and the query parameter name (if any) for param.",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"class":{"type":"string"},"target":{"type":"string"},"param":{"type":"string"},"rationale":{"type":"string"}},"required":["class","target","rationale"]}`)}
+		Description: "Propose an intrusive test for human approval (discover phase). Nothing runs now: the test is only queued. Use one of the record_finding vulnerability classes for class (including dom-xss for a DOM-based XSS check, run in execute by a real browser against a browser-harvested endpoint/param), the in-scope URL from recon for target, and the query parameter name (if any) for param. For a BODY/mutating injection (a login/auth/search POST field), set method to the form's non-GET method: the proposal is then marked mutating and runs only under allow_destructive with explicit approval.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"class":{"type":"string"},"target":{"type":"string"},"param":{"type":"string"},"method":{"type":"string","description":"The endpoint's HTTP method. Omit/GET for a non-destructive probe; a non-GET method marks the item mutating (destructive-capable)."},"rationale":{"type":"string"}},"required":["class","target","rationale"]}`)}
 }
 
 // runStackCheckDef is the execute-phase tool the model uses to RUN an approved
@@ -260,6 +272,56 @@ func (a *Agent) executeGate(class, target, param string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s for %s %s", gateRefusalPrefix, class, target)
+}
+
+// injectLocation resolves an injection tool's location arguments. The location
+// NAME is field when provided, else param (so a body injection may name a form
+// field distinct from any query param). body reports whether the method selects
+// the mutating body path (any non-idempotent method); GET/HEAD/OPTIONS keep the
+// non-destructive query-param path.
+func injectLocation(param, field, method string) (loc string, body bool) {
+	loc = param
+	if field != "" {
+		loc = field
+	}
+	return loc, !isIdempotentMethod(method)
+}
+
+// injectionGate enforces the gate for one active injection check that may target
+// either a GET query parameter or a mutating BODY field. A GET/idempotent
+// injection is non-destructive and uses the ordinary executeGate (plan approval
+// only). A non-GET (body/mutating) injection is a mutating request and therefore
+// DESTRUCTIVE-CAPABLE: it is governed by the master allow_destructive kill-switch
+// exactly as a raw mutating http_request is (httpRequestGate) — refused outright
+// when the switch is off (naming allow_destructive), and otherwise refused unless
+// an approved MUTATING plan item covers (class, target, param). class is
+// tool-derived, never from model args, so the model cannot steer the gate. A
+// non-empty return is a refusal: the caller must run no check and record nothing.
+func (a *Agent) injectionGate(class, target, param, method string) string {
+	if isIdempotentMethod(method) {
+		return a.executeGate(class, target, param)
+	}
+	if !a.allowDestructive {
+		return fmt.Sprintf("%s with a mutating method (%s) is refused: allow_destructive is not enabled for this engagement", httpGateRefusalPrefix, safeMethod(method))
+	}
+	if a.approvedMutatingFor(class, target, param) {
+		return ""
+	}
+	return fmt.Sprintf("%s with a mutating method (%s) requires an approved mutating plan item for %s", httpGateRefusalPrefix, safeMethod(method), target)
+}
+
+// approvedMutatingFor reports whether the approved plan authorises a mutating
+// injection of class against (target, param). It requires a StatusApproved,
+// Mutating item that Matches on (class, target, param) with an empty CheckID
+// (ordinary, non-stack injection items). Stricter than approvedMutatingForTarget
+// (which keys on target only): a body injection must match the specific class.
+func (a *Agent) approvedMutatingFor(class, target, param string) bool {
+	for _, it := range a.approvedPlan {
+		if it.Status == plan.StatusApproved && it.Mutating && plan.Matches(it, class, target, param, "") {
+			return true
+		}
+	}
+	return false
 }
 
 // stackGate enforces the execute-phase approval gate for one native stack
@@ -480,16 +542,26 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(f, err)
 	case "test_sqli":
 		var args struct {
-			URL   string `json:"url"`
-			Param string `json:"param"`
+			URL    string `json:"url"`
+			Param  string `json:"param"`
+			Method string `json:"method"`
+			Field  string `json:"field"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
-		if ref := a.executeGate("sql-injection", args.URL, args.Param); ref != "" {
+		loc, body := injectLocation(args.Param, args.Field, args.Method)
+		// A non-GET method takes the body path through the allow_destructive gate.
+		if ref := a.injectionGate("sql-injection", args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckSQLi(ctx, a.eng, args.URL, args.Param)
+		var f *finding.Finding
+		var err error
+		if body {
+			f, err = checks.CheckSQLiBody(ctx, a.eng, args.URL, loc, args.Method)
+		} else {
+			f, err = checks.CheckSQLi(ctx, a.eng, args.URL, loc)
+		}
 		return a.checkResult(f, err)
 	case "test_reflected_xss":
 		var args struct {
@@ -506,18 +578,28 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(f, err)
 	case "test_ssti":
 		var args struct {
-			URL   string `json:"url"`
-			Param string `json:"param"`
+			URL    string `json:"url"`
+			Param  string `json:"param"`
+			Method string `json:"method"`
+			Field  string `json:"field"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
+		loc, body := injectLocation(args.Param, args.Field, args.Method)
 		// The class is tool-derived ("ssti"), never from model args, so the model
-		// cannot steer the gate or the recorded class.
-		if ref := a.executeGate("ssti", args.URL, args.Param); ref != "" {
+		// cannot steer the gate or the recorded class. A non-GET method takes the
+		// body path through the allow_destructive gate.
+		if ref := a.injectionGate("ssti", args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckSSTI(ctx, a.eng, args.URL, args.Param)
+		var f finding.Finding
+		var err error
+		if body {
+			f, err = checks.CheckSSTIBody(ctx, a.eng, args.URL, loc, args.Method)
+		} else {
+			f, err = checks.CheckSSTI(ctx, a.eng, args.URL, loc)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -572,18 +654,28 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(&f, nil)
 	case "test_nosqli":
 		var args struct {
-			URL   string `json:"url"`
-			Param string `json:"param"`
+			URL    string `json:"url"`
+			Param  string `json:"param"`
+			Method string `json:"method"`
+			Field  string `json:"field"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
+		loc, body := injectLocation(args.Param, args.Field, args.Method)
 		// The class is tool-derived ("nosql-injection"), never from model args, so
-		// the model cannot steer the gate or the recorded class.
-		if ref := a.executeGate("nosql-injection", args.URL, args.Param); ref != "" {
+		// the model cannot steer the gate or the recorded class. A non-GET method
+		// takes the body path through the allow_destructive gate.
+		if ref := a.injectionGate("nosql-injection", args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckNoSQLi(ctx, a.eng, args.URL, args.Param)
+		var f finding.Finding
+		var err error
+		if body {
+			f, err = checks.CheckNoSQLiBody(ctx, a.eng, args.URL, loc, args.Method)
+		} else {
+			f, err = checks.CheckNoSQLi(ctx, a.eng, args.URL, loc)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -715,6 +807,7 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			Class     string `json:"class"`
 			Target    string `json:"target"`
 			Param     string `json:"param"`
+			Method    string `json:"method"`
 			Rationale string `json:"rationale"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
@@ -725,11 +818,13 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if strings.TrimSpace(args.Class) == "" || strings.TrimSpace(args.Target) == "" {
 			return "", fmt.Errorf("invalid args: class and target are required")
 		}
-		// No HTTP method at propose time in Project 1, so Classify sees "": a
-		// known read-class proposal is non-mutating, everything else mutating.
+		// Classify by the proposed method: an omitted/GET method is non-mutating
+		// for a known read-class, while a body/mutating injection proposal (a
+		// non-GET method) is Mutating and so can never be auto-approved as safe —
+		// it requires explicit approval AND the allow_destructive switch to run.
 		item := plan.Item{
 			Class: args.Class, Target: args.Target, Param: args.Param, Rationale: args.Rationale,
-			Mutating: plan.Classify(args.Class, ""), Status: plan.StatusProposed, ID: plan.NewID(),
+			Mutating: plan.Classify(args.Class, args.Method), Status: plan.StatusProposed, ID: plan.NewID(),
 		}
 		a.proposed = append(a.proposed, item)
 		return marshal(map[string]any{"proposed": item.ID, "class": item.Class, "target": item.Target, "mutating": item.Mutating})

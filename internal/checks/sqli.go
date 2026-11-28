@@ -67,6 +67,24 @@ func sqlErrorSignature(body string) string {
 // An auth failure (401/403/login redirect) on the baseline is returned wrapped
 // as httpengine.ErrAuthFailed; on a probe it is treated as no signal.
 func CheckSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
+	return checkSQLiAt(ctx, eng, rawURL, param, "GET")
+}
+
+// CheckSQLiBody probes a BODY form field (field) of rawURL for SQL injection,
+// submitting the probes as an application/x-www-form-urlencoded body with the
+// given method — the login/auth POST case. It runs the exact same error-based
+// and boolean-based detector as CheckSQLi; only the injection location differs.
+// Because it issues a non-GET request it is destructive-capable and must only be
+// called behind the allow_destructive gate with an approved mutating plan item.
+func CheckSQLiBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method string) (*finding.Finding, error) {
+	return checkSQLiAt(ctx, eng, rawURL, field, method)
+}
+
+// checkSQLiAt is the shared SQLi core. method selects the injection location:
+// GET (empty/"GET") injects param into the query string; any other method
+// injects it into a urlencoded body (see inject.go). The detector below is
+// identical for both.
+func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method string) (*finding.Finding, error) {
 	if param == "" {
 		return nil, errors.New("CheckSQLi requires a non-empty param")
 	}
@@ -77,13 +95,17 @@ func CheckSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param string
 	orig := u.Query().Get(param)
 
 	// send returns (evidence, ok, err); ok=false means an auth failure that is
-	// not an engine error (no signal).
+	// not an engine error (no signal). It injects at the configured location
+	// (query param or urlencoded body field).
 	send := func(value string) (finding.Evidence, bool, error) {
-		q := u.Query()
-		q.Set(param, value)
-		pu := *u
-		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
+		var fields url.Values
+		if isGETLocation(method) {
+			fields = u.Query()
+			fields.Set(param, value)
+		} else {
+			fields = url.Values{param: {value}}
+		}
+		ev, err := eng.DoAnonymous(ctx, injectProbe(u, method, fields))
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil

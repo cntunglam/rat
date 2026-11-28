@@ -35,6 +35,13 @@ const crlfHeaderName = "X-Aipentest-CRLF"
 // The returned Finding's zero value (Class=="") means no hit. A non-nil error is
 // an engine/transport failure only; an auth failure on the baseline or the probe
 // is treated as no signal, not an error.
+//
+// GET-only by design (no body/mutating variant, unlike SSTI/SQLi/NoSQLi): CRLF
+// is a RESPONSE-HEADER-context bug. The payload must reach a reflected location
+// the server copies into a response header (classically a redirect/Set-Cookie
+// built from a query parameter), and the signal is a split response header —
+// which a urlencoded form BODY field does not exercise. So there is nothing to
+// gain from a mutating body probe here; the GET query-parameter form is the check.
 func CheckCRLF(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckCRLF requires a non-empty param")

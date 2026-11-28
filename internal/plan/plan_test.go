@@ -24,6 +24,17 @@ func TestClassify_UnknownClassDefaultsMutating(t *testing.T) {
 	assert.True(t, Classify("sql-injection", "TRACE"))
 }
 
+// Task 7: a body/mutating injection (a non-GET method on an injection class) is
+// Mutating==true, so its plan item can never be auto-approved as safe and only
+// runs under allow_destructive; the GET query injection of the same class stays
+// non-mutating.
+func TestMutatingInjectionItemsAreMutating(t *testing.T) {
+	for _, class := range []string{"ssti", "nosql-injection", "sql-injection"} {
+		assert.True(t, Classify(class, "POST"), "%s body injection (POST) must be mutating", class)
+		assert.False(t, Classify(class, "GET"), "%s query injection (GET) stays non-mutating", class)
+	}
+}
+
 // A dom-xss plan item is non-mutating: a marked-payload DOM read is
 // non-destructive, so it is a read-oriented class. This lets `approve
 // --all-safe` and the default-safe model gate accept a dom-xss proposal.

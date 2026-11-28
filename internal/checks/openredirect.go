@@ -32,6 +32,13 @@ import (
 // The returned Finding's zero value (Class=="") means no hit. A non-nil error is
 // an engine/transport failure only; an auth failure on the probe is treated as
 // no signal, not an error.
+//
+// GET-only by design (no body/mutating variant, unlike SSTI/SQLi/NoSQLi): an
+// open redirect is a REDIRECT-PARAMETER bug — the vulnerable input is the
+// ?next=/?url= style redirect-target parameter read on a GET navigation, and the
+// signal is the 3xx Location. A urlencoded form BODY field is not that surface,
+// so a mutating body probe adds nothing here; the GET query-parameter form is the
+// check.
 func CheckOpenRedirect(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckOpenRedirect requires a non-empty param")

@@ -43,6 +43,28 @@ import (
 // an engine/transport failure only; an auth failure on the baseline or a probe
 // is treated as no signal, not an error.
 func CheckNoSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
+	return checkNoSQLiAt(ctx, eng, rawURL, param, "GET")
+}
+
+// CheckNoSQLiBody probes a BODY form field (field) of rawURL for NoSQL
+// (operator-injection) vulnerabilities, submitting the baseline (field=orig) and
+// the operator variant (field[$ne]=orig) as an application/x-www-form-urlencoded
+// body with the given method — the login/auth POST case where this bug is most
+// dangerous. A urlencoded body preserves the bracketed operator key exactly as a
+// bracketed query key does, so the same backends decode it into {field:{$ne:
+// orig}}. It runs the exact same stable-differential detector as CheckNoSQLi;
+// only the injection location differs. Because it issues a non-GET request it is
+// destructive-capable and must only be called behind the allow_destructive gate
+// with an approved mutating plan item.
+func CheckNoSQLiBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method string) (finding.Finding, error) {
+	return checkNoSQLiAt(ctx, eng, rawURL, field, method)
+}
+
+// checkNoSQLiAt is the shared NoSQLi core. method selects the injection
+// location: GET (empty/"GET") injects into the query string; any other method
+// injects into a urlencoded body (see inject.go). The detector below is
+// identical for both.
+func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckNoSQLi requires a non-empty param")
 	}
@@ -53,12 +75,11 @@ func CheckNoSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param stri
 	orig := u.Query().Get(param)
 	opKey := param + "[$ne]"
 
-	// send issues one GET probe with the given query values. ok=false signals an
-	// auth failure (no signal), distinct from an engine/transport error.
+	// send issues one probe with the given values at the configured location
+	// (query string or urlencoded body). ok=false signals an auth failure (no
+	// signal), distinct from an engine/transport error.
 	send := func(q url.Values) (finding.Evidence, bool, error) {
-		pu := *u
-		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
+		ev, err := eng.DoAnonymous(ctx, injectProbe(u, method, q))
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil
