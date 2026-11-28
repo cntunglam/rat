@@ -116,3 +116,37 @@ func TestRender_WarnsOnOutOfScopeBlocks(t *testing.T) {
 	require.Contains(t, string(html), "42")
 	require.Contains(t, string(html), "out of scope")
 }
+
+func lifecycleStore() *finding.Store {
+	s := finding.NewStore()
+	s.Add(finding.Finding{Title: "Passive header leak", Class: "headers", Severity: "low", Endpoint: "/a", Consequence: "c1", Remediation: "r1"})
+	s.Add(finding.Finding{Title: "Verified SQLi", Class: "sqli", Severity: "high", Endpoint: "/b", Consequence: "c2", Remediation: "r2", Active: true, Verification: "verified"})
+	s.Add(finding.Finding{Title: "Rejected XSS", Class: "xss", Severity: "medium", Endpoint: "/c", Consequence: "c3", Remediation: "r3", Active: true, Verification: "rejected"})
+	s.Add(finding.Finding{Title: "Flaky IDOR", Class: "idor", Severity: "high", Endpoint: "/d", Consequence: "c4", Remediation: "r4", Active: true, Verification: "needs_rerun"})
+	return s
+}
+
+func TestRender_IncludesVerifiedExcludesRejected(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, Render(lifecycleStore(), RunStats{}, dir))
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		require.Contains(t, body, "Passive header leak", name)
+		require.Contains(t, body, "Verified SQLi", name)
+		require.NotContains(t, body, "Rejected XSS", name)
+	}
+}
+
+func TestRender_ListsNeedsRerunAsUnresolved(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, Render(lifecycleStore(), RunStats{Loopbacks: 2, Outcome: "stopped: loop-back cap reached"}, dir))
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		head, unresolved, ok := strings.Cut(body, "Unresolved / Needs Re-run")
+		require.True(t, ok, name)
+		require.Contains(t, unresolved, "Flaky IDOR", name)
+		require.NotContains(t, head, "Flaky IDOR", name, "unresolved findings must not appear as reported findings")
+		require.Contains(t, body, "stopped: loop-back cap reached", name)
+		require.Contains(t, body, "2 loop-back", name)
+	}
+}

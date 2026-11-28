@@ -43,12 +43,41 @@ type RunStats struct {
 	// that the scope may not cover the hosts under test, so "no findings" is
 	// not a clean bill of health.
 	OutOfScopeBlocked int
+	// Loopbacks is how many results-gate loop-backs the engagement took.
+	Loopbacks int
+	// Outcome describes how the engagement ended (e.g. completed, or stopped
+	// at the loop-back cap with partial results). Empty when unknown.
+	Outcome string
 }
 
 // reportData is the template root: findings plus run-level context.
 type reportData struct {
-	Findings          []finding.Finding
+	Findings          []finding.Finding // reported: passive + active-verified
+	Unresolved        []finding.Finding // active findings the verifier asked to re-run
 	OutOfScopeBlocked int
+	Loopbacks         int
+	Outcome           string
+}
+
+// partition splits the store by lifecycle: passive findings and active findings
+// verified by the results gate are reported; rejected ones are dropped; those
+// marked needs_rerun are listed separately as unresolved. An active finding
+// with no verification yet (e.g. a loop-capped partial report) is unresolved
+// rather than silently reported as proven.
+func partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
+	for _, f := range all {
+		switch {
+		case !f.Active:
+			reported = append(reported, f)
+		case f.Verification == "verified":
+			reported = append(reported, f)
+		case f.Verification == "rejected":
+			// excluded
+		default: // needs_rerun or not yet verified
+			unresolved = append(unresolved, f)
+		}
+	}
+	return reported, unresolved
 }
 
 // Render writes report.md, report.html and findings.json into outDir,
@@ -57,8 +86,9 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
-	findings := store.List()
-	data := reportData{Findings: findings, OutOfScopeBlocked: stats.OutOfScopeBlocked}
+	reported, unresolved := partition(store.List())
+	data := reportData{Findings: reported, Unresolved: unresolved,
+		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome}
 
 	mdSrc, err := templates.ReadFile("templates/report.md.tmpl")
 	if err != nil {

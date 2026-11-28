@@ -102,6 +102,20 @@ func (s *Store) MarkActiveExcept(keep map[string]bool) {
 	}
 }
 
+// MarkVerifiedUnset marks every active finding that has no verification outcome
+// yet as "verified". The results gate calls it when it advances: accepting the
+// results confirms the findings the verifier did not individually reject or
+// send back for a re-run.
+func (s *Store) MarkVerifiedUnset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.findings {
+		if s.findings[i].Active && s.findings[i].Verification == "" {
+			s.findings[i].Verification = "verified"
+		}
+	}
+}
+
 // ExportJSON writes all findings as an indented JSON array.
 func (s *Store) ExportJSON(w io.Writer) error {
 	enc := json.NewEncoder(w)

@@ -77,7 +77,10 @@ type State struct {
 	LoopHistory  []LoopEvent
 	Consumed     Consumed
 	ConfigDigest string
-	UpdatedAt    time.Time
+	// OutOfScopeBlocked accumulates, across phases, how many requests were
+	// refused as out of scope, so the final report can warn about it.
+	OutOfScopeBlocked int
+	UpdatedAt         time.Time
 }
 
 // Workspace is an engagement directory plus its loaded state.

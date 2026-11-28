@@ -14,7 +14,8 @@ pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}
 <h1>Security Assessment Report</h1>
 <section id="executive-summary">
 <h2>Executive Summary</h2>
-{{if gt .OutOfScopeBlocked 0}}<p class="scopewarn">⚠ {{.OutOfScopeBlocked}} request(s) were blocked as out of scope. No findings here does NOT mean the target is clean — confirm the scope covers the hosts actually under test, then re-run.</p>
+{{if .Outcome}}<p><strong>Engagement outcome:</strong> {{.Outcome}} ({{.Loopbacks}} loop-back(s)).</p>
+{{end}}{{if gt .OutOfScopeBlocked 0}}<p class="scopewarn">⚠ {{.OutOfScopeBlocked}} request(s) were blocked as out of scope. No findings here does NOT mean the target is clean — confirm the scope covers the hosts actually under test, then re-run.</p>
 {{end}}{{range .Findings}}<h3>{{.ID}}: {{.Title}}{{if .Unverified}} <span class="unverified">[UNVERIFIED]</span>{{end}}</h3>
 <ul>
 <li><strong>Severity:</strong> {{.Severity}}</li>
@@ -40,5 +41,12 @@ pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}
 <p>Response: status {{$e.Response.Status}}</p>
 <pre>{{$e.Response.Body}}</pre>
 {{end}}{{end}}</section>
-</body>
+{{if .Unresolved}}<section id="unresolved">
+<h2>Unresolved / Needs Re-run</h2>
+<p>These active findings were not confirmed by the results gate and are NOT reported as proven.</p>
+<ul>
+{{range .Unresolved}}<li>{{.ID}}: {{.Title}} ({{.Endpoint}}){{if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}</li>
+{{end}}</ul>
+</section>
+{{end}}</body>
 </html>
