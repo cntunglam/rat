@@ -88,6 +88,20 @@ func (s *Store) Load(r io.Reader) error {
 	return nil
 }
 
+// MarkActiveExcept sets Active=true on every finding whose ID is not in keep.
+// The execute phase uses it to flag findings produced by executing approved
+// tests (active) while leaving the discover phase's passive findings (whose IDs
+// are snapshotted into keep before the execute run) unchanged.
+func (s *Store) MarkActiveExcept(keep map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.findings {
+		if !keep[s.findings[i].ID] {
+			s.findings[i].Active = true
+		}
+	}
+}
+
 // ExportJSON writes all findings as an indented JSON array.
 func (s *Store) ExportJSON(w io.Writer) error {
 	enc := json.NewEncoder(w)

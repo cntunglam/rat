@@ -35,6 +35,11 @@ const (
 	PhaseExecuted     = "executed"
 	PhaseVerified     = "verified"
 	PhaseReported     = "reported"
+	// PhaseStopped is a terminal phase set when the engagement is halted short of
+	// completion (e.g. the verify loop-back cap was reached). It is distinct from
+	// PhaseReported so a later report/run phase does not mistake a halted
+	// engagement for one that already produced its report.
+	PhaseStopped = "stopped"
 )
 
 const (
@@ -46,7 +51,7 @@ const (
 
 func validPhase(p string) bool {
 	switch p {
-	case PhaseNew, PhaseDiscovered, PhasePlanApproved, PhaseExecuted, PhaseVerified, PhaseReported:
+	case PhaseNew, PhaseDiscovered, PhasePlanApproved, PhaseExecuted, PhaseVerified, PhaseReported, PhaseStopped:
 		return true
 	}
 	return false
