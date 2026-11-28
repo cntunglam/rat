@@ -15,6 +15,40 @@ On a real app with thousands of routes, "crawl and check everything" does not sc
 ### Small page-crawler (non-API) for data collection
 User idea: a lightweight crawler that walks all *pages* (HTML content, not API endpoints), collects data/content, and feeds it back into the pentest flow as context. Scope to be clarified (what data, how it feeds discover). *(Raised 2026-11-28.)*
 
+### Rate-limit / missing-throttling check (A07 — auth / resource consumption)
+Test for the ABSENCE of rate limiting on sensitive endpoints (login, password reset, OTP/MFA verify, registration, expensive/unauth APIs) — NOT brute force. Implement as a **gated execute-phase native check** (same pattern as the stack checks): send a small bounded burst (configurable N≈15–20) of *benign/invalid* attempts and watch for a throttling signal (`429`/`Retry-After`/block/captcha/lockout); if N sail through with no throttling ⇒ finding ("N requests in T s, zero throttling"). Native-verifiable. Safety rails (keep non-destructive): **approval-required** (not `--all-safe`), benign inputs only, never hammer a real account's login (lockout of the test account), bounded + budget-aware, stop immediately on any throttling/lockout signal. Never: real brute force, flooding/DoS, locking out real users. *(Raised 2026-11-28.)*
+
+## OWASP coverage gaps (vuln classes not yet covered)
+
+Mapped against OWASP Top 10 vs. what exists today (A01 access-control via compare_access/missing-auth; A03 basic SQLi + reflected XSS; A05/A06 via nuclei + stack checks + netscan; secrets via frontend/source scans). Prioritised by value-per-effort.
+
+### Passive security-posture pack (highest value-per-effort) — A02/A05/A07
+Entirely non-destructive; the data is already fetched by recon. Evaluate, don't just capture:
+- **Security headers:** HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy — missing/weak ⇒ finding.
+- **Cookie flags:** `Secure` / `HttpOnly` / `SameSite` on session cookies (we already capture `Set-Cookie` in the tech-stack signals — just don't evaluate it).
+- **TLS/transport:** weak TLS version, missing HTTP→HTTPS redirect.
+- **CORS misconfiguration:** `Access-Control-Allow-Origin: *` with credentials, or origin-reflection.
+Cheap deterministic native checks; fills visible gaps with no new attack surface. *Recommended first.*
+
+### SSRF — A10 (whole category absent)
+Server-Side Request Forgery: a top-10 class with zero coverage. Needs safety care (SSRF probes can reach internal hosts — scope-gate the callback/target hard, use a controlled collaborator/marker, non-destructive proof only). *(Raised 2026-11-28.)*
+
+### Authentication / session / JWT depth — A07
+We have test *accounts* but don't test the auth *layer*: **JWT flaws** (`alg:none`, weak HS256 secret, unverified signature), **session fixation**, logout / session-invalidation, predictable/again-valid tokens, cookie-security (overlaps the posture pack). The rate-limit check is one slice; this is the rest. *(Raised 2026-11-28.)*
+
+### CSRF — state-changing forms
+Missing/weak anti-CSRF tokens on state-changing forms — browser-recon's form discovery provides the exact hook (inspect the approved mutating forms for a CSRF token). Non-destructive (inspect, don't submit). *(Raised 2026-11-28.)*
+
+### Injection breadth — A03 (beyond SQLi + reflected XSS)
+- **SSTI** (template injection), **command injection**, **open redirect**, **NoSQL/LDAP**, **CRLF/header injection** — each a gated execute-phase check with a benign canary marker.
+- Existing SQLi/XSS are basic (error-based / reflection) — deepen over time.
+- **GraphQL-specific:** introspection enabled, field-suggestion leakage — when targets use GraphQL. *(Raised 2026-11-28.)*
+
+### Product / operational (not vuln classes)
+- **Finding dedup / correlation across sources:** nuclei + native checks + browser could report the same issue three ways; no cross-source merge/correlation today.
+- **Consistent severity / CVSS** scoring across the sources.
+- **Execute-driver quality:** the recurring ceiling (a weak model stalls). The model-verifier helps; a stronger execute driver — now that it's fed the approved plan (the I1 fix) — is the lever. *(Raised 2026-11-28.)*
+
 ## Known residuals (from Project 1 — phased engagement pipeline)
 
 - **`redactURL` path-segment token:** a bare unkeyed token in a URL *path* segment (e.g. `/reset/<tok>`) still reaches the provider; query/fragment/userinfo are stripped. Parity with the agent's existing `redactSurface`, so a consistent pre-existing residual — but NDA-sensitive, worth closing. *(Whole-branch review, deferred.)*
