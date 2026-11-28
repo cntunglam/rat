@@ -36,6 +36,10 @@ const (
 	maxConcernCandidates = 40
 	maxPromptEndpointLen = 256
 	maxRationaleLen      = 400
+	// maxPromptSignalLen caps the per-candidate signal in the prompt. The
+	// content-type signal is derived from a server-controlled response header, so
+	// it is length-capped like the endpoint and rationale before it reaches the model.
+	maxPromptSignalLen = 120
 )
 
 // ConcernCandidate is one deterministic injection-risk signal grounded in the
@@ -124,7 +128,8 @@ func InjectionConcernCandidates(surface recon.Surface) []ConcernCandidate {
 
 	// XXE: a host whose captured response Content-Type is XML/SOAP (not HTML).
 	for host, sig := range surface.Signals {
-		ct := strings.ToLower(headerLookup(sig.Headers, "Content-Type"))
+		ctRaw, _ := headerValue(sig.Headers, "Content-Type")
+		ct := strings.ToLower(ctRaw)
 		media := strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])
 		if media == "" || strings.Contains(media, "html") { // excludes text/html and application/xhtml+xml
 			continue
@@ -234,7 +239,7 @@ func concernPrompt(cands []ConcernCandidate) []llm.Message {
 	b.WriteString(`{"id":<int>,"endpoint":<string>,"class":<string>,"confidence":<number>,"rationale":<string>}.`)
 	b.WriteString("\n\nCandidates:\n")
 	for i, c := range cands {
-		fmt.Fprintf(&b, "- id %d | class %s | endpoint %s | signal %s\n", i, c.Class, promptEndpoint(c.Endpoint), c.Signal)
+		fmt.Fprintf(&b, "- id %d | class %s | endpoint %s | signal %s\n", i, c.Class, promptEndpoint(c.Endpoint), capLen(c.Signal, maxPromptSignalLen))
 	}
 	return []llm.Message{{Role: "user", Text: b.String()}}
 }
@@ -365,11 +370,11 @@ func pathTokens(p string) []string {
 	})
 }
 
-func headerLookup(h map[string]string, name string) string {
-	for k, v := range h {
-		if strings.EqualFold(k, name) {
-			return v
-		}
+// capLen truncates s to at most n runes, for a target-influenced value going
+// into the prompt.
+func capLen(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
 	}
-	return ""
+	return s
 }

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/lamcao/aipentest/internal/llm"
 )
 
 // sqlErrorSignatures are database error texts that indicate a query was broken
@@ -120,6 +122,13 @@ func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		return nil, err
 	}
 	if !ok {
+		// The BODY (login/auth) surface silently bails here when the endpoint is
+		// auth-gated, so make it VISIBLE to the operator: a clean run must not be
+		// misread as "the login injection surface was tested and is safe". The GET
+		// query path stays silent (its baseline is not the stated login surface).
+		if !isGETLocation(method) {
+			log.Printf("WARNING: body injection: %s is auth-gated (401/403/login-redirect); could not establish a baseline — injection NOT tested", llm.RedactURL(rawURL))
+		}
 		return nil, fmt.Errorf("baseline fetch of %s failed authentication: %w", rawURL, httpengine.ErrAuthFailed)
 	}
 

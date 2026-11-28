@@ -1,8 +1,10 @@
 package checks
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -117,6 +119,68 @@ func TestSQLi_BodyFieldInjection(t *testing.T) {
 	require.NotEmpty(t, methods)
 	for _, m := range methods {
 		assert.Equal(t, "POST", m, "every SQLi body probe must be a POST")
+	}
+}
+
+// TestBodyInjection_AuthGatedBaselineWarnsAndRedacts: when an auth-gated (401)
+// endpoint makes the BODY baseline bail, the body variants emit a visible
+// operator warning naming the endpoint (so a clean run is not misread as "the
+// login injection surface is safe"), the warning redacts the URL (no query
+// token leaks), and the GET variants stay silent.
+func TestBodyInjection_AuthGatedBaselineWarnsAndRedacts(t *testing.T) {
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized) // 401 => ErrAuthFailed at the baseline
+	})
+	rawURL := base + "/session?token=supersecret"
+
+	capture := func(fn func()) string {
+		var buf bytes.Buffer
+		prev := log.Writer()
+		flags := log.Flags()
+		log.SetOutput(&buf)
+		log.SetFlags(0)
+		defer func() { log.SetOutput(prev); log.SetFlags(flags) }()
+		fn()
+		return buf.String()
+	}
+
+	// NoSQLi body: warns, names the endpoint, and redacts the token.
+	outN := capture(func() { _, _ = CheckNoSQLiBody(context.Background(), eng, rawURL, "user", "POST") })
+	assert.Contains(t, outN, "body injection:", "the NoSQLi body variant must emit the visibility warning")
+	assert.Contains(t, outN, "NOT tested")
+	assert.NotContains(t, outN, "supersecret", "the warning must not leak the query token")
+
+	// SQLi body: same warning.
+	outS := capture(func() { _, _ = CheckSQLiBody(context.Background(), eng, rawURL, "user", "POST") })
+	assert.Contains(t, outS, "body injection:", "the SQLi body variant must emit the visibility warning")
+	assert.NotContains(t, outS, "supersecret")
+
+	// GET variants stay silent (their baseline is not the stated login surface).
+	outGetN := capture(func() { _, _ = CheckNoSQLi(context.Background(), eng, rawURL, "user") })
+	assert.NotContains(t, outGetN, "body injection:", "the NoSQLi GET variant must stay silent")
+	outGetS := capture(func() { _, _ = CheckSQLi(context.Background(), eng, rawURL, "user") })
+	assert.NotContains(t, outGetS, "body injection:", "the SQLi GET variant must stay silent")
+}
+
+// TestNoSQLiBody_SingleCleanField: the NoSQLi BODY path injects a single clean
+// field — no other URL query params are copied into the POST body — consistent
+// with the SQLi/SSTI body paths.
+func TestNoSQLiBody_SingleCleanField(t *testing.T) {
+	var bodies []string
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		bodies = append(bodies, r.PostForm.Encode())
+		_, _ = w.Write([]byte("<p>ok</p>"))
+	})
+	// The URL carries extra query params that must NOT bleed into the POST body.
+	_, _ = CheckNoSQLiBody(context.Background(), eng, base+"/session?returnTo=/admin&lang=en", "user", "POST")
+
+	require.NotEmpty(t, bodies)
+	for _, b := range bodies {
+		assert.NotContains(t, b, "returnTo", "URL query params must not be copied into the POST body")
+		assert.NotContains(t, b, "lang", "URL query params must not be copied into the POST body")
+		// Only the injected field (user, or its $ne operator form) may appear.
+		assert.True(t, strings.Contains(b, "user"), "the probed field must be present in the body: %q", b)
 	}
 }
 

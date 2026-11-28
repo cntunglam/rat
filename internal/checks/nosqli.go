@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/lamcao/aipentest/internal/llm"
 )
 
 // CheckNoSQLi probes the query parameter param of rawURL for NoSQL
@@ -88,7 +90,13 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		}
 		return ev, true, nil
 	}
+	// On the BODY path a single clean field is injected (no other URL query
+	// params are copied into the POST body), matching checkSQLiAt/checkSSTIAt; the
+	// GET path preserves the URL's existing query so the endpoint still resolves.
 	baseQuery := func() url.Values {
+		if !isGETLocation(method) {
+			return url.Values{param: {orig}}
+		}
 		q := u.Query()
 		q.Set(param, orig)
 		return q
@@ -97,6 +105,9 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 	// percent-escapes the brackets and $ on the wire; a vulnerable backend decodes
 	// them back into a nested operator object.
 	opQuery := func() url.Values {
+		if !isGETLocation(method) {
+			return url.Values{opKey: {orig}}
+		}
 		q := u.Query()
 		q.Del(param)
 		q.Set(opKey, orig)
@@ -118,6 +129,13 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		return finding.Finding{}, err
 	}
 	if !ok {
+		// The BODY (login/auth) surface silently bails here when the endpoint is
+		// auth-gated, so make it VISIBLE to the operator: a clean run must not be
+		// misread as "the login injection surface was tested and is safe". The GET
+		// query path stays silent (its baseline is not the stated login surface).
+		if !isGETLocation(method) {
+			log.Printf("WARNING: body injection: %s is auth-gated (401/403/login-redirect); could not establish a baseline — injection NOT tested", llm.RedactURL(rawURL))
+		}
 		return finding.Finding{}, nil // baseline auth failure: no signal
 	}
 	// The baseline must be 2xx so an error page is never read as a differential.
