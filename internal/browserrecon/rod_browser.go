@@ -164,6 +164,10 @@ func (r *rodBrowser) Close() error {
 	return err
 }
 
+// InScope reports whether rawURL is in engagement scope. It implements
+// ScopeGuard so Login can refuse an off-scope login URL before any navigation.
+func (r *rodBrowser) InScope(rawURL string) bool { return r.pol.CheckScope(rawURL).Allowed }
+
 type rodPage struct {
 	links   []string
 	scripts []ScriptBody
@@ -205,6 +209,14 @@ func (r *rodBrowser) newGatedPage(ctx context.Context) (*rod.Page, error) {
 // Every network request the page makes is gated by the installed interceptor;
 // allowed requests are recorded and exposed via InterceptedRequests.
 func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
+	// Defense in depth: refuse an off-scope navigation target BEFORE opening the
+	// page. The Fetch interceptor gates every request, but Chrome can open a
+	// speculative connection to a navigation target before Fetch pauses it, so an
+	// out-of-scope target must never be navigated to.
+	if d := r.pol.CheckScope(url); !d.Allowed {
+		r.abortedScope.Add(1)
+		return nil, fmt.Errorf("browserrecon: refusing to render out-of-scope target (%s)", d.Reason)
+	}
 	// Serialize renders so the browser-level interceptor attributes requests to
 	// this render's collector.
 	r.renderMu.Lock()

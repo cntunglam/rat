@@ -62,6 +62,14 @@ type livePage struct {
 // holds the render lock, so Render/RenderLive must not be called on the same
 // browser meanwhile.
 func (r *rodBrowser) RenderLive(ctx context.Context, url string) (LiveFormPage, error) {
+	// Defense in depth: refuse an off-scope navigation target BEFORE opening the
+	// page (see Render). Chrome's speculative pre-connect to a navigation target
+	// cannot be paused by the Fetch interceptor, so a login URL out of scope must
+	// never be navigated to. Login also pre-checks via ScopeGuard.
+	if d := r.pol.CheckScope(url); !d.Allowed {
+		r.abortedScope.Add(1)
+		return nil, fmt.Errorf("browserrecon: refusing to open out-of-scope login target (%s)", d.Reason)
+	}
 	r.renderMu.Lock()
 	// Each live login starts from a clean identity: the browser shares one
 	// cookie jar, so without this a login for account B would carry (and

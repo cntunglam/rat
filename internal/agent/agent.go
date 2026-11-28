@@ -39,7 +39,7 @@ const systemPrompt = "You are an authorized security tester assessing only the i
 const discoverSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the DISCOVER phase. " +
 	"Tools: recon, http_request, scan_frontend_secrets, scan_source_secrets, run_nuclei, enumerate_dns, scan_ports, record_finding, propose_action. " +
 	"Method: call recon first to learn the attack surface; use the passive scanners and http_request to map it; call record_finding only for issues the passive tools have already verified (exposed secrets, CVEs, exposed services, subdomain takeover). " +
-	"Intrusive tests — SQL injection, reflected XSS, access-control/IDOR, and unauthenticated-access checks — are NOT run in this phase. Instead PROPOSE each one with propose_action (class, target, param, rationale) for human approval; do not attempt to run them. " +
+	"Intrusive tests — SQL injection, reflected XSS, DOM-based XSS (dom-xss, proven in execute by a browser DOM-XSS check on a browser-harvested endpoint/param), access-control/IDOR, and unauthenticated-access checks — are NOT run in this phase. Instead PROPOSE each one with propose_action (class, target, param, rationale) for human approval; do not attempt to run them. " +
 	"Use the exact in-scope URLs and hosts that recon returns and never invent or guess out-of-scope hosts. " +
 	"The absence of a signal is not proof that something is secure. Stop when there is nothing left to discover or propose."
 

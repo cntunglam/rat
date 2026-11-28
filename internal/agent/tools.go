@@ -44,7 +44,7 @@ func toolDefs() []llm.ToolDef {
 		{Name: "scan_ports", Description: "Scan the in-scope resolved IPs for exposed sensitive services (non-destructive).",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
-			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication, subdomain-takeover, exposed-service."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
+			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, dom-xss, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication, subdomain-takeover, exposed-service."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
 }
 
@@ -54,7 +54,7 @@ func toolDefs() []llm.ToolDef {
 // checks) are not offered in discover, so this is the only way to queue one.
 func proposeActionDef() llm.ToolDef {
 	return llm.ToolDef{Name: "propose_action",
-		Description: "Propose an intrusive test for human approval (discover phase). Nothing runs now: the test is only queued. Use one of the record_finding vulnerability classes for class, the in-scope URL from recon for target, and the query parameter name (if any) for param.",
+		Description: "Propose an intrusive test for human approval (discover phase). Nothing runs now: the test is only queued. Use one of the record_finding vulnerability classes for class (including dom-xss for a DOM-based XSS check, run in execute by a real browser against a browser-harvested endpoint/param), the in-scope URL from recon for target, and the query parameter name (if any) for param.",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"class":{"type":"string"},"target":{"type":"string"},"param":{"type":"string"},"rationale":{"type":"string"}},"required":["class","target","rationale"]}`)}
 }
 

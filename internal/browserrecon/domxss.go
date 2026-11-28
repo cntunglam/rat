@@ -76,6 +76,14 @@ func CheckDOMXSS(ctx context.Context, b Browser, target, param string) (hit bool
 	if finalURL == "" {
 		finalURL = injectedURL
 	}
+	// M8: a post-redirect FinalURL can carry a secret (token) in its query or
+	// fragment; strip both before embedding it in evidence so it cannot ride into
+	// a provider-bound finding. Local-only today, but one refactor from a leak.
+	// (Same idiom as stripURLQueryFragment in the agent package and the inline
+	// strips in verifier/plan/checks.)
+	if i := strings.IndexAny(finalURL, "?#"); i >= 0 {
+		finalURL = finalURL[:i]
+	}
 	ev = finding.Evidence{
 		Request:  finding.CapturedRequest{Method: "GET", URL: injectedURL},
 		Response: finding.CapturedResponse{Status: 200},

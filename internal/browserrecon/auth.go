@@ -62,6 +62,17 @@ type SessionInjector interface {
 	SetSession(Session) error
 }
 
+// ScopeGuard is an optional Browser extension that reports whether a URL is in
+// engagement scope. Login uses it to refuse an off-scope login URL BEFORE any
+// navigation: Chrome opens a speculative connection to a navigation target
+// before the CDP Fetch interceptor can pause it (the KnownScopeLimitation
+// preconnect residual), so a navigation must never be issued to an out-of-scope
+// host. The rod browser implements it; the same guard also exists defense-in-
+// depth at the rod Render/RenderLive navigation.
+type ScopeGuard interface {
+	InScope(rawURL string) bool
+}
+
 // ErrUnsupported is returned when the browser/page lacks the capability.
 var ErrUnsupported = errors.New("browserrecon: browser does not support this operation")
 
@@ -78,6 +89,15 @@ var ErrUnsupported = errors.New("browserrecon: browser does not support this ope
 // requests are still gated by the interceptor and fall under the
 // KnownScopeLimitation preconnect residual.
 func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, error) {
+	// SAFETY (pre-navigation scope check): refuse an off-scope login URL before
+	// ANY navigation. Chrome opens a speculative connection to a navigation
+	// target before the Fetch interceptor can pause it (KnownScopeLimitation),
+	// so an out-of-scope login URL must never be navigated to. The rod browser
+	// implements ScopeGuard; the rod Render/RenderLive path re-checks defense-in-
+	// depth. The check lives here (in browserrecon), not only in the caller.
+	if sg, ok := b.(ScopeGuard); ok && !sg.InScope(spec.URL) {
+		return Session{}, fmt.Errorf("browserrecon: login url out of scope: %s", spec.URL)
+	}
 	var err error
 	if spec.Username, err = expandEnv(spec.Username); err != nil {
 		return Session{}, fmt.Errorf("browserrecon: login username: %w", err)

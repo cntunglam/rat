@@ -44,7 +44,16 @@ type FakeBrowser struct {
 	// DOMXSSProbes records every ProbeDOMXSS call, so a test can assert that NO
 	// browser action was taken on a gate refusal (it stays empty).
 	DOMXSSProbes []DOMXSSProbe
+
+	// Aborted is the out-of-scope abort tally reported by AbortedOutOfScope, so a
+	// test can assert the execute browser's aborts are surfaced into the state.
+	Aborted int
 }
+
+// AbortedOutOfScope reports the scripted out-of-scope abort tally, matching the
+// rod browser's method so a FakeBrowser can stand in where the caller folds the
+// browser's aborts into the engagement's OutOfScopeBlocked total.
+func (f *FakeBrowser) AbortedOutOfScope() int { return f.Aborted }
 
 // DOMXSSProbe records one ProbeDOMXSS call made against the fake browser.
 type DOMXSSProbe struct {
