@@ -331,7 +331,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		return marshal(map[string]any{"recorded": len(sensitive), "unknown": masked})
 	case "run_nuclei":
-		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets)
+		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets, nil) // real profiles threaded in Task 7
 		if err != nil {
 			return "", err
 		}

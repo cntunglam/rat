@@ -11,7 +11,9 @@ import (
 
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/kb"
 	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/lamcao/aipentest/internal/techfp"
 	"github.com/lamcao/aipentest/internal/toolexec"
 )
 
@@ -31,7 +33,7 @@ func fakeNuclei(out string) *toolexec.FakeRunner {
 
 func TestRunNuclei_ParsesCveAndMisconfig(t *testing.T) {
 	r := fakeNuclei(nucleiCVE + "\n" + nucleiMisconfig + "\n")
-	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	assert.False(t, skipped)
 	require.Len(t, fs, 2)
@@ -51,7 +53,7 @@ func TestRunNuclei_ParsesCveAndMisconfig(t *testing.T) {
 
 func TestRunNuclei_SkipsWhenNucleiAbsent(t *testing.T) {
 	r := &toolexec.FakeRunner{Avail: map[string]bool{}}
-	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	assert.True(t, skipped)
 	assert.Nil(t, fs)
@@ -60,7 +62,7 @@ func TestRunNuclei_SkipsWhenNucleiAbsent(t *testing.T) {
 
 func TestRunNuclei_RefusesOutOfScopeTarget(t *testing.T) {
 	r := fakeNuclei(nucleiCVE)
-	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test", "http://b.test"})
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test", "http://b.test"}, nil)
 	require.NoError(t, err)
 	assert.False(t, skipped)
 	assert.NotEmpty(t, fs)
@@ -71,7 +73,7 @@ func TestRunNuclei_RefusesOutOfScopeTarget(t *testing.T) {
 
 func TestRunNuclei_PassesNonDestructiveExcludeTags(t *testing.T) {
 	r := fakeNuclei("")
-	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	require.Len(t, r.Calls, 1)
 	args := r.Calls[0]
@@ -85,7 +87,7 @@ func TestRunNuclei_PassesNonDestructiveExcludeTags(t *testing.T) {
 
 func TestRunNuclei_MalformedLineIgnored(t *testing.T) {
 	r := fakeNuclei("not json\n\n" + nucleiMisconfig + "\n{broken\n")
-	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	require.Len(t, fs, 1)
 	assert.Equal(t, "misconfig", fs[0].Class)
@@ -93,7 +95,7 @@ func TestRunNuclei_MalformedLineIgnored(t *testing.T) {
 
 func TestRunNuclei_SkipsWhenNoInScopeTargets(t *testing.T) {
 	r := fakeNuclei(nucleiCVE)
-	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://b.test"})
+	fs, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://b.test"}, nil)
 	require.NoError(t, err)
 	assert.True(t, skipped)
 	assert.Nil(t, fs)
@@ -103,7 +105,7 @@ func TestRunNuclei_SkipsWhenNoInScopeTargets(t *testing.T) {
 func TestRunNuclei_NonZeroExitWithOutputStillParsed(t *testing.T) {
 	r := fakeNuclei(nucleiCVE)
 	r.Errs = map[string]error{"nuclei": errors.New("exit status 1")}
-	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	assert.Len(t, fs, 1)
 }
@@ -111,7 +113,7 @@ func TestRunNuclei_NonZeroExitWithOutputStillParsed(t *testing.T) {
 func TestRunNuclei_ErrorWithNoOutputIsReturned(t *testing.T) {
 	r := fakeNuclei("")
 	r.Errs = map[string]error{"nuclei": errors.New("boom")}
-	_, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	_, skipped, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	assert.Error(t, err)
 	assert.False(t, skipped)
 }
@@ -130,7 +132,7 @@ func TestRunNuclei_DropsOffScopeMatchedAt(t *testing.T) {
 	nonURL := `{"template-id":"tcp-thing","info":{"name":"Net","severity":"low"},"matched-at":"b.test:22"}`
 	empty := `{"template-id":"nothing","info":{"name":"E","severity":"low"}}`
 	r := fakeNuclei(off + "\n" + nonURL + "\n" + empty + "\n" + nucleiMisconfig + "\n")
-	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	require.Len(t, fs, 1)
 	assert.Equal(t, "http://a.test/.env#exposed-config", fs[0].Endpoint)
@@ -139,7 +141,7 @@ func TestRunNuclei_DropsOffScopeMatchedAt(t *testing.T) {
 func TestRunNuclei_EmptyCveIDNotCve(t *testing.T) {
 	for _, cid := range []string{`[]`, `""`, `[""]`} {
 		line := `{"template-id":"exposed-x","info":{"name":"X","severity":"low","classification":{"cve-id":` + cid + `}},"matched-at":"http://a.test/x"}`
-		fs, _, err := RunNuclei(context.Background(), fakeNuclei(line), nucleiPolicy(), []string{"http://a.test"})
+		fs, _, err := RunNuclei(context.Background(), fakeNuclei(line), nucleiPolicy(), []string{"http://a.test"}, nil)
 		require.NoError(t, err)
 		require.Len(t, fs, 1)
 		assert.Equal(t, "misconfig", fs[0].Class, cid)
@@ -149,7 +151,7 @@ func TestRunNuclei_EmptyCveIDNotCve(t *testing.T) {
 func TestRunNuclei_SeverityNormalized(t *testing.T) {
 	for in, want := range map[string]string{"HIGH": "high", "unknown": "info", "": "info", "Critical": "critical"} {
 		line := `{"template-id":"t","info":{"name":"X","severity":"` + in + `"},"matched-at":"http://a.test/x"}`
-		fs, _, err := RunNuclei(context.Background(), fakeNuclei(line), nucleiPolicy(), []string{"http://a.test"})
+		fs, _, err := RunNuclei(context.Background(), fakeNuclei(line), nucleiPolicy(), []string{"http://a.test"}, nil)
 		require.NoError(t, err)
 		require.Len(t, fs, 1)
 		assert.Equal(t, want, fs[0].Severity, in)
@@ -158,7 +160,7 @@ func TestRunNuclei_SeverityNormalized(t *testing.T) {
 
 func TestRunNuclei_DisablesOASTRedirectsAndRateLimits(t *testing.T) {
 	r := fakeNuclei("")
-	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	require.Len(t, r.Calls, 1)
 	args := r.Calls[0]
@@ -172,7 +174,7 @@ func TestRunNuclei_DisablesOASTRedirectsAndRateLimits(t *testing.T) {
 func TestRunNuclei_SkippedWhenReadOnly(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"a.test"}}, config.PolicyConfig{ReadOnly: true})
 	r := fakeNuclei(nucleiCVE)
-	fs, skipped, err := RunNuclei(context.Background(), r, pol, []string{"http://a.test"})
+	fs, skipped, err := RunNuclei(context.Background(), r, pol, []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	assert.True(t, skipped)
 	assert.Nil(t, fs)
@@ -183,7 +185,7 @@ func TestRunNuclei_SkippedWhenReadOnly(t *testing.T) {
 
 func TestRunNuclei_NilPolicySkipped(t *testing.T) {
 	r := fakeNuclei(nucleiCVE)
-	fs, skipped, err := RunNuclei(context.Background(), r, nil, []string{"http://a.test"})
+	fs, skipped, err := RunNuclei(context.Background(), r, nil, []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	assert.True(t, skipped)
 	assert.Nil(t, fs)
@@ -193,7 +195,7 @@ func TestRunNuclei_NilPolicySkipped(t *testing.T) {
 func TestRunNuclei_SameClassSameURLDistinctTemplatesStayDistinct(t *testing.T) {
 	a := `{"template-id":"tpl-a","info":{"name":"A","severity":"low"},"matched-at":"http://a.test/"}`
 	b := `{"template-id":"tpl-b","info":{"name":"B","severity":"low"},"matched-at":"http://a.test/"}`
-	fs, _, err := RunNuclei(context.Background(), fakeNuclei(a+"\n"+b+"\n"), nucleiPolicy(), []string{"http://a.test"})
+	fs, _, err := RunNuclei(context.Background(), fakeNuclei(a+"\n"+b+"\n"), nucleiPolicy(), []string{"http://a.test"}, nil)
 	require.NoError(t, err)
 	require.Len(t, fs, 2)
 	assert.NotEqual(t, fs[0].Endpoint, fs[1].Endpoint)
@@ -202,4 +204,68 @@ func TestRunNuclei_SameClassSameURLDistinctTemplatesStayDistinct(t *testing.T) {
 		st.Add(f)
 	}
 	assert.Len(t, st.List(), 2)
+}
+
+var baselineNucleiArgs = []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
+	"-no-interactsh", "-disable-redirects", "-rate-limit", "50"}
+
+func wpProfile(conf int) map[string]techfp.TechProfile {
+	return map[string]techfp.TechProfile{"a.test": {Host: "a.test", CMS: []string{"wordpress"}, Confidence: map[string]int{"wordpress": conf}}}
+}
+
+func testKB(t *testing.T) *kb.KB {
+	t.Helper()
+	k, err := kb.OpenMemory()
+	require.NoError(t, err)
+	t.Cleanup(func() { k.Close() })
+	return k
+}
+
+func TestTargetedArgs_AddsTagsForDetectedTech(t *testing.T) {
+	args := targetedNucleiArgs(baselineNucleiArgs, "http://a.test", wpProfile(90), testKB(t))
+	i := indexOf(args, "-tags")
+	require.GreaterOrEqual(t, i, 0)
+	assert.Contains(t, strings.Split(args[i+1], ","), "wordpress")
+	assert.Contains(t, args, "http://a.test")
+}
+
+func TestTargetedArgs_AlwaysIncludesBaseline(t *testing.T) {
+	for _, p := range []map[string]techfp.TechProfile{nil, wpProfile(10), wpProfile(90)} {
+		args := targetedNucleiArgs(baselineNucleiArgs, "http://a.test", p, testKB(t))
+		assert.Equal(t, baselineNucleiArgs, args[:len(baselineNucleiArgs)])
+		i := indexOf(args, "-exclude-tags")
+		require.GreaterOrEqual(t, i, 0)
+		assert.Equal(t, "dos,intrusive,fuzzing", args[i+1])
+	}
+}
+
+func TestTargetedArgs_LowConfidenceDoesNotNarrow(t *testing.T) {
+	want := append(append([]string{}, baselineNucleiArgs...), "-target", "http://a.test")
+	for name, p := range map[string]map[string]techfp.TechProfile{
+		"nil": nil, "empty": {}, "low": wpProfile(10), "noconf": {"a.test": {CMS: []string{"wordpress"}}},
+	} {
+		assert.Equal(t, want, targetedNucleiArgs(baselineNucleiArgs, "http://a.test", p, testKB(t)), name)
+	}
+	// nil KB fails open too.
+	assert.Equal(t, want, targetedNucleiArgs(baselineNucleiArgs, "http://a.test", wpProfile(90), nil))
+}
+
+func TestRunNuclei_NilProfileUnchanged(t *testing.T) {
+	r := fakeNuclei("")
+	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, nil)
+	require.NoError(t, err)
+	require.Len(t, r.Calls, 1)
+	assert.Equal(t, append(append([]string{"nuclei"}, baselineNucleiArgs...), "-target", "http://a.test"), r.Calls[0])
+}
+
+// nuclei -tags is an include filter, so the targeted run must be a SEPARATE
+// supplemental invocation; the baseline run must still happen untouched.
+func TestRunNuclei_TargetingIsSupplementalNotRestrictive(t *testing.T) {
+	r := fakeNuclei(nucleiMisconfig + "\n")
+	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, wpProfile(90), testKB(t))
+	require.NoError(t, err)
+	require.Len(t, r.Calls, 2)
+	assert.Equal(t, append(append([]string{"nuclei"}, baselineNucleiArgs...), "-target", "http://a.test"), r.Calls[0])
+	assert.Contains(t, r.Calls[1], "-tags")
+	assert.Len(t, fs, 1, "duplicate findings across runs are collapsed")
 }

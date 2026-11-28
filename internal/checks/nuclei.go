@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/url"
 	"regexp"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/kb"
 	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/lamcao/aipentest/internal/techfp"
 	"github.com/lamcao/aipentest/internal/toolexec"
 )
 
@@ -34,14 +37,24 @@ type nucleiResult struct {
 // policy-approved subset of targets and converts its JSONL output to findings.
 // nuclei runs outside our HTTP engine, so only in-scope targets are ever passed.
 // skipped is true when nuclei is absent or no target is in scope.
-func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string) (findings []finding.Finding, skipped bool, err error) {
+//
+// Tech targeting is strictly additive. The baseline invocation (all in-scope
+// targets, full non-destructive template set) is built and run exactly as
+// before. nuclei's -tags is an INCLUDE filter, so it must never be added to the
+// baseline run; instead, for each target whose profile has adequate-confidence
+// techs, a separate supplemental invocation with -tags runs afterwards and its
+// findings are merged (de-duplicated). Supplemental failures are ignored. A
+// nil/empty/low-confidence profile or nil KB means no supplemental run at all.
+// profiles is keyed by host; k (optional, nil-safe) resolves techs to tags.
+func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string, profiles map[string]techfp.TechProfile, k ...*kb.KB) (findings []finding.Finding, skipped bool, err error) {
 	if pol == nil || !r.Available("nuclei") {
 		return nil, true, nil
 	}
 	// -no-interactsh: never send OAST callbacks (embedding the target host) to
 	// public third-party servers. -disable-redirects: no off-scope redirect following.
-	args := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
+	base := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
 		"-no-interactsh", "-disable-redirects", "-rate-limit", "50"}
+	args := append([]string{}, base...)
 	var inScope []string
 	for _, t := range targets {
 		if pol.Check("GET", t).Allowed {
@@ -59,6 +72,34 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 	}
 
 	stdout, _, runErr := r.Run(ctx, "nuclei", args...)
+	findings = appendNucleiFindings(findings, nil, stdout, pol)
+	if runErr != nil && len(findings) == 0 {
+		return nil, false, runErr
+	}
+
+	// Supplemental tag-targeted runs (additive; errors never affect the result).
+	var kbase *kb.KB
+	if len(k) > 0 {
+		kbase = k[0]
+	}
+	seen := map[string]bool{}
+	for _, f := range findings {
+		seen[f.Endpoint] = true
+	}
+	for _, t := range inScope {
+		targeted := targetedNucleiArgs(base, t, profiles, kbase)
+		if indexOfStr(targeted, "-tags") < 0 {
+			continue
+		}
+		out, _, _ := r.Run(ctx, "nuclei", targeted...)
+		findings = appendNucleiFindings(findings, seen, out, pol)
+	}
+	return findings, false, nil
+}
+
+// appendNucleiFindings parses nuclei JSONL, dropping off-scope and (when seen
+// is non-nil) already-reported results.
+func appendNucleiFindings(findings []finding.Finding, seen map[string]bool, stdout []byte, pol *policy.Engine) []finding.Finding {
 	sc := bufio.NewScanner(bytes.NewReader(stdout))
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
@@ -78,12 +119,74 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 		if !pol.Check("GET", ep).Allowed {
 			continue
 		}
-		findings = append(findings, nucleiFinding(res, line))
+		f := nucleiFinding(res, line)
+		if seen != nil {
+			if seen[f.Endpoint] {
+				continue
+			}
+			seen[f.Endpoint] = true
+		}
+		findings = append(findings, f)
 	}
-	if runErr != nil && len(findings) == 0 {
-		return nil, false, runErr
+	return findings
+}
+
+// minTagConfidence is the minimum techfp confidence (0-100) for a detected
+// tech to contribute nuclei tags.
+const minTagConfidence = 50
+
+// targetedNucleiArgs returns base plus "-target <target>", and, when the
+// target's profile has adequate-confidence techs that map to nuclei tags, a
+// "-tags" list. Callers must treat a result with "-tags" as a SUPPLEMENTAL
+// invocation (nuclei -tags restricts the template set); the baseline run
+// never uses it. No/low-confidence profile or nil kb returns base+target only.
+func targetedNucleiArgs(base []string, target string, profiles map[string]techfp.TechProfile, k *kb.KB) []string {
+	out := append(append([]string{}, base...), "-target", target)
+	if k == nil || len(profiles) == 0 {
+		return out
 	}
-	return findings, false, nil
+	p, ok := profileForTarget(target, profiles)
+	if !ok {
+		return out
+	}
+	var techs []string
+	for _, t := range p.Techs() {
+		if p.Confidence[t] >= minTagConfidence {
+			techs = append(techs, t)
+		}
+	}
+	if len(techs) == 0 {
+		return out
+	}
+	tags, err := k.NucleiTags(techs)
+	if err != nil || len(tags) == 0 {
+		return out
+	}
+	return append(out, "-tags", strings.Join(tags, ","))
+}
+
+func profileForTarget(target string, profiles map[string]techfp.TechProfile) (techfp.TechProfile, bool) {
+	if p, ok := profiles[target]; ok {
+		return p, true
+	}
+	if u, err := url.Parse(target); err == nil && u.Host != "" {
+		if p, ok := profiles[u.Host]; ok {
+			return p, true
+		}
+		if p, ok := profiles[u.Hostname()]; ok {
+			return p, true
+		}
+	}
+	return techfp.TechProfile{}, false
+}
+
+func indexOfStr(ss []string, s string) int {
+	for i, x := range ss {
+		if x == s {
+			return i
+		}
+	}
+	return -1
 }
 
 func nucleiFinding(res nucleiResult, raw string) finding.Finding {
