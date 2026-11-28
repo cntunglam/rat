@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -158,6 +159,98 @@ func TestInjectAccountLive_CookieAndBearerReachInScopeServer(t *testing.T) {
 	}
 	if got.auth != "Bearer INJECTEDTOKEN" {
 		t.Fatalf("bearer not delivered on allowed request: %+v", got)
+	}
+}
+
+// newMultiAccountFixture sets an anonymous cookie on the login page and a
+// per-user session cookie on success; it records the Cookie/Authorization
+// headers of every POST /login so cross-account bleed is observable. With
+// silentFail, a POST returns a page with NO password field and sets nothing new.
+func newMultiAccountFixture(t *testing.T, silentFail bool) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var posts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/login" && r.Method == http.MethodGet:
+			http.SetCookie(w, &http.Cookie{Name: "anon", Value: "1", Path: "/"})
+			_, _ = w.Write([]byte(`<!doctype html><form method="POST" action="/login"><input name="username"><input name="password" type="password"><button type="submit">Go</button></form>`))
+		case r.URL.Path == "/login" && r.Method == http.MethodPost:
+			mu.Lock()
+			posts = append(posts, r.Header.Get("Cookie")+" | auth="+r.Header.Get("Authorization"))
+			mu.Unlock()
+			if silentFail {
+				_, _ = w.Write([]byte("<!doctype html><p>Something went wrong.</p>"))
+				return
+			}
+			_ = r.ParseForm()
+			u := r.Form.Get("username")
+			http.SetCookie(w, &http.Cookie{Name: u[:1] + "_sess", Value: "S-" + u, Path: "/", HttpOnly: true})
+			_, _ = w.Write([]byte("<!doctype html><p>welcome</p>"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), posts...) }
+}
+
+func TestLoginLive_AccountIsolation(t *testing.T) {
+	if !ChromeAvailable() {
+		t.Skip("no local Chrome")
+	}
+	srv, posts := newMultiAccountFixture(t, false)
+	host := hostOf(t, srv.URL)
+	b := authBrowser(t, host)
+	ctx := context.Background()
+
+	if _, err := Login(ctx, b, config.LoginSpec{URL: srv.URL + "/login", Username: "alice", Password: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	// A's injected credentials are also in the browser when B logs in.
+	if err := InjectAccount(b, config.Account{ID: "alice", BearerToken: "A_BEARER", Cookies: map[string]string{"a_inj": "AI"}}, host); err != nil {
+		t.Fatal(err)
+	}
+	sessB, err := Login(ctx, b, config.LoginSpec{URL: srv.URL + "/login", Username: "bob", Password: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, c := range sessB.Cookies {
+		names[c.Name] = true
+	}
+	if !names["b_sess"] {
+		t.Fatalf("B's own cookie missing: %v", names)
+	}
+	if names["a_sess"] || names["a_inj"] {
+		t.Fatalf("A's cookies bled into B's session: %v", names)
+	}
+	if sessB.BearerToken == "A_BEARER" {
+		t.Fatal("A's bearer bled into B's session")
+	}
+	ps := posts()
+	last := ps[len(ps)-1]
+	if strings.Contains(last, "a_sess") || strings.Contains(last, "a_inj") || strings.Contains(last, "A_BEARER") {
+		t.Fatalf("B's login request carried A's credentials: %q", last)
+	}
+	rb := b.(*rodBrowser)
+	rb.mu.Lock()
+	bearer := rb.bearer
+	rb.mu.Unlock()
+	if bearer != "" {
+		t.Fatalf("bearer not reset: %q", bearer)
+	}
+}
+
+func TestLoginLive_SilentFailureWithoutNewCredentialIsError(t *testing.T) {
+	if !ChromeAvailable() {
+		t.Skip("no local Chrome")
+	}
+	srv, _ := newMultiAccountFixture(t, true)
+	b := authBrowser(t, hostOf(t, srv.URL))
+	sess, err := Login(context.Background(), b, config.LoginSpec{URL: srv.URL + "/login", Username: "alice", Password: "wrong"})
+	if err == nil {
+		t.Fatalf("expected error, got session %+v", sess)
 	}
 }
 

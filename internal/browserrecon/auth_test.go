@@ -182,6 +182,42 @@ func TestLogin_EmptySessionIsError(t *testing.T) {
 	}
 }
 
+func TestSessionChanged_RequiresNewOrChangedCredential(t *testing.T) {
+	anon := Session{Cookies: []*http.Cookie{{Name: "csrf", Value: "1", Domain: "h", Path: "/"}}}
+	if sessionChanged(anon, anon) {
+		t.Fatal("pre-existing cookie must not count as login")
+	}
+	if sessionChanged(Session{}, Session{}) {
+		t.Fatal("empty is not a login")
+	}
+	withSid := Session{Cookies: append([]*http.Cookie{{Name: "sid", Value: "x", Domain: "h", Path: "/"}}, anon.Cookies...)}
+	if !sessionChanged(anon, withSid) {
+		t.Fatal("new cookie should count")
+	}
+	rotated := Session{Cookies: []*http.Cookie{{Name: "csrf", Value: "2", Domain: "h", Path: "/"}}}
+	if !sessionChanged(anon, rotated) {
+		t.Fatal("changed cookie should count")
+	}
+	if !sessionChanged(Session{}, Session{BearerToken: "t"}) {
+		t.Fatal("new bearer should count")
+	}
+	if !sessionChanged(Session{}, Session{LocalStorage: map[string]string{"k": "v"}}) {
+		t.Fatal("new storage entry should count")
+	}
+}
+
+func TestInferBearer_DeterministicPriority(t *testing.T) {
+	local := map[string]string{"id_token": "IDT", "access_token": "ACC", "user": `{"a":1}`, "z_jwt": "ZJ"}
+	for i := 0; i < 20; i++ {
+		if got := inferBearer(local, nil); got != "ACC" {
+			t.Fatalf("got %q want ACC", got)
+		}
+	}
+	if got := inferBearer(map[string]string{"token": `{"x":1}`}, map[string]string{"auth_token": "Bearer S"}); got != "S" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 type plainBrowser struct{ Browser }
 
 func TestInjectAccount_UnsupportedBrowserErrors(t *testing.T) {

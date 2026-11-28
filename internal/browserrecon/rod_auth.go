@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,8 +48,6 @@ const storageJS = `() => ({
 	hasPassword: !!document.querySelector('input[type=password]')
 })`
 
-var tokenKeyRe = regexp.MustCompile(`(?i)(access[_-]?token|id[_-]?token|jwt|bearer|auth[_-]?token|^token$)`)
-
 // livePage is an open, gated page that can be driven. It holds the browser's
 // render lock until Close so the interceptor attributes traffic to it alone.
 type livePage struct {
@@ -63,6 +63,13 @@ type livePage struct {
 // browser meanwhile.
 func (r *rodBrowser) RenderLive(ctx context.Context, url string) (LiveFormPage, error) {
 	r.renderMu.Lock()
+	// Each live login starts from a clean identity: the browser shares one
+	// cookie jar, so without this a login for account B would carry (and
+	// capture) account A's cookies and bearer.
+	if err := r.resetIdentity(); err != nil {
+		r.renderMu.Unlock()
+		return nil, err
+	}
 	page, err := r.newGatedPage(ctx)
 	if err != nil {
 		r.renderMu.Unlock()
@@ -81,6 +88,19 @@ func (r *rodBrowser) RenderLive(ctx context.Context, url string) (LiveFormPage, 
 	return &livePage{r: r, page: page, url: url}, nil
 }
 
+// resetIdentity clears the browser-wide cookie jar and the injected bearer so
+// the next login/injection starts with no prior account's credentials. It fails
+// closed: if the jar cannot be cleared the caller must not proceed.
+func (r *rodBrowser) resetIdentity() error {
+	if err := r.browser.SetCookies(nil); err != nil { // nil => Storage.clearCookies
+		return fmt.Errorf("browserrecon: clear cookies: %w", err)
+	}
+	r.mu.Lock()
+	r.bearer = ""
+	r.mu.Unlock()
+	return nil
+}
+
 func (p *livePage) Close() error {
 	if p.closed {
 		return nil
@@ -94,7 +114,7 @@ func (p *livePage) Close() error {
 func (p *livePage) InterceptedRequests() []Request { return nil }
 func (p *livePage) Links() []string                { return nil }
 func (p *livePage) Scripts() []ScriptBody          { return nil }
-func (p *livePage) Session() Session               { s, _ := p.capture(); return s }
+func (p *livePage) Session() Session               { s, _, _ := p.capture(); return s }
 
 func (p *livePage) FormFields() []FormField {
 	res, err := p.page.Eval(formFieldsJS)
@@ -125,6 +145,9 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (Session,
 	if err != nil {
 		return Session{}, fmt.Errorf("password field %q: %w", sub.PassSelector, err)
 	}
+	// Baseline BEFORE submit so pre-login anonymous/CSRF cookies are not
+	// mistaken for a session.
+	before, _, _ := p.capture()
 	if err := user.Input(sub.UserValue); err != nil {
 		return Session{}, fmt.Errorf("fill username: %w", err)
 	}
@@ -160,11 +183,51 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (Session,
 	if info, err := p.page.Info(); err == nil && strings.HasPrefix(info.URL, "chrome-error:") {
 		return Session{}, errors.New("login submission did not complete (blocked or failed navigation)")
 	}
-	sess, still := p.capture()
+	// Storage can be unreadable mid-navigation; retry briefly, and treat a
+	// persistent failure as a failed login rather than "no password field".
+	var (
+		sess  Session
+		still bool
+		ok    bool
+	)
+	for i := 0; i < 5; i++ {
+		if sess, still, ok = p.capture(); ok {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !ok {
+		return Session{}, errors.New("login outcome could not be determined (page state unreadable after submit)")
+	}
 	if still {
 		return Session{}, errors.New("login failed: the login form is still showing a password field")
 	}
+	if !sessionChanged(before, sess) {
+		return Session{}, errors.New("login failed: no new or changed session credential after submit")
+	}
 	return sess, nil
+}
+
+// sessionChanged reports whether after carries a credential that was not in
+// before: a new or changed cookie, a new or changed storage entry, or a new
+// bearer token. A cookie that merely existed before submit (anonymous/CSRF) does
+// not count as a login.
+func sessionChanged(before, after Session) bool {
+	prev := map[string]string{}
+	for _, c := range before.Cookies {
+		prev[c.Domain+"|"+c.Path+"|"+c.Name] = c.Value
+	}
+	for _, c := range after.Cookies {
+		if v, ok := prev[c.Domain+"|"+c.Path+"|"+c.Name]; !ok || v != c.Value {
+			return true
+		}
+	}
+	for k, v := range after.LocalStorage {
+		if pv, ok := before.LocalStorage[k]; !ok || pv != v {
+			return true
+		}
+	}
+	return after.BearerToken != "" && after.BearerToken != before.BearerToken
 }
 
 // checkFormAction resolves where submitting the password field's form would
@@ -178,22 +241,30 @@ func (p *livePage) checkFormAction(pg *rod.Page, pass *rod.Element, submitSel st
 			targets = append(targets, btn)
 		}
 	}
+	// Enter-key submit: the browser's implicit submitter is the form's first
+	// submit button, whose formaction may differ from the form's action.
+	const actionJS = `() => {
+		const f = this.form; if (!f) return [];
+		const resolve = (a) => { try { return new URL(a || '', document.baseURI).href; } catch (e) { return 'invalid:' + a; } };
+		const out = [resolve((this.getAttribute && this.getAttribute('formaction')) || f.getAttribute('action'))];
+		const s = f.querySelector('[type=submit]');
+		if (s && s.getAttribute('formaction')) out.push(resolve(s.getAttribute('formaction')));
+		return out;
+	}`
 	for _, el := range targets {
-		res, err := el.Eval(`() => {
-			const f = this.form; if (!f) return '';
-			const attr = (this.getAttribute && this.getAttribute('formaction')) || f.getAttribute('action');
-			try { return new URL(attr || '', document.baseURI).href; } catch (e) { return 'invalid:' + attr; }
-		}`)
+		res, err := el.Eval(actionJS)
 		if err != nil {
 			return fmt.Errorf("inspect form action: %w", err)
 		}
-		action := res.Value.Str()
-		if action == "" {
-			continue
-		}
-		if d := p.r.pol.CheckScope(action); !d.Allowed {
-			p.r.abortedScope.Add(1)
-			return fmt.Errorf("refusing to submit login form: its action is out of scope (%s)", d.Reason)
+		for _, a := range res.Value.Arr() {
+			action := a.Str()
+			if action == "" {
+				continue
+			}
+			if d := p.r.pol.CheckScope(action); !d.Allowed {
+				p.r.abortedScope.Add(1)
+				return fmt.Errorf("refusing to submit login form: its action is out of scope (%s)", d.Reason)
+			}
 		}
 	}
 	return nil
@@ -201,9 +272,9 @@ func (p *livePage) checkFormAction(pg *rod.Page, pass *rod.Element, submitSel st
 
 // capture reads the session: cookies via CDP (includes HttpOnly), local
 // storage, and a bearer token inferred from token-like storage keys. The
-// second result reports whether a password input is still present.
-func (p *livePage) capture() (Session, bool) {
-	var sess Session
+// second result reports whether a password input is still present; ok is false
+// when page state could not be read.
+func (p *livePage) capture() (sess Session, stillPassword, ok bool) {
 	urls := []string{p.url}
 	if info, err := p.page.Info(); err == nil && info.URL != "" && info.URL != "about:blank" && !strings.HasPrefix(info.URL, "chrome-error:") {
 		urls = append(urls, info.URL)
@@ -222,23 +293,56 @@ func (p *livePage) capture() (Session, bool) {
 			})
 		}
 	}
-	still := false
-	if res, err := p.page.Eval(storageJS); err == nil {
-		still = res.Value.Get("hasPassword").Bool()
-		sess.LocalStorage = map[string]string{}
-		for k, v := range res.Value.Get("local").Map() {
-			sess.LocalStorage[k] = v.Str()
-			if sess.BearerToken == "" && tokenKeyRe.MatchString(k) {
-				sess.BearerToken = strings.TrimPrefix(v.Str(), "Bearer ")
+	res, err := p.page.Eval(storageJS)
+	if err != nil {
+		// Unreadable (e.g. mid-navigation): the caller must NOT read this as
+		// "no password field, login ok".
+		return sess, false, false
+	}
+	still := res.Value.Get("hasPassword").Bool()
+	local := map[string]string{}
+	for k, v := range res.Value.Get("local").Map() {
+		local[k] = v.Str()
+	}
+	sessStore := map[string]string{}
+	for k, v := range res.Value.Get("session").Map() {
+		sessStore[k] = v.Str()
+	}
+	sess.LocalStorage = local
+	sess.BearerToken = inferBearer(local, sessStore)
+	return sess, still, true
+}
+
+// bearerKeyPriority orders token-like storage keys; the first pattern that
+// matches any key wins, so access_token is preferred over id_token.
+var bearerKeyPriority = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)access[_-]?token`),
+	regexp.MustCompile(`(?i)auth[_-]?token|^token$`),
+	regexp.MustCompile(`(?i)jwt|bearer`),
+	regexp.MustCompile(`(?i)id[_-]?token`),
+}
+
+// inferBearer picks a bearer token from storage deterministically: keys are
+// scanned in sorted order per priority pattern (local storage before session
+// storage), and JSON-blob values (starting with "{") are skipped.
+func inferBearer(local, session map[string]string) string {
+	for _, re := range bearerKeyPriority {
+		for _, store := range []map[string]string{local, session} {
+			keys := make([]string, 0, len(store))
+			for k := range store {
+				keys = append(keys, k)
 			}
-		}
-		for k, v := range res.Value.Get("session").Map() {
-			if sess.BearerToken == "" && tokenKeyRe.MatchString(k) {
-				sess.BearerToken = strings.TrimPrefix(v.Str(), "Bearer ")
+			sort.Strings(keys)
+			for _, k := range keys {
+				v := strings.TrimSpace(store[k])
+				if !re.MatchString(k) || v == "" || strings.HasPrefix(v, "{") {
+					continue
+				}
+				return strings.TrimPrefix(v, "Bearer ")
 			}
 		}
 	}
-	return sess, still
+	return ""
 }
 
 // SetSession pre-loads session state into the browser. Every cookie MUST carry
@@ -248,14 +352,24 @@ func (p *livePage) capture() (Session, bool) {
 func (r *rodBrowser) SetSession(s Session) error {
 	var params []*proto.NetworkCookieParam
 	for _, c := range s.Cookies {
-		host := strings.TrimPrefix(c.Domain, ".")
+		// Normalise "host:port" to the bare hostname: a port makes an invalid
+		// cookie domain and would silently fail to inject.
+		host := ""
+		if u, err := neturl.Parse("//" + strings.TrimPrefix(c.Domain, ".")); err == nil {
+			host = u.Hostname()
+		}
 		if host == "" {
-			return errors.New("browserrecon: refusing to inject a cookie without a domain")
+			return errors.New("browserrecon: refusing to inject a cookie without a valid domain")
 		}
 		if d := r.pol.CheckScope("https://" + host + "/"); !d.Allowed {
 			return fmt.Errorf("browserrecon: refusing to inject cookie for out-of-scope domain %q", host)
 		}
 		params = append(params, &proto.NetworkCookieParam{Name: c.Name, Value: c.Value, Domain: host, Path: "/"})
+	}
+	// Validated; now start from a clean identity so a previous account's
+	// cookies/bearer cannot ride along with this one.
+	if err := r.resetIdentity(); err != nil {
+		return err
 	}
 	if len(params) > 0 {
 		if err := r.browser.SetCookies(params); err != nil {

@@ -71,7 +71,12 @@ var ErrUnsupported = errors.New("browserrecon: browser does not support this ope
 // never included in returned errors. Username and Password may reference
 // environment variables as ${VAR}; an unset variable is an error. A login that
 // yields no session (or that the page reports as failed) is an ERROR, never an
-// empty Session, so callers cannot mistake failure for authentication.
+// empty Session, so callers cannot mistake failure for authentication. Each
+// live login starts from a clean identity (the browser cookie jar and any
+// injected bearer are cleared first). The form action is scope-checked before
+// submit, but a script-driven login (no <form>) cannot be pre-checked: its
+// requests are still gated by the interceptor and fall under the
+// KnownScopeLimitation preconnect residual.
 func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, error) {
 	var err error
 	if spec.Username, err = expandEnv(spec.Username); err != nil {
