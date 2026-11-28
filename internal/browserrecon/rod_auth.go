@@ -114,7 +114,6 @@ func (p *livePage) Close() error {
 func (p *livePage) InterceptedRequests() []Request { return nil }
 func (p *livePage) Links() []string                { return nil }
 func (p *livePage) Scripts() []ScriptBody          { return nil }
-func (p *livePage) Forms() []Form                  { return nil }
 func (p *livePage) Session() Session               { s, _, _ := p.capture(); return s }
 
 func (p *livePage) FormFields() []FormField {
@@ -380,5 +379,50 @@ func (r *rodBrowser) SetSession(s Session) error {
 	r.mu.Lock()
 	r.bearer = s.BearerToken
 	r.mu.Unlock()
+	return nil
+}
+
+// Forms queries the live page's forms (same index space as SubmitFormByIndex).
+func (p *livePage) Forms() []Form {
+	res, err := p.page.Eval(formsJS)
+	if err != nil {
+		return nil
+	}
+	return parseForms(res.Value.Arr())
+}
+
+// SubmitFormByIndex submits document.forms[index] only if it is a GET form
+// whose resolved action is in scope. The method is re-checked inside the page
+// immediately before requestSubmit, so a non-GET form is never submitted even
+// if the caller's index or classification were wrong.
+func (p *livePage) SubmitFormByIndex(ctx context.Context, index int) error {
+	pg := p.page.Context(ctx).Timeout(30 * time.Second)
+	res, err := pg.Eval(`(i) => { const f = document.forms[i]; if (!f) return null;
+		let a; try { a = new URL(f.getAttribute('action') || '', document.baseURI).href; } catch (e) { a = 'invalid:'; }
+		return {method: f.method, action: a}; }`, index)
+	if err != nil {
+		return fmt.Errorf("inspect form %d: %w", index, err)
+	}
+	if res.Value.Nil() {
+		return fmt.Errorf("form %d not found", index)
+	}
+	if res.Value.Get("method").Str() != "get" {
+		return fmt.Errorf("refusing to submit form %d: method %q is not GET", index, res.Value.Get("method").Str())
+	}
+	if d := p.r.pol.CheckScope(res.Value.Get("action").Str()); !d.Allowed {
+		p.r.abortedScope.Add(1)
+		return fmt.Errorf("refusing to submit form %d: action out of scope (%s)", index, d.Reason)
+	}
+	wait := pg.WaitRequestIdle(500*time.Millisecond, nil, nil, nil)
+	// Method re-checked in the page at the submit call itself.
+	ok, err := pg.Eval(`(i) => { const f = document.forms[i]; if (!f || f.method !== 'get') return false; f.requestSubmit(); return true; }`, index)
+	if err != nil {
+		return fmt.Errorf("submit form %d: %w", index, err)
+	}
+	if !ok.Value.Bool() {
+		return fmt.Errorf("refusing to submit form %d: not a GET form at submit time", index)
+	}
+	wait()
+	_ = pg.WaitLoad()
 	return nil
 }

@@ -247,13 +247,7 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	for _, s := range res.Value.Get("scripts").Arr() {
 		out.scripts = append(out.scripts, ScriptBody{URL: s.Get("url").Str(), Body: s.Get("body").Str()})
 	}
-	for _, f := range res.Value.Get("forms").Arr() {
-		form := Form{Action: f.Get("action").Str(), Method: f.Get("method").Str()}
-		for _, n := range f.Get("fields").Arr() {
-			form.Fields = append(form.Fields, n.Str())
-		}
-		out.forms = append(out.forms, form)
-	}
+	out.forms = parseForms(res.Value.Get("forms").Arr())
 	out.sess.LocalStorage = map[string]string{}
 	for k, v := range res.Value.Get("ls").Map() {
 		out.sess.LocalStorage[k] = v.Str()

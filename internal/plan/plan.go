@@ -48,6 +48,9 @@ var readClasses = map[string]bool{
 	"exposed-service":        true,
 	"cve":                    true,
 	"misconfig":              true,
+	// "form": a form is read-safe only at GET; POST/other methods are
+	// classified mutating by method in Classify.
+	"form": true,
 }
 
 // Classify reports whether a test is mutating. It is non-mutating only when

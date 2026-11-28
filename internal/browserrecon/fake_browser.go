@@ -15,9 +15,9 @@ type FakePage struct {
 
 	// Login-form support (FormPage).
 	Form         []FormField
-	LoginSession Session           // returned by SubmitForm
-	Submitted    *FormSubmission   // if non-nil, receives the submission
-	SubmitLog    *[]FormSubmission // if non-nil, every submission is appended
+	LoginSession Session         // returned by SubmitForm
+	Submitted    *FormSubmission // if non-nil, receives the submission
+	IndexLog     *[]int          // if non-nil, every SubmitFormByIndex index is appended
 
 	FormList []Form // forms on the page (Page.Forms)
 }
@@ -65,9 +65,6 @@ func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (Session, er
 	if p.Submitted != nil {
 		*p.Submitted = sub
 	}
-	if p.SubmitLog != nil {
-		*p.SubmitLog = append(*p.SubmitLog, sub)
-	}
 	return p.LoginSession, nil
 }
 
@@ -76,5 +73,19 @@ func (f *FakeBrowser) SetSession(s Session) error {
 	f.mu.Lock()
 	f.Injected = s
 	f.mu.Unlock()
+	return nil
+}
+
+// SubmitFormByIndex makes FakePage an IndexSubmitter, recording the index. Like
+// the real driver it refuses a non-GET form.
+func (p FakePage) SubmitFormByIndex(_ context.Context, index int) error {
+	for _, f := range p.FormList {
+		if f.Index == index && formMethod(f) != "GET" {
+			return fmt.Errorf("fake: refusing to submit non-GET form %d", index)
+		}
+	}
+	if p.IndexLog != nil {
+		*p.IndexLog = append(*p.IndexLog, index)
+	}
 	return nil
 }

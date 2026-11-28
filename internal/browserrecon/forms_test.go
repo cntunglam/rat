@@ -35,25 +35,41 @@ func TestFormItems_GetFormNonMutating(t *testing.T) {
 }
 
 func TestForms_MutatingAreProposedNotDriven(t *testing.T) {
-	var subs []FormSubmission
+	var idx []int
 	page := FakePage{
 		FormList: []Form{
-			{Action: "/delete", Method: "POST", Fields: []string{"id"}},
-			{Action: "/search", Method: "GET", Fields: []string{"q"}},
+			{Index: 0, Action: "/delete", Method: "POST", Fields: []string{"id"}},
+			{Index: 1, Action: "/search", Method: "GET", Fields: []string{"q"}},
 		},
-		SubmitLog: &subs,
+		IndexLog: &idx,
 	}
 	items, err := DriveForms(context.Background(), page, "https://x.test/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(subs) != 1 {
-		t.Fatalf("submits = %d, want exactly 1 (GET only)", len(subs))
+	if len(idx) != 1 || idx[0] != 1 {
+		t.Fatalf("submitted indices = %v, want [1] (GET only)", idx)
 	}
-	if want := `form[action="/search"] [type=submit]`; subs[0].SubmitSelector != want {
-		t.Fatalf("submitted %q", subs[0].SubmitSelector)
-	}
-	if len(items) != 2 || !items[0].Mutating || items[0].Status != plan.StatusProposed {
+	if len(items) != 2 || !items[0].Mutating || items[0].Status != plan.StatusProposed || items[1].Mutating {
 		t.Fatalf("items = %+v", items)
+	}
+}
+
+func TestForms_SameActionDifferentMethod(t *testing.T) {
+	var idx []int
+	page := FakePage{
+		FormList: []Form{
+			{Index: 0, Action: "/search", Method: "POST", Fields: []string{"q"}},
+			{Index: 1, Action: "/search", Method: "GET", Fields: []string{"q"}},
+			{Index: 2, Action: "", Method: "post"},
+			{Index: 3, Action: "", Method: ""},
+		},
+		IndexLog: &idx,
+	}
+	if _, err := DriveForms(context.Background(), page, "https://x.test/"); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx) != 2 || idx[0] != 1 || idx[1] != 3 {
+		t.Fatalf("submitted indices = %v, want [1 3]", idx)
 	}
 }
