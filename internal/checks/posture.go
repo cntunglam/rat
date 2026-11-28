@@ -28,6 +28,7 @@ type PostureCheck struct {
 var PostureRegistry = map[string]PostureCheck{
 	"security-headers": {ID: "security-headers", Run: runSecurityHeaders},
 	"cookie-security":  {ID: "cookie-security", Run: runCookieSecurity},
+	"cors":             {ID: "cors", Run: runCORS},
 }
 
 // PostureCheckIDs returns the registered posture CheckIDs sorted, so proposal
@@ -319,4 +320,58 @@ func gradeCookies(target string, ev finding.Evidence) []finding.Finding {
 		}
 	}
 	return out
+}
+
+// corsTestOrigin is the attacker-style Origin sent by the cors check; a server
+// that echoes it back trusts arbitrary origins.
+const corsTestOrigin = "https://aipentest-cors-probe.example"
+
+// runCORS sends one GET to the web root with a foreign Origin header and
+// grades the Access-Control-Allow-* response. Non-2xx / auth-failed is N/A.
+func runCORS(_ context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
+	ev, err := eng.DoAnonymous(httpengine.Request{
+		Method:  "GET",
+		URL:     rootURL(target),
+		Headers: map[string]string{"Origin": corsTestOrigin},
+	})
+	if err != nil {
+		if errors.Is(err, httpengine.ErrAuthFailed) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if ev.Response.Status < 200 || ev.Response.Status > 299 {
+		return nil, nil
+	}
+	acao, _ := headerValue(ev.Response.Headers, "Access-Control-Allow-Origin")
+	acao = strings.TrimSpace(acao)
+	acac, _ := headerValue(ev.Response.Headers, "Access-Control-Allow-Credentials")
+	creds := strings.EqualFold(strings.TrimSpace(acac), "true")
+
+	f := finding.Finding{
+		Endpoint:   rootURL(target),
+		Evidence:   []finding.Evidence{ev},
+		Unverified: false,
+	}
+	switch {
+	case acao == "*":
+		// Browsers reject "*" together with credentials, so no escalation.
+		f.Class, f.Severity = "cors-wildcard", "medium"
+		f.Title = "CORS allows any origin (Access-Control-Allow-Origin: *)"
+		f.Consequence = "Any website can read this site's responses from a visitor's browser; this is limited to unauthenticated content because browsers do not send credentials with a wildcard origin."
+		f.Remediation = "Replace the wildcard with an explicit allowlist of trusted origins, or remove CORS headers if cross-origin access is not needed."
+	case acao == corsTestOrigin:
+		f.Class, f.Severity = "cors-origin-reflected", "medium"
+		f.Title = "CORS reflects arbitrary Origin header"
+		f.Consequence = "The server echoes any requesting Origin into Access-Control-Allow-Origin, so any website can read its responses from a visitor's browser."
+		f.Remediation = "Validate the Origin against a fixed allowlist of trusted origins instead of reflecting it."
+		if creds {
+			f.Severity = "high"
+			f.Title = "CORS reflects arbitrary Origin with credentials allowed"
+			f.Consequence = "The server echoes any Origin and sets Access-Control-Allow-Credentials: true, so a malicious website can make authenticated cross-origin requests as the visitor and read the responses (account data, tokens)."
+		}
+	default:
+		return nil, nil
+	}
+	return []finding.Finding{f}, nil
 }

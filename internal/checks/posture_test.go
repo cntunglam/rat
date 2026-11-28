@@ -265,3 +265,73 @@ func TestCookieSecurity_Non2xxNoFindings(t *testing.T) {
 	fs, _ := runCookies(t, h, "")
 	assert.Empty(t, fs)
 }
+
+func probeCORS(t *testing.T, h http.HandlerFunc) ([]finding.Finding, string) {
+	t.Helper()
+	eng, base := engineFor(t, h)
+	fs, err := PostureRegistry["cors"].Run(context.Background(), eng, base+"/p?q=1", "")
+	require.NoError(t, err)
+	return fs, base
+}
+
+func TestCORS_WildcardReported(t *testing.T) {
+	fs, base := probeCORS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.WriteHeader(200)
+	})
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cors-wildcard", fs[0].Class)
+	assert.Equal(t, "medium", fs[0].Severity)
+	assert.Equal(t, rootURL(base), fs[0].Endpoint)
+	assert.False(t, fs[0].Unverified)
+}
+
+func TestCORS_ReflectedOriginReported(t *testing.T) {
+	fs, _ := probeCORS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+		w.WriteHeader(200)
+	})
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cors-origin-reflected", fs[0].Class)
+	assert.Equal(t, "medium", fs[0].Severity)
+}
+
+func TestCORS_ReflectedWithCredentialsIsHigh(t *testing.T) {
+	fs, _ := probeCORS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+		w.Header().Set("Access-Control-Allow-Credentials", "True")
+		w.WriteHeader(200)
+	})
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cors-origin-reflected", fs[0].Class)
+	assert.Equal(t, "high", fs[0].Severity)
+}
+
+func TestCORS_WildcardNotEscalatedByCredentials(t *testing.T) {
+	fs, _ := probeCORS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.WriteHeader(200)
+	})
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cors-wildcard", fs[0].Class)
+	assert.Equal(t, "medium", fs[0].Severity)
+}
+
+func TestCORS_NonReflectingIsClean(t *testing.T) {
+	fs, _ := probeCORS(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+	assert.Empty(t, fs)
+	fs, _ = probeCORS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "https://app.example.com")
+		w.WriteHeader(200)
+	})
+	assert.Empty(t, fs)
+}
+
+func TestCORS_Non2xxIsNA(t *testing.T) {
+	fs, _ := probeCORS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.WriteHeader(404)
+	})
+	assert.Empty(t, fs)
+}
