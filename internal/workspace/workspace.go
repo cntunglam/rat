@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -29,6 +31,14 @@ const (
 	stateFile   = "state.json"
 	surfaceFile = "surface.json"
 )
+
+func validPhase(p string) bool {
+	switch p {
+	case PhaseNew, PhaseDiscovered, PhasePlanApproved, PhaseExecuted, PhaseVerified, PhaseReported:
+		return true
+	}
+	return false
+}
 
 // Consumed tracks resources spent across phases.
 type Consumed struct {
@@ -64,6 +74,11 @@ func Create(dir, configDigest string) (*Workspace, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create workspace %q: %w", dir, err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, stateFile)); err == nil {
+		return nil, fmt.Errorf("workspace already exists at %q", dir)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("check workspace %q: %w", dir, err)
+	}
 	w := &Workspace{Dir: dir, State: State{Phase: PhaseNew, ConfigDigest: configDigest}}
 	if err := w.Save(); err != nil {
 		return nil, err
@@ -76,6 +91,9 @@ func Open(dir string) (*Workspace, error) {
 	w := &Workspace{Dir: dir}
 	if err := readJSON(filepath.Join(dir, stateFile), &w.State); err != nil {
 		return nil, fmt.Errorf("open workspace %q: %w", dir, err)
+	}
+	if !validPhase(w.State.Phase) {
+		return nil, fmt.Errorf("open workspace %q: unknown phase %q", dir, w.State.Phase)
 	}
 	return w, nil
 }
@@ -105,11 +123,22 @@ func ConfigDigest(cfg *config.Engagement) string {
 		Name    string
 		Targets []string
 		Scope   config.Scope
-	}{cfg.Name, cfg.Targets, cfg.Scope}
+	}{cfg.Name, nonNil(cfg.Targets), config.Scope{
+		InScope:    nonNil(cfg.Scope.InScope),
+		OutOfScope: nonNil(cfg.Scope.OutOfScope),
+	}}
 	// Marshalling this plain struct cannot fail.
 	b, _ := json.Marshal(id)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// nonNil normalizes a nil slice to empty so nil and [] digest identically.
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 func readJSON(path string, v any) error {
@@ -128,7 +157,32 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return fmt.Errorf("marshal %q: %w", path, err)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	// Atomic replace: a crash mid-write must never leave a truncated file.
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return fmt.Errorf("write %q: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("write %q: %w", path, err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return cleanup(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("write %q: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
 		return fmt.Errorf("write %q: %w", path, err)
 	}
 	return nil

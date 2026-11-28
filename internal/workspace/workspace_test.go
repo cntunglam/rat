@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -50,4 +52,62 @@ func TestConfigDigest_ChangesWithScope(t *testing.T) {
 	b := &config.Engagement{Name: "x", Targets: []string{"https://a"}, Scope: config.Scope{InScope: []string{"b"}}}
 	assert.NotEqual(t, ConfigDigest(a), ConfigDigest(b))
 	assert.Equal(t, ConfigDigest(a), ConfigDigest(a))
+}
+
+func TestCreate_RefusesExistingWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Create(dir, "d1")
+	require.NoError(t, err)
+	w.State.Phase = PhasePlanApproved
+	require.NoError(t, w.Save())
+
+	_, err = Create(dir, "d2")
+	assert.Error(t, err)
+	got, err := Open(dir)
+	require.NoError(t, err)
+	assert.Equal(t, PhasePlanApproved, got.State.Phase)
+	assert.Equal(t, "d1", got.State.ConfigDigest)
+}
+
+func TestSave_AtomicLeavesValidFileAndNoTemp(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Create(dir, "d")
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		w.State.Consumed.Requests = i
+		require.NoError(t, w.Save())
+	}
+	got, err := Open(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 2, got.State.Consumed.Requests)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
+}
+
+func TestOpen_UnknownPhaseErrors(t *testing.T) {
+	for _, body := range []string{`{}`, `{"Phase":"discoverd"}`} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "state.json"), []byte(body), 0o600))
+		_, err := Open(dir)
+		assert.Error(t, err, body)
+	}
+}
+
+func TestConfigDigest_NilEqualsEmpty(t *testing.T) {
+	a := &config.Engagement{Name: "x"}
+	b := &config.Engagement{Name: "x", Targets: []string{}, Scope: config.Scope{InScope: []string{}, OutOfScope: []string{}}}
+	assert.Equal(t, ConfigDigest(a), ConfigDigest(b))
+}
+
+func TestWriteJSON_FileMode0600(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Create(dir, "d")
+	require.NoError(t, err)
+	require.NoError(t, w.SaveSurface(recon.Surface{}))
+	for _, f := range []string{"state.json", "surface.json"} {
+		fi, err := os.Stat(filepath.Join(dir, f))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm(), f)
+	}
 }
