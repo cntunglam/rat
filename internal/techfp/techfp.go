@@ -245,6 +245,9 @@ func MergeDetected(profiles map[string]TechProfile, detected map[string][]string
 			switch {
 			case knownServers[name] && p.Server == "":
 				p.Server = name
+			case knownServers[name]:
+				// Server is single-valued and A's wins; B's extra server goes to Other.
+				p.Other = append(p.Other, name)
 			case knownLangs[name]:
 				p.BackendLangs = append(p.BackendLangs, name)
 			case knownFrames[name]:

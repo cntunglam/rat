@@ -55,6 +55,14 @@ func TestRunTechDetect_UsesGETScopeNotPOSTGate(t *testing.T) {
 	assert.NotContains(t, args, "-exclude-tags") // not the exploit-template set
 }
 
+func TestRunTechDetect_FallsBackToTemplateID(t *testing.T) {
+	r := fakeNuclei(`{"template-id":"nginx-detect","matched-at":"http://a.test/"}` + "\n" +
+		`{"template-id":"tech-detect","matched-at":"http://a.test/"}` + "\n")
+	got, _, err := RunTechDetect(context.Background(), r, nucleiPolicy(), []string{"http://a.test"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"a.test": {"nginx"}}, got)
+}
+
 func TestRunTechDetect_NoInScopeTargetsSkips(t *testing.T) {
 	r := fakeNuclei("")
 	got, skipped, err := RunTechDetect(context.Background(), r, nucleiPolicy(), []string{"http://out.test"})

@@ -28,6 +28,9 @@ type techDetectResult struct {
 // allowed on read-only engagements. Every target and every reported match is
 // still checked against scope with a GET policy check.
 // skipped is true when nuclei is absent or no target is in scope.
+// A nuclei run error with partial output is treated as best-effort success
+// (the parsed technologies are returned, the error dropped); the error is
+// returned only when nothing was parsed.
 func RunTechDetect(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string) (map[string][]string, bool, error) {
 	if pol == nil || !r.Available("nuclei") {
 		return nil, true, nil
@@ -60,6 +63,9 @@ func RunTechDetect(ctx context.Context, r toolexec.Runner, pol *policy.Engine, t
 			continue
 		}
 		tech := strings.TrimSpace(res.MatcherName)
+		if tech == "" {
+			tech = techFromTemplateID(res.TemplateID)
+		}
 		ep := res.MatchedAt
 		if ep == "" {
 			ep = res.Host
@@ -88,6 +94,23 @@ func RunTechDetect(ctx context.Context, r toolexec.Runner, pol *policy.Engine, t
 		return nil, false, runErr
 	}
 	return out, false, nil
+}
+
+// techFromTemplateID derives a tech name for matches without a matcher-name,
+// e.g. "nginx-detect" or "nginx-detection" -> "nginx". The generic
+// "tech-detect" template always carries a matcher-name, so it yields "".
+func techFromTemplateID(id string) string {
+	id = strings.ToLower(strings.TrimSpace(id))
+	for _, suf := range []string{"-detection", "-detect"} {
+		if strings.HasSuffix(id, suf) {
+			id = strings.TrimSuffix(id, suf)
+			break
+		}
+	}
+	if id == "tech" {
+		return ""
+	}
+	return id
 }
 
 // techHostKey returns host[:port], matching the recon Signals key.

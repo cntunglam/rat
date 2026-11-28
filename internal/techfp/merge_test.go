@@ -2,6 +2,16 @@ package techfp
 
 import "testing"
 
+func TestMergeDetected_ExtraServerGoesToOther(t *testing.T) {
+	out := MergeDetected(map[string]TechProfile{
+		"a.test": {Host: "a.test", Server: "nginx", Confidence: map[string]int{"nginx": 90}},
+	}, map[string][]string{"a.test": {"apache"}})
+	p := out["a.test"]
+	if p.Server != "nginx" || !has(p.Other, "apache") {
+		t.Errorf("got %+v", p)
+	}
+}
+
 func TestMergeDetected_AddsTechsAndRaisesConfidence(t *testing.T) {
 	profiles := map[string]TechProfile{
 		"a.test": {Host: "a.test", Server: "nginx", Frameworks: []string{"django"},
