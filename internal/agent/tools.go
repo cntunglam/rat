@@ -12,6 +12,7 @@ import (
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/netscan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
 
@@ -36,8 +37,12 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "scan_source_secrets", Description: "Scan the configured source repository for committed secrets (gitleaks + trufflehog).",
 			Schema: obj(`{"type":"object","properties":{}}`)},
+		{Name: "enumerate_dns", Description: "Enumerate DNS records and subdomains for the in-scope target(s) and check for subdomain takeover.",
+			Schema: obj(`{"type":"object","properties":{}}`)},
+		{Name: "scan_ports", Description: "Scan the in-scope resolved IPs for exposed sensitive services (non-destructive).",
+			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
-			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
+			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication, subdomain-takeover, exposed-service."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
 }
 
@@ -154,6 +159,10 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 			return "", err
 		}
 		return a.recordToolFindings(fs, skipped, false)
+	case "enumerate_dns":
+		return a.enumerateDNS(ctx)
+	case "scan_ports":
+		return a.scanPorts(ctx)
 	case "record_finding":
 		var f finding.Finding
 		if err := json.Unmarshal(tc.Args, &f); err != nil {
@@ -197,6 +206,128 @@ func (a *Agent) recordToolFindings(fs []finding.Finding, skipped, withClass bool
 		items = append(items, it)
 	}
 	return marshal(map[string]any{"recorded": len(fs), "skipped": skipped, "findings": items})
+}
+
+// enumerateDNS runs DNS enumeration (and, when enabled, certificate-transparency
+// subdomain discovery) for every in-scope target hostname, checks each
+// discovered subdomain for a dangling-CNAME takeover, records any takeover
+// findings native-verified, and returns a compact, secret-free summary.
+func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
+	hosts := a.targetHostnames()
+
+	records := map[string][]string{}
+	wildcard := false
+	type subItem struct {
+		Name string   `json:"name"`
+		IPs  []string `json:"ips"`
+	}
+	subItems := []subItem{}
+	var takeovers []finding.Finding
+	ctCount := 0
+	oosChecks := 0
+	seenSub := map[string]struct{}{}
+
+	for _, host := range hosts {
+		res, _ := netscan.DNSEnumerate(ctx, a.resolver, host, netscan.DefaultWordlist())
+		// Accumulate across targets: a plain assignment would let a later host's
+		// records of a given type clobber an earlier host's.
+		for k, v := range res.Records {
+			records[k] = append(records[k], v...)
+		}
+		if res.WildcardDetected {
+			wildcard = true
+		}
+
+		subs := res.Subdomains
+
+		// Certificate transparency is best-effort and talks to a third party, so
+		// its errors are ignored. Each CT name is resolved through the resolver;
+		// only names that resolve (and are not already known) are merged.
+		if a.enableCT {
+			if ctNames, err := netscan.CTSubdomains(ctx, a.ctDoer, host); err == nil {
+				ctCount += len(ctNames)
+				known := map[string]struct{}{}
+				for _, s := range subs {
+					known[s.Name] = struct{}{}
+				}
+				for _, name := range ctNames {
+					if _, ok := known[name]; ok {
+						continue
+					}
+					ips, lerr := a.resolver.LookupHost(ctx, name)
+					if lerr != nil || len(ips) == 0 {
+						continue
+					}
+					cname, _ := a.resolver.LookupCNAME(ctx, name)
+					known[name] = struct{}{}
+					subs = append(subs, netscan.Subdomain{Name: name, IPs: ips, CNAME: cname})
+				}
+			}
+		}
+
+		for _, sub := range subs {
+			if _, ok := seenSub[sub.Name]; !ok {
+				seenSub[sub.Name] = struct{}{}
+				subItems = append(subItems, subItem{Name: sub.Name, IPs: sub.IPs})
+			}
+			// Only probe an in-scope subdomain. Handing an out-of-scope host to
+			// the engine would be blocked and inflate the operator-visible
+			// out-of-scope counter, producing a spurious "scope does not cover
+			// the hosts under test" warning on an otherwise correct run.
+			if !a.pol.Check("GET", "https://"+sub.Name).Allowed {
+				oosChecks++
+				continue
+			}
+			f, err := netscan.CheckTakeover(a.eng, sub)
+			if err != nil {
+				// Budget exhaustion must end the run: record what we have, then
+				// propagate so the loop reports the request-budget outcome. A
+				// policy block (or any other engine error) is non-fatal: skip it.
+				if errors.Is(err, httpengine.ErrBudget) {
+					if _, rerr := a.recordToolFindings(takeovers, false, true); rerr != nil {
+						return "", rerr
+					}
+					return "", err
+				}
+				continue
+			}
+			if f != nil {
+				takeovers = append(takeovers, *f)
+			}
+		}
+	}
+
+	if len(takeovers) > 0 {
+		if _, err := a.recordToolFindings(takeovers, false, true); err != nil {
+			return "", err
+		}
+	}
+
+	return marshal(map[string]any{
+		"records":                      records,
+		"wildcard":                     wildcard,
+		"subdomains":                   subItems,
+		"ct_count":                     ctCount,
+		"takeovers_recorded":           len(takeovers),
+		"takeover_checks_out_of_scope": oosChecks,
+	})
+}
+
+// scanPorts resolves the in-scope target hostnames to in-scope IPs and scans
+// them for exposed sensitive services, recording findings native-verified. It
+// returns a skipped summary when no policy engine is configured (the scan is
+// scope-gated and cannot run without one).
+func (a *Agent) scanPorts(ctx context.Context) (string, error) {
+	if a.pol == nil {
+		return a.recordToolFindings(nil, true, true)
+	}
+	hosts := a.targetHostnames()
+	ips := netscan.ResolveInScopeIPs(ctx, a.resolver, a.pol, hosts)
+	findings, skipped, err := netscan.PortScan(ctx, a.runner, a.pol, ips, netscan.ScanOpts{FullTCP: a.fullPortScan, UDP: a.udpScan})
+	if err != nil {
+		return "", err
+	}
+	return a.recordToolFindings(findings, skipped, true)
 }
 
 func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {

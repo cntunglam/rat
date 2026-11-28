@@ -49,7 +49,7 @@ func setup(t *testing.T, maxReq int) env {
 }
 
 func (e env) agent(p llm.Provider, b config.Budgets) *Agent {
-	return New(p, e.eng, e.store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, b, nil, nil, "", nil)
+	return New(p, e.eng, e.store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, b, nil, nil, "", nil, NetworkOptions{})
 }
 
 func call(id, name string, args any) llm.ToolCall {
@@ -167,7 +167,7 @@ func TestRun_ReconSecretValuesRedactedToProvider(t *testing.T) {
 		Endpoints:       []string{"/api/x"},
 		FrontendSecrets: []recon.SecretCandidate{{Value: awsKey, Kind: "aws_access_key", SourceURL: "http://t/app.js"}},
 	}
-	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
 		llm.Response{},
@@ -237,7 +237,7 @@ func TestRun_ErroredHTTPRequestDoesNotBecomeFindingEvidence(t *testing.T) {
 	accts := []config.Account{{ID: "alice", Role: "user", BearerToken: rawToken}, {ID: "bob", Role: "user", BearerToken: "bobtoken"}}
 	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
 	store := finding.NewStore()
-	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
+	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
 
 	res := srv.URL + "/secret"
 	p := llm.NewFake(
@@ -442,7 +442,7 @@ func TestRun_XSSMalformedArgsDoesNotCrash(t *testing.T) {
 }
 
 func scanSurfaceAgent(t *testing.T, e env, cands ...recon.SecretCandidate) (*Agent, *llm.FakeProvider) {
-	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
+	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "scan_frontend_secrets", nil)}},
 		llm.Response{},
@@ -531,7 +531,7 @@ func extAgent(e env, r toolexec.Runner, pol *policy.Engine, targets []string, re
 	}
 	rs = append(rs, llm.Response{Text: "done"})
 	p := llm.NewFake(rs...)
-	return New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, pol, targets, repo, r), p
+	return New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, pol, targets, repo, r, NetworkOptions{}), p
 }
 
 func TestRun_RunNucleiRecordsFindings(t *testing.T) {
@@ -773,7 +773,7 @@ func TestRun_SurfaceSourceURLQueryStrippedToProvider(t *testing.T) {
 		Endpoints:       []string{"https://app/api?id=1&session=LEAKTOKEN#frag"},
 		FrontendSecrets: []recon.SecretCandidate{{Value: "someval", Kind: "token", SourceURL: "https://app/x?token=LEAKTOKEN"}},
 	}
-	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil)
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
 		llm.Response{},

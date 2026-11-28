@@ -5,18 +5,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/netscan"
 	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/recon"
 	"github.com/lamcao/aipentest/internal/toolexec"
 )
 
 const systemPrompt = "You are an authorized security tester assessing only the in-scope target. " +
-	"Tools: recon, http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, scan_frontend_secrets, run_nuclei, scan_source_secrets, record_finding. " +
+	"Tools: recon, http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, scan_frontend_secrets, run_nuclei, scan_source_secrets, enumerate_dns, scan_ports, record_finding. " +
 	"Method: call recon first to learn the attack surface; then test endpoints with the specific check tools; call record_finding only for issues you have verified. " +
 	"Use the exact in-scope URLs and hosts that recon returns and never invent or guess out-of-scope hosts. " +
 	"The absence of a signal is not proof that something is secure. Stop when there is nothing left to test."
@@ -61,9 +66,27 @@ type Agent struct {
 	sourceRepoPath string
 	runner         toolexec.Runner
 
+	// Network reconnaissance (Task 6).
+	resolver     netscan.Resolver
+	ctDoer       netscan.HTTPDoer
+	enableCT     bool
+	fullPortScan bool
+	udpScan      bool
+
 	candidates   []finding.Finding // raw findings returned by native checks
 	lastEvidence []finding.Evidence
 	outcome      string
+}
+
+// NetworkOptions configures the network-reconnaissance tools (enumerate_dns and
+// scan_ports). Resolver and CTDoer are injectable so tests can supply fakes;
+// nil values fall back to production defaults in New.
+type NetworkOptions struct {
+	EnableCT     bool
+	FullPortScan bool
+	UDPScan      bool
+	Resolver     netscan.Resolver
+	CTDoer       netscan.HTTPDoer
 }
 
 // Outcome reports why the last Run stopped. It is only meaningful after Run
@@ -76,12 +99,68 @@ func (a *Agent) Outcome() string {
 }
 
 // New builds an Agent.
-func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface recon.Surface, accounts []config.Account, budgets config.Budgets, pol *policy.Engine, targets []string, sourceRepoPath string, runner toolexec.Runner) *Agent {
+func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface recon.Surface, accounts []config.Account, budgets config.Budgets, pol *policy.Engine, targets []string, sourceRepoPath string, runner toolexec.Runner, netOpts NetworkOptions) *Agent {
 	if runner == nil {
 		runner = toolexec.NewExecRunner()
 	}
+	if netOpts.Resolver == nil {
+		netOpts.Resolver = netscan.NewNetResolver()
+	}
+	if netOpts.CTDoer == nil {
+		// crt.sh is a third party, not the target, so it is fetched with a plain
+		// client (bounded by a timeout), never through the target-scoped engine.
+		netOpts.CTDoer = &http.Client{Timeout: 15 * time.Second}
+	}
 	return &Agent{p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets,
-		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner}
+		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
+		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
+		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan}
+}
+
+// targetHostnames returns the deduplicated, lowercased, in-scope hostnames
+// derived from a.targets. A target may be a URL (https://app.example.com/) or a
+// bare host; url.Parse gives the hostname, falling back to the trimmed raw
+// string when the target is not a parseable URL (e.g. a bare "host:port"). When
+// a hostname that is out of scope is dropped so the network tools never touch a
+// host outside the engagement. These tools are scope-gated, so they fail closed
+// (return nothing) when no policy engine is configured.
+func (a *Agent) targetHostnames() []string {
+	if a.pol == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, t := range a.targets {
+		h := hostnameOf(t)
+		if h == "" {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		// Scope is checked against the raw target first (so a host/path* entry
+		// matches a target URL carrying that path, as RunNuclei does) and then
+		// against the bare host (so a schemeless "host:port" test target still
+		// passes). A hostname matching neither is out of scope and dropped.
+		if !a.pol.Check("GET", t).Allowed && !a.pol.Check("GET", "http://"+h).Allowed {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// hostnameOf derives the lowercased hostname from a target string. A URL yields
+// its Hostname(); anything that does not parse as a URL (a bare host, or a
+// "host:port" that url.Parse rejects) falls back to the trimmed, lowercased raw
+// string so the port is preserved for a local test host.
+func hostnameOf(target string) string {
+	t := strings.ToLower(strings.TrimSpace(target))
+	if u, err := url.Parse(t); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return t
 }
 
 // estimateTokens is a rough chars/4 estimate; providers expose no usage.

@@ -27,6 +27,13 @@ type Engagement struct {
 	IsProduction       bool           `yaml:"is_production"`
 	RefuseOnProduction bool           `yaml:"refuse_on_production"`
 	OutputDir          string         `yaml:"output_dir"`
+
+	// Network reconnaissance options (Task 6). EnableCT additionally queries
+	// certificate transparency for subdomains; FullPortScan sweeps all TCP
+	// ports instead of the top-1000 set; UDPScan adds a (privileged) UDP scan.
+	EnableCT     bool `yaml:"enable_ct"`
+	FullPortScan bool `yaml:"full_port_scan"`
+	UDPScan      bool `yaml:"udp_scan"`
 }
 
 // Scope lists host or host/path* glob patterns.
