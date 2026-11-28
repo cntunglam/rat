@@ -2,6 +2,7 @@ package checks
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"sort"
 	"strings"
@@ -115,6 +116,10 @@ var securityHeaderGaps = map[string]headerGap{
 func runSecurityHeaders(_ context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
 	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: rootURL(target)})
 	if err != nil {
+		// 401/403 is an auth/policy signal, not a transport failure: N/A.
+		if errors.Is(err, httpengine.ErrAuthFailed) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if ev.Response.Status < 200 || ev.Response.Status > 299 {

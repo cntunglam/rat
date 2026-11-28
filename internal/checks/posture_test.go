@@ -112,6 +112,15 @@ func TestSecurityHeaders_HSTSNAOverHTTP(t *testing.T) {
 	assert.NotContains(t, classesOf(gradeSecurityHeaders("http://x.test", ev)), "missing-hsts")
 }
 
+func TestSecurityHeaders_AuthRequiredIsNA(t *testing.T) {
+	for _, code := range []int{401, 403} {
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) })
+		fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+		require.NoError(t, err, code)
+		assert.Empty(t, fs, code)
+	}
+}
+
 func TestSecurityHeaders_Non2xxIsNA(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
 	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
