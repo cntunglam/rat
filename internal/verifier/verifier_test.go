@@ -4,13 +4,175 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/workspace"
 )
+
+// planWS creates a workspace at PhaseDiscovered with the given plan items saved.
+func planWS(t *testing.T, items []plan.Item) *workspace.Workspace {
+	t.Helper()
+	w, err := workspace.Create(t.TempDir(), "d")
+	require.NoError(t, err)
+	w.State.Phase = workspace.PhaseDiscovered
+	require.NoError(t, w.Save())
+	require.NoError(t, w.SavePlan(items))
+	return w
+}
+
+// resultsWS creates a workspace at PhaseExecuted with the given findings saved.
+func resultsWS(t *testing.T, fs ...finding.Finding) *workspace.Workspace {
+	t.Helper()
+	w, err := workspace.Create(t.TempDir(), "d")
+	require.NoError(t, err)
+	w.State.Phase = workspace.PhaseExecuted
+	require.NoError(t, w.Save())
+	store := finding.NewStore()
+	for _, f := range fs {
+		store.Add(f)
+	}
+	require.NoError(t, w.SaveResults(store))
+	return w
+}
+
+func loadPlanByID(t *testing.T, w *workspace.Workspace) map[string]plan.Item {
+	t.Helper()
+	items, err := w.LoadPlan()
+	require.NoError(t, err)
+	byID := map[string]plan.Item{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	return byID
+}
+
+func TestModelVerifier_ParsesAdvanceAndLoop(t *testing.T) {
+	// The results gate parses the model's JSON verdict into advance / loop.
+	fake := llm.NewFake(
+		llm.Response{Text: `sure: {"action":"advance"}`},
+		llm.Response{Text: `{"action":"loop","to":"execute","notes":"retest after fix"}`},
+	)
+	v := ModelVerifier{P: fake}
+	w := resultsWS(t, finding.Finding{Title: "t", Class: "broken-access-control", Endpoint: "http://h/a"})
+
+	dec, err := v.ReviewResults(context.Background(), w)
+	require.NoError(t, err)
+	assert.Equal(t, "advance", dec.Action)
+
+	dec, err = v.ReviewResults(context.Background(), w)
+	require.NoError(t, err)
+	assert.Equal(t, Decision{Action: "loop", To: "execute", Notes: "retest after fix"}, dec)
+}
+
+func TestModelVerifier_DefaultSafeRefusesMutating(t *testing.T) {
+	// AllowMutations is false: the model "approves" the mutating item, but the
+	// gate forces it to rejected. Only the non-mutating item may be approved.
+	fake := llm.NewFake(llm.Response{Text: `{"items":[{"id":"safe1","approve":true},{"id":"mut1","approve":true}]}`})
+	v := ModelVerifier{P: fake, AllowMutations: false}
+	w := planWS(t, []plan.Item{
+		{ID: "safe1", Class: "sql-injection", Target: "http://h/a", Mutating: false, Status: plan.StatusProposed},
+		{ID: "mut1", Class: "account-takeover", Target: "http://h/b", Mutating: true, Status: plan.StatusProposed},
+	})
+
+	dec, err := v.ReviewPlan(context.Background(), w)
+	require.NoError(t, err)
+	assert.Equal(t, "advance", dec.Action)
+
+	byID := loadPlanByID(t, w)
+	assert.Equal(t, plan.StatusApproved, byID["safe1"].Status, "non-mutating item the model approved must be approved")
+	assert.Equal(t, plan.StatusRejected, byID["mut1"].Status, "mutating item must be rejected regardless of the model's answer when the flag is off")
+}
+
+func TestModelVerifier_FlagOnCanApproveMutating(t *testing.T) {
+	// With AllowMutations set, a model-approved mutating item may reach approved.
+	fake := llm.NewFake(llm.Response{Text: `{"items":[{"id":"mut1","approve":true}]}`})
+	v := ModelVerifier{P: fake, AllowMutations: true}
+	w := planWS(t, []plan.Item{
+		{ID: "mut1", Class: "account-takeover", Target: "http://h/b", Mutating: true, Status: plan.StatusProposed},
+	})
+
+	_, err := v.ReviewPlan(context.Background(), w)
+	require.NoError(t, err)
+
+	byID := loadPlanByID(t, w)
+	assert.Equal(t, plan.StatusApproved, byID["mut1"].Status, "mutating item may be approved when the flag is on")
+}
+
+func TestModelVerifier_RejectsUnapprovedAndUnknown(t *testing.T) {
+	// A model-rejected item and an item the model does not mention are never
+	// approved; an unknown id in the reply approves nothing.
+	fake := llm.NewFake(llm.Response{Text: `{"items":[{"id":"a","approve":false},{"id":"ghost","approve":true}]}`})
+	v := ModelVerifier{P: fake}
+	w := planWS(t, []plan.Item{
+		{ID: "a", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed},
+		{ID: "b", Class: "sql-injection", Target: "http://h/b", Status: plan.StatusProposed},
+	})
+
+	_, err := v.ReviewPlan(context.Background(), w)
+	require.NoError(t, err)
+
+	byID := loadPlanByID(t, w)
+	assert.Equal(t, plan.StatusRejected, byID["a"].Status, "an explicitly rejected item is rejected")
+	assert.Equal(t, plan.StatusProposed, byID["b"].Status, "an item the model did not mention is never approved")
+}
+
+func TestModelVerifier_RedactsInputs(t *testing.T) {
+	const keyed = "sk-SUPERSECRET12345deadbeef"
+	// unkeyed is a bare token with no key context, so llm.Redact alone cannot mask
+	// it: only stripping the URL query removes it. This is the discriminating case.
+	const unkeyed = "AKIAZZTESTBEAD0000TOKEN"
+	// ReviewPlan: keyed secret in the rationale; unkeyed secret riding an unkeyed
+	// query param of the target URL.
+	planFake := llm.NewFake(llm.Response{Text: `{"items":[{"id":"i1","approve":true}]}`})
+	pv := ModelVerifier{P: planFake}
+	pw := planWS(t, []plan.Item{{
+		ID: "i1", Class: "sql-injection", Target: "http://h/x?sig=" + unkeyed,
+		Rationale: "saw Bearer " + keyed + " in the response", Status: plan.StatusProposed,
+	}})
+	_, err := pv.ReviewPlan(context.Background(), pw)
+	require.NoError(t, err)
+	assertNoRawSecret(t, planFake, keyed)
+	assertNoRawSecret(t, planFake, unkeyed)
+
+	// ReviewResults: keyed secret in a finding's consequence; unkeyed secret in the
+	// endpoint URL query (as a native frontend-secret finding's source URL would
+	// carry it).
+	resFake := llm.NewFake(llm.Response{Text: `{"action":"advance"}`})
+	rv := ModelVerifier{P: resFake}
+	rw := resultsWS(t, finding.Finding{
+		Title: "leak", Class: "exposed-secret", Endpoint: "http://h/y?session=" + unkeyed,
+		Consequence: "api_key=" + keyed + " is exposed",
+	})
+	_, err = rv.ReviewResults(context.Background(), rw)
+	require.NoError(t, err)
+	assertNoRawSecret(t, resFake, keyed)
+	assertNoRawSecret(t, resFake, unkeyed)
+}
+
+// assertNoRawSecret fails if any message sent to the fake provider contains the
+// raw secret, and requires that the redaction marker is present somewhere (so
+// the secret was actually seen and masked, not merely absent).
+func assertNoRawSecret(t *testing.T, fake *llm.FakeProvider, secret string) {
+	t.Helper()
+	require.NotEmpty(t, fake.Calls, "the provider must have been called")
+	sawMarker := false
+	for _, call := range fake.Calls {
+		for _, m := range call.Msgs {
+			assert.NotContains(t, m.Text, secret, "a raw secret reached the verifier model")
+			if strings.Contains(m.Text, "[REDACTED]") {
+				sawMarker = true
+			}
+		}
+	}
+	assert.True(t, sawMarker, "the masked form must appear, proving the secret-bearing field was sent redacted")
+}
 
 func TestHumanVerifier_PauseUntilApproved(t *testing.T) {
 	w, err := workspace.Create(t.TempDir(), "d")

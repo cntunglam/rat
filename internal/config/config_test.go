@@ -65,6 +65,36 @@ func TestLoad_AnthropicIgnoresBaseURL(t *testing.T) {
 	require.Empty(t, e.Provider.BaseURL)
 }
 
+func TestValidate_ModelVerifierRequiresModel(t *testing.T) {
+	base := func() *Engagement {
+		return &Engagement{
+			Provider:         ProviderConfig{Name: ProviderAnthropic},
+			Accounts:         []Account{{ID: "a"}, {ID: "b"}},
+			Scope:            Scope{InScope: []string{"host"}},
+			AuthorizationAck: true,
+			Budgets:          Budgets{MaxRequests: 1},
+			Verifier:         "model",
+		}
+	}
+	// verifier: "model" with no verifier_model name is rejected.
+	err := base().validate()
+	require.ErrorContains(t, err, "verifier_model")
+
+	// With a verifier_model name present it validates.
+	e := base()
+	e.VerifierModel = ProviderConfig{Name: ProviderAnthropic, Model: "m"}
+	require.NoError(t, e.validate())
+}
+
+func TestLoad_MaxLoopbacksDefaultsTo3(t *testing.T) {
+	// A config that does not set max_loopbacks defaults to 3.
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.Equal(t, 3, e.MaxLoopbacks)
+	// The verifier defaults to human when unset.
+	require.Equal(t, "human", e.Verifier)
+}
+
 // TestValidate_RejectsWhitespaceOnlyBaseURL proves M8: a whitespace-only
 // base_url for the openai-compatible provider is rejected with the clean
 // validation message, not treated as a usable local endpoint.

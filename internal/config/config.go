@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"strings"
@@ -35,7 +36,30 @@ type Engagement struct {
 	EnableCT     bool `yaml:"enable_ct"`
 	FullPortScan bool `yaml:"full_port_scan"`
 	UDPScan      bool `yaml:"udp_scan"`
+
+	// Phased-engagement gate configuration. Verifier selects the gate used
+	// between phases: "human" (default) keeps an operator in the loop, "model"
+	// uses the big-model ModelVerifier (full autonomy). VerifierModel is the
+	// provider for that model gate (required when Verifier=="model"). MaxLoopbacks
+	// bounds verify-gate loop-backs (default 3 when zero). AllowModelApprovedMutations
+	// lets the model gate approve mutating tests; without it the gate refuses them
+	// regardless of the model's answer. AutoApproveSafe is reserved for a future
+	// non-interactive safe-item approval shortcut.
+	Verifier                    string         `yaml:"verifier"`
+	VerifierModel               ProviderConfig `yaml:"verifier_model"`
+	AutoApproveSafe             bool           `yaml:"auto_approve_safe"`
+	MaxLoopbacks                int            `yaml:"max_loopbacks"`
+	AllowModelApprovedMutations bool           `yaml:"allow_model_approved_mutations"`
 }
+
+// VerifierHuman and VerifierModel are the accepted values for Engagement.Verifier.
+const (
+	VerifierHuman     = "human"
+	VerifierModelName = "model"
+)
+
+// DefaultMaxLoopbacks is the loop-back cap applied when max_loopbacks is unset.
+const DefaultMaxLoopbacks = 3
 
 // Scope lists host or host/path* glob patterns.
 type Scope struct {
@@ -96,7 +120,24 @@ func Load(path string) (*Engagement, error) {
 	if err := e.validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %q: %w", path, err)
 	}
+	e.applyDefaults()
+	// A non-error misconfiguration worth surfacing: the mutation opt-in only has
+	// an effect under the model verifier gate.
+	if e.AllowModelApprovedMutations && e.Verifier != VerifierModelName {
+		log.Printf("WARNING: allow_model_approved_mutations is set but verifier is %q, not %q; the flag has no effect", e.Verifier, VerifierModelName)
+	}
 	return &e, nil
+}
+
+// applyDefaults fills in zero-valued fields that have a non-zero default. It runs
+// after validate so a default never masks a validation error.
+func (e *Engagement) applyDefaults() {
+	if strings.TrimSpace(e.Verifier) == "" {
+		e.Verifier = VerifierHuman
+	}
+	if e.MaxLoopbacks == 0 {
+		e.MaxLoopbacks = DefaultMaxLoopbacks
+	}
 }
 
 func (e *Engagement) validate() error {
@@ -121,6 +162,12 @@ func (e *Engagement) validate() error {
 	}
 	if e.Budgets.MaxRequests <= 0 {
 		return fmt.Errorf("budgets.max_requests must be positive (an autonomous run needs a request bound to avoid a silent false-clean with no requests sent), got %d", e.Budgets.MaxRequests)
+	}
+	// The model gate runs fully autonomously, so its provider must be configured:
+	// a missing verifier_model would otherwise silently fall back to a cloud
+	// default when the run builds the verifier's provider.
+	if e.Verifier == VerifierModelName && strings.TrimSpace(e.VerifierModel.Name) == "" {
+		return errors.New("verifier_model.name is required when verifier is \"model\"")
 	}
 	return nil
 }

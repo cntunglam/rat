@@ -9,10 +9,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/workspace"
 )
 
@@ -95,4 +100,212 @@ func pop(list *[]Decision) Decision {
 	d := (*list)[0]
 	*list = (*list)[1:]
 	return d
+}
+
+// ModelVerifier is the big-model gate for full autonomy. The plan gate asks the
+// model which proposed tests to approve; the results gate asks whether to
+// advance or loop. It never pauses.
+//
+// Two safety properties live here:
+//   - Redaction: every field sent to the model is passed through llm.Redact, and
+//     no raw request/response evidence (headers or bodies) is ever sent, so a
+//     secret value never reaches the model unredacted.
+//   - Default-safe mutation: when AllowMutations is false, any mutating plan item
+//     is forced to StatusRejected regardless of the model's answer. The model may
+//     approve only non-mutating items.
+type ModelVerifier struct {
+	P              llm.Provider
+	AllowMutations bool
+}
+
+const (
+	planGateSystem = "You are a security-review gate deciding which proposed penetration tests to approve. " +
+		"Each item is a vulnerability class against a target. Approve only tests that are safe and in scope. " +
+		"Reply with ONLY a JSON object: {\"approve_all\":bool,\"items\":[{\"id\":\"<id>\",\"approve\":bool}],\"notes\":\"...\"}. " +
+		"An item you do not list is treated as not approved."
+	resultsGateSystem = "You are a security-review gate deciding whether an engagement may conclude. " +
+		"Review the findings. Reply with ONLY a JSON object: {\"action\":\"advance\"} to accept the results, " +
+		"or {\"action\":\"loop\",\"to\":\"discover\"|\"execute\",\"notes\":\"...\"} to run another round."
+)
+
+// planVerdict is the model's plan-gate reply.
+type planVerdict struct {
+	ApproveAll bool `json:"approve_all"`
+	Items      []struct {
+		ID      string `json:"id"`
+		Approve bool   `json:"approve"`
+	} `json:"items"`
+	Notes string `json:"notes"`
+}
+
+// ReviewPlan builds a redacted summary of the proposed plan, asks the model which
+// items to approve, and writes the resulting statuses back to the plan. Mutating
+// items are force-rejected unless AllowMutations is set. It returns advance so the
+// engagement proceeds to execute with whatever was approved (possibly nothing).
+func (m ModelVerifier) ReviewPlan(ctx context.Context, w *workspace.Workspace) (Decision, error) {
+	items, err := loadPlan(w)
+	if err != nil {
+		return Decision{}, err
+	}
+
+	var b strings.Builder
+	b.WriteString("Proposed tests:\n")
+	proposed := 0
+	for _, it := range items {
+		if it.Status != plan.StatusProposed {
+			continue
+		}
+		proposed++
+		// Every field is redacted; a leaked secret could ride a target's query
+		// string (even under an unkeyed param that llm.Redact alone would miss, so
+		// redactURL strips the query/fragment/userinfo) or a rationale. No raw
+		// request/response evidence is included at all.
+		fmt.Fprintf(&b, "- id=%s class=%s target=%s param=%s mutating=%t rationale=%s\n",
+			it.ID, llm.Redact(it.Class), redactURL(it.Target), llm.Redact(it.Param),
+			it.Mutating, llm.Redact(it.Rationale))
+	}
+	if proposed == 0 {
+		// Nothing to review (e.g. a loop back to execute re-runs an already-decided
+		// plan): advance without spending a model call on an empty list.
+		return Decision{Action: "advance"}, nil
+	}
+
+	resp, err := m.P.Chat(ctx, []llm.Message{
+		{Role: "system", Text: planGateSystem},
+		{Role: "user", Text: b.String()},
+	}, nil)
+	if err != nil {
+		return Decision{}, err
+	}
+	var v planVerdict
+	if err := parseJSONObject(resp.Text, &v); err != nil {
+		// Fail closed: an unparseable gate reply approves nothing.
+		return Decision{}, fmt.Errorf("model verifier: cannot parse plan verdict: %w", err)
+	}
+	approve := make(map[string]bool, len(v.Items))
+	mentioned := make(map[string]bool, len(v.Items))
+	for _, item := range v.Items {
+		mentioned[item.ID] = true
+		approve[item.ID] = item.Approve
+	}
+
+	changed := false
+	for i := range items {
+		it := &items[i]
+		if it.Status != plan.StatusProposed {
+			continue
+		}
+		modelApproves := v.ApproveAll
+		if mentioned[it.ID] {
+			modelApproves = approve[it.ID]
+		}
+		switch {
+		case !modelApproves:
+			// An item the model explicitly rejected is rejected; one it simply did
+			// not mention stays proposed (never silently approved).
+			if mentioned[it.ID] {
+				it.Status = plan.StatusRejected
+				changed = true
+			}
+		case it.Mutating && !m.AllowMutations:
+			// Default-safe: a mutating item is refused regardless of the model.
+			it.Status = plan.StatusRejected
+			changed = true
+		default:
+			it.Status = plan.StatusApproved
+			changed = true
+		}
+	}
+	if changed {
+		if err := w.SavePlan(items); err != nil {
+			return Decision{}, err
+		}
+	}
+	return Decision{Action: "advance", Notes: v.Notes}, nil
+}
+
+// ReviewResults sends a redacted summary of the findings to the model and returns
+// its advance/loop decision. A reply that is not a well-formed advance or a loop
+// to discover/execute advances (fail-forward to the report; the gate never
+// pauses and never loops on garbage).
+func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace) (Decision, error) {
+	store, err := w.LoadResults()
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return Decision{}, err
+		}
+		store = nil
+	}
+
+	var b strings.Builder
+	b.WriteString("Findings:\n")
+	if store != nil {
+		for _, f := range store.List() {
+			// Only summary fields, each redacted; the endpoint is a URL (a native
+			// finding's endpoint can embed a leaked secret in its query, e.g. a
+			// frontend secret's source URL), so it goes through redactURL. Raw
+			// request/response evidence (headers, bodies, notes) is never sent.
+			fmt.Fprintf(&b, "- class=%s severity=%s endpoint=%s unverified=%t active=%t\n  title=%s\n  consequence=%s\n  remediation=%s\n",
+				llm.Redact(f.Class), llm.Redact(f.Severity), redactURL(f.Endpoint),
+				f.Unverified, f.Active, llm.Redact(f.Title), llm.Redact(f.Consequence), llm.Redact(f.Remediation))
+		}
+	}
+
+	resp, err := m.P.Chat(ctx, []llm.Message{
+		{Role: "system", Text: resultsGateSystem},
+		{Role: "user", Text: b.String()},
+	}, nil)
+	if err != nil {
+		return Decision{}, err
+	}
+	var d Decision
+	if err := parseJSONObject(resp.Text, &d); err != nil {
+		return Decision{Action: "advance"}, nil
+	}
+	if d.Action == "loop" && (d.To == "discover" || d.To == "execute") {
+		return Decision{Action: "loop", To: d.To, Notes: d.Notes}, nil
+	}
+	// Anything else (advance, pause, or unrecognised) advances: the model gate
+	// must never pause, and must not loop on an invalid target.
+	return Decision{Action: "advance", Notes: d.Notes}, nil
+}
+
+// loadPlan returns the plan items, treating a missing plan file as empty.
+func loadPlan(w *workspace.Workspace) ([]plan.Item, error) {
+	items, err := w.LoadPlan()
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return items, nil
+}
+
+// redactURL returns a URL field safe to send to the model: scheme, host and path
+// only, with the query, fragment and userinfo dropped (where a leaked token may
+// ride under an unkeyed name that llm.Redact cannot recognise), then run through
+// llm.Redact as a secondary net over the surviving path. A value that does not
+// parse as a URL is still stripped of any ?/# tail before redaction.
+func redactURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		clean := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+		return llm.Redact(clean.String())
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	return llm.Redact(s)
+}
+
+// parseJSONObject extracts the first {...} object from s and unmarshals it into
+// v, tolerating surrounding prose the model may emit around the JSON.
+func parseJSONObject(s string, v any) error {
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start < 0 || end < start {
+		return fmt.Errorf("no JSON object found")
+	}
+	return json.Unmarshal([]byte(s[start:end+1]), v)
 }
