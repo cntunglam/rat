@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lamcao/aipentest/internal/config"
@@ -179,13 +180,125 @@ func TestDiscover_FaviconProbeHashed(t *testing.T) {
 
 func TestDiscover_ProbesStayInScope(t *testing.T) {
 	// A link to an out-of-scope host is blocked by the engine; no signals (and
-	// hence no probes) may exist for that host.
-	srv := site(t, `<html><a href="http://offscope.example.com/x">x</a></html>`, ``)
+	// hence no probes) may exist for that host, and every request the engine
+	// actually sent must have reached the in-scope server.
+	var hits int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><a href="http://offscope.example.com/x">x</a></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
 	eng := newEngine(t, srv.URL)
 	s, err := Discover(context.Background(), eng, []string{srv.URL + "/"}, "")
 	require.NoError(t, err)
-	assert.Positive(t, eng.BlockedOutOfScope())
+	assert.Equal(t, 1, eng.BlockedOutOfScope(), "only the crawl link is blocked; probes never target off-scope hosts")
+	assert.Equal(t, int(atomic.LoadInt32(&hits)), eng.RequestsUsed(), "every request sent reached the in-scope server")
+	assert.Greater(t, eng.RequestsUsed(), 1, "probes ran against the in-scope host")
 	require.Len(t, s.Signals, 1)
 	assert.Contains(t, s.Signals, hostOf(t, srv.URL))
 	assert.NotContains(t, s.Signals, "offscope.example.com")
+}
+
+func TestDiscover_ProbePathsRecorded(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/wp-login.php", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("login")) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`<html></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	sig := s.Signals[hostOf(t, srv.URL)]
+	assert.Contains(t, sig.ProbePaths, "/wp-login.php")
+	assert.NotContains(t, sig.ProbePaths, "/actuator/health")
+	assert.False(t, sig.Soft404)
+}
+
+func TestDiscover_Soft404SkipsPathProbes(t *testing.T) {
+	// site() answers 200 text/html for every path.
+	srv := site(t, `<html></html>`, ``)
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	sig := s.Signals[hostOf(t, srv.URL)]
+	assert.True(t, sig.Soft404)
+	assert.Empty(t, sig.ProbePaths)
+	assert.Empty(t, sig.FaviconHash, "an HTML soft-404 favicon must not be hashed")
+}
+
+func TestProbeHost_BudgetExhaustionKeepsPartialSignals(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ICON")) })
+	mux.HandleFunc("/wp-login.php", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("x")) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	eng := httpengine.New(nil, pol, 3) // canary, favicon, /wp-login.php, then exhausted
+	c := &collector{}
+	err := c.probeHost(eng, u.Host, srv.URL)
+	require.ErrorIs(t, err, httpengine.ErrBudget)
+	sig := c.out.Signals[u.Host]
+	assert.NotEmpty(t, sig.FaviconHash)
+	assert.Equal(t, []string{"/wp-login.php"}, sig.ProbePaths)
+}
+
+func TestDiscover_ProbesSkippedWhenBudgetLow(t *testing.T) {
+	var probeHits int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			atomic.AddInt32(&probeHits, 1)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Server", "nginx")
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	eng := httpengine.New(nil, pol, 10) // 9 left - 7 probe cost < 5 reserve
+	s, err := Discover(context.Background(), eng, []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Zero(t, atomic.LoadInt32(&probeHits))
+	assert.Equal(t, "nginx", s.Signals[u.Host].Headers["Server"], "passive signals still captured")
+}
+
+func TestDiscover_HTMLHeadersBeatAssetHeaders(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "cloudflare")
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte(`var a=1;`))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Server", "nginx")
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	// The JS asset is fetched first; the HTML page's Server must still win.
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/app.js", srv.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Equal(t, "nginx", s.Signals[hostOf(t, srv.URL)].Headers["Server"])
 }

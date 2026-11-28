@@ -5,6 +5,7 @@ package recon
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"gopkg.in/yaml.v3"
 )
@@ -46,10 +48,18 @@ type HostSignals struct {
 	FaviconHash string
 	// ProbePaths lists framework-telltale paths that answered 200.
 	ProbePaths []string
+	// Soft404 is true when a random nonexistent path answered 200: the host
+	// answers 200 for everything, so path probes were skipped and any
+	// favicon/path signal on it is unreliable.
+	Soft404 bool
 }
 
-// probePaths is a short curated list of framework-telltale paths.
-var probePaths = []string{"/wp-login.php", "/wp-json/", "/actuator/health"}
+// probePaths is a deliberately small curated list of high-value framework
+// telltales: WordPress, WordPress REST, Joomla, Spring Boot, ASP.NET ELMAH.
+var probePaths = []string{"/wp-login.php", "/wp-json/", "/administrator/", "/actuator/health", "/elmah.axd"}
+
+// probeCost is the per-host request cost: soft-404 canary + favicon + paths.
+var probeCost = 2 + len(probePaths)
 
 var (
 	metaTagRe    = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
@@ -81,6 +91,13 @@ func (c *collector) sig(host string) HostSignals {
 // captureSignals records header/cookie/meta/script signals from a fetched page.
 func (c *collector) captureSignals(host string, headers map[string]string, body string, html bool) {
 	hs := c.sig(host)
+	isHTMLResp := strings.Contains(strings.ToLower(headers["Content-Type"]), "html")
+	if c.htmlHdr == nil {
+		c.htmlHdr = map[string]map[string]bool{}
+	}
+	if c.htmlHdr[host] == nil {
+		c.htmlHdr[host] = map[string]bool{}
+	}
 	if hs.Headers == nil {
 		hs.Headers = map[string]string{}
 	}
@@ -91,7 +108,15 @@ func (c *collector) captureSignals(host string, headers map[string]string, body 
 			}
 			continue
 		}
-		if _, ok := hs.Headers[k]; !ok {
+		// HTML responses are authoritative for the host's tech headers: they
+		// overwrite values set by JS/asset responses (which may come from a
+		// CDN); otherwise first value wins.
+		_, have := hs.Headers[k]
+		switch {
+		case isHTMLResp && !c.htmlHdr[host][k]:
+			hs.Headers[k] = v
+			c.htmlHdr[host][k] = true
+		case !have:
 			hs.Headers[k] = v
 		}
 	}
@@ -112,7 +137,9 @@ func (c *collector) captureSignals(host string, headers map[string]string, body 
 }
 
 // probe issues the bounded, scope-gated active probes for each host a page
-// was fetched from. All requests go through the engine.
+// was fetched from. All requests go through the engine. Budget policy: a
+// host is probed only if, after paying probeCost, at least half of the total
+// budget would remain for the attack phases.
 func (c *collector) probe(eng *httpengine.Engine, origins map[string]string) {
 	hosts := make([]string, 0, len(origins))
 	for h := range origins {
@@ -120,27 +147,62 @@ func (c *collector) probe(eng *httpengine.Engine, origins map[string]string) {
 	}
 	sort.Strings(hosts)
 	for _, h := range hosts {
-		hs := c.sig(h)
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: origins[h] + "/favicon.ico"})
-		if errors.Is(err, httpengine.ErrBudget) {
+		if eng.RequestsRemaining()-probeCost < eng.MaxRequests()/2 {
 			return
 		}
-		if err == nil && ev.Response.Status == 200 && ev.Response.Body != "" {
-			sum := sha256.Sum256([]byte(ev.Response.Body))
-			hs.FaviconHash = hex.EncodeToString(sum[:])
+		if errors.Is(c.probeHost(eng, h, origins[h]), httpengine.ErrBudget) {
+			return
 		}
-		for _, p := range probePaths {
-			ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: origins[h] + p})
-			if errors.Is(err, httpengine.ErrBudget) {
-				c.out.Signals[h] = hs
-				return
-			}
-			if err == nil && ev.Response.Status == 200 {
-				hs.ProbePaths = append(hs.ProbePaths, p)
-			}
-		}
-		c.out.Signals[h] = hs
 	}
+}
+
+// probeHost probes one host, persisting whatever was captured even if the
+// budget runs out part-way (ErrBudget is returned after persisting).
+func (c *collector) probeHost(eng *httpengine.Engine, host, origin string) error {
+	hs := c.sig(host)
+	defer func() { c.out.Signals[host] = hs }()
+
+	get := func(p string) (*finding.CapturedResponse, error) {
+		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: origin + p})
+		if err != nil {
+			return nil, err
+		}
+		return &ev.Response, nil
+	}
+	// Soft-404 canary: a random nonexistent path.
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	canary, err := get("/" + hex.EncodeToString(rnd[:]))
+	if errors.Is(err, httpengine.ErrBudget) {
+		return err
+	}
+	if err == nil && canary.Status == 200 {
+		hs.Soft404 = true
+	}
+	// Favicon: ignore HTML (a soft-404 page) and bodies identical to the canary.
+	fav, err := get("/favicon.ico")
+	if errors.Is(err, httpengine.ErrBudget) {
+		return err
+	}
+	if err == nil && fav.Status == 200 && fav.Body != "" &&
+		!strings.Contains(strings.ToLower(fav.Headers["Content-Type"]), "html") &&
+		!(canary != nil && fav.Body == canary.Body) {
+		sum := sha256.Sum256([]byte(fav.Body))
+		hs.FaviconHash = hex.EncodeToString(sum[:])
+	}
+	if hs.Soft404 {
+		return nil
+	}
+	for _, p := range probePaths {
+		r, err := get(p)
+		if errors.Is(err, httpengine.ErrBudget) {
+			return err
+		}
+		if err == nil && r.Status == 200 {
+			hs.ProbePaths = append(hs.ProbePaths, p)
+		}
+	}
+	return nil
 }
 
 var (
@@ -163,6 +225,7 @@ type collector struct {
 	endpoints map[string]bool
 	secrets   map[string]bool // Value, to avoid duplicates across kinds
 	out       Surface
+	htmlHdr   map[string]map[string]bool // host -> header names already set from an HTML response
 }
 
 func (c *collector) endpoint(e string) {

@@ -100,6 +100,17 @@ func (e *Engine) SeedRequests(n int) {
 // written back into the engagement's Consumed budget after a phase.
 func (e *Engine) RequestsUsed() int { return int(e.used.Load()) }
 
+// MaxRequests reports the total request budget.
+func (e *Engine) MaxRequests() int { return int(e.max) }
+
+// RequestsRemaining reports how many requests the budget still allows.
+func (e *Engine) RequestsRemaining() int {
+	if r := e.max - e.used.Load(); r > 0 {
+		return int(r)
+	}
+	return 0
+}
+
 // reserve atomically claims one unit of budget.
 func (e *Engine) reserve() bool {
 	for {
