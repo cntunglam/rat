@@ -150,3 +150,37 @@ func TestRender_ListsNeedsRerunAsUnresolved(t *testing.T) {
 		require.Contains(t, body, "2 loop-back", name)
 	}
 }
+
+func TestRender_ZeroFindingsAdmonition(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, Render(finding.NewStore(), RunStats{}, dir))
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		require.Contains(t, body, "NOT a clean bill of health", name)
+	}
+}
+
+func TestRender_NativeUnverifiedActiveIsNeverProven(t *testing.T) {
+	s := finding.NewStore()
+	s.Add(finding.Finding{Title: "Guessed IDOR", Class: "bola", Severity: "high", Endpoint: "/g",
+		Consequence: "c", Remediation: "r", Active: true, Unverified: true, Verification: "verified"})
+	dir := t.TempDir()
+	require.NoError(t, Render(s, RunStats{}, dir))
+	for _, name := range []string{"report.md", "report.html"} {
+		body := read(t, dir, name)
+		head, unresolved, ok := strings.Cut(body, "Unresolved / Needs Re-run")
+		require.True(t, ok, name)
+		require.NotContains(t, head, "Guessed IDOR", name, "must not be in the proven sections")
+		require.Contains(t, unresolved, "Guessed IDOR", name)
+		require.Contains(t, unresolved, "UNVERIFIED", name)
+	}
+}
+
+func TestRender_FindingsJSONExcludesRejected(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, Render(lifecycleStore(), RunStats{}, dir))
+	js := read(t, dir, "findings.json")
+	require.NotContains(t, js, "Rejected XSS")
+	require.Contains(t, js, "Verified SQLi")
+	require.Contains(t, js, "Flaky IDOR")
+}

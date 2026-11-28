@@ -110,7 +110,7 @@ func (s *Store) MarkVerifiedUnset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.findings {
-		if s.findings[i].Active && s.findings[i].Verification == "" {
+		if s.findings[i].Active && !s.findings[i].Unverified && s.findings[i].Verification == "" {
 			s.findings[i].Verification = "verified"
 		}
 	}

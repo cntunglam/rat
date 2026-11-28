@@ -12,7 +12,7 @@
 - **Why it matters:** {{.Consequence}}
 {{if .Unverified}}- **Status:** UNVERIFIED — not backed by a native check; treat as a lead, not a proven issue.
 {{end}}
-{{end}}{{else}}No findings were recorded.
+{{end}}{{else}}No findings were recorded. **Zero findings is NOT a clean bill of health:** confirm scope, accounts and budgets were adequate before treating the target as clean.
 
 {{end}}## Technical Report
 
@@ -42,5 +42,5 @@ Response: status {{$e.Response.Status}}
 
 These active findings were not confirmed by the results gate and are NOT reported as proven.
 
-{{range .Unresolved}}- {{.ID}}: {{.Title}} ({{.Endpoint}}){{if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}
+{{range .Unresolved}}- {{.ID}}: {{.Title}} ({{.Endpoint}}){{if .Unverified}} — [UNVERIFIED] no native-check evidence{{else if eq .Verification "needs_rerun"}} — needs re-run{{else}} — not yet verified{{end}}
 {{end}}{{end}}

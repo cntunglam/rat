@@ -6,6 +6,7 @@ package report
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	htmltemplate "html/template"
 	"os"
 	"path/filepath"
@@ -67,6 +68,9 @@ type reportData struct {
 func partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
 	for _, f := range all {
 		switch {
+		case f.Active && f.Unverified:
+			// No native evidence: a gate verdict does not make it proven.
+			unresolved = append(unresolved, f)
 		case !f.Active:
 			reported = append(reported, f)
 		case f.Verification == "verified":
@@ -86,7 +90,8 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
-	reported, unresolved := partition(store.List())
+	findings := store.List()
+	reported, unresolved := partition(findings)
 	data := reportData{Findings: reported, Unresolved: unresolved,
 		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome}
 
@@ -116,8 +121,18 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 		return err
 	}
 
+	// findings.json excludes rejected findings so a consumer cannot mistake them
+	// for real issues; needs_rerun ones stay (the report flags them unresolved).
+	exported := []finding.Finding{}
+	for _, f := range findings {
+		if f.Verification != "rejected" {
+			exported = append(exported, f)
+		}
+	}
 	var js bytes.Buffer
-	if err := store.ExportJSON(&js); err != nil {
+	enc := json.NewEncoder(&js)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(exported); err != nil {
 		return err
 	}
 
