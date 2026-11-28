@@ -170,7 +170,7 @@ func TestExcludePeerTags_RulesOutConfidentPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer k.Close()
-	got, err := k.ExcludePeerTags([]string{"wordpress"})
+	got, err := k.ExcludePeerTags([]string{"wordpress"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,18 +188,38 @@ func TestExcludePeerTags_RulesOutConfidentPeers(t *testing.T) {
 			t.Errorf("must not exclude %s: %v", bad, got)
 		}
 	}
-	got, _ = k.ExcludePeerTags([]string{"php"})
+	got, _ = k.ExcludePeerTags([]string{"php"}, nil)
 	if len(got) == 0 || got[0] == "php" {
 		t.Errorf("php peers: %v", got)
 	}
-	if g, err := k.ExcludePeerTags(nil); err != nil || g != nil {
+	if g, err := k.ExcludePeerTags(nil, nil); err != nil || g != nil {
 		t.Errorf("nil: %v %v", g, err)
 	}
-	if g, _ := k.ExcludePeerTags([]string{"nginx"}); g != nil {
+	if g, _ := k.ExcludePeerTags([]string{"nginx"}, nil); g != nil {
 		t.Errorf("ungrouped should exclude nothing: %v", g)
 	}
 	var nk *KB
-	if g, err := nk.ExcludePeerTags([]string{"php"}); err != nil || g != nil {
+	if g, err := nk.ExcludePeerTags([]string{"php"}, nil); err != nil || g != nil {
 		t.Errorf("nil kb: %v %v", g, err)
+	}
+}
+
+func TestExcludePeerTags_ProtectedWeakPeerNotExcluded(t *testing.T) {
+	k, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	got, err := k.ExcludePeerTags([]string{"wordpress"}, []string{"wordpress", "drupal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range got {
+		if g == "drupal" {
+			t.Errorf("weakly-detected drupal excluded: %v", got)
+		}
+	}
+	if len(got) == 0 {
+		t.Errorf("other peers should still be excluded")
 	}
 }

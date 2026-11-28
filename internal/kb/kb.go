@@ -139,16 +139,22 @@ func (k *KB) NucleiTags(techs []string) ([]string, error) {
 }
 
 // ExcludePeerTags returns the nuclei tags of techs that share an exclusive
-// group with a detected tech but are not themselves detected. A peer's tags
+// group with a trigger tech (confidently detected) and have no evidence at all.
+// protected lists every tech with any evidence (weak included); a peer in it,
+// or sharing a tag with it, is never excluded. protected is treated as a
+// superset of detected. A peer's tags
 // are its tech_nuclei_tags rows, or the tech name when it has none. Any tag
 // that also belongs to a detected tech is dropped, so a detected stack is
 // never excluded. Nil-safe; empty input returns nil.
-func (k *KB) ExcludePeerTags(detected []string) ([]string, error) {
+func (k *KB) ExcludePeerTags(detected, protectedTechs []string) ([]string, error) {
 	if k == nil || len(detected) == 0 {
 		return nil, nil
 	}
 	det := map[string]bool{}
 	for _, d := range detected {
+		det[d] = true
+	}
+	for _, d := range protectedTechs {
 		det[d] = true
 	}
 	q := `SELECT DISTINCT tech FROM tech_exclusive_groups WHERE group_name IN (
@@ -176,10 +182,11 @@ func (k *KB) ExcludePeerTags(detected []string) ([]string, error) {
 		return nil, nil
 	}
 	protected := map[string]bool{}
-	for _, d := range detected {
+	all := append(append([]string{}, detected...), protectedTechs...)
+	for _, d := range all {
 		protected[d] = true
 	}
-	dt, err := k.NucleiTags(detected)
+	dt, err := k.NucleiTags(all)
 	if err != nil {
 		return nil, err
 	}

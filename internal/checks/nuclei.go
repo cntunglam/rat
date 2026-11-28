@@ -46,7 +46,7 @@ type nucleiResult struct {
 // target is scanned exactly once. A nil/empty/low-confidence profile or nil KB
 // adds no excludes, giving exactly the untargeted run. profiles is keyed by
 // host; k (optional, nil-safe) supplies the peer lookup.
-func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string, profiles map[string]techfp.TechProfile, k ...*kb.KB) (findings []finding.Finding, skipped bool, err error) {
+func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string, profiles map[string]techfp.TechProfile, k *kb.KB) (findings []finding.Finding, skipped bool, err error) {
 	if pol == nil || !r.Available("nuclei") {
 		return nil, true, nil
 	}
@@ -54,10 +54,6 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 	// public third-party servers. -disable-redirects: no off-scope redirect following.
 	base := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
 		"-no-interactsh", "-disable-redirects", "-rate-limit", "50"}
-	var kbase *kb.KB
-	if len(k) > 0 {
-		kbase = k[0]
-	}
 	var inScope []string
 	for _, t := range targets {
 		if pol.Check("GET", t).Allowed {
@@ -81,7 +77,7 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 	var groups []*group
 	byKey := map[string]*group{}
 	for _, t := range inScope {
-		full := targetedNucleiArgs(base, t, profiles, kbase)
+		full := targetedNucleiArgs(base, t, profiles, k)
 		prefix := full[:len(full)-2] // drop trailing "-target", t
 		key := strings.Join(prefix, "\x00")
 		g := byKey[key]
@@ -103,7 +99,7 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 		if runErr != nil && firstErr == nil {
 			firstErr = runErr
 		}
-		findings = appendNucleiFindings(findings, nil, stdout, pol)
+		findings = appendNucleiFindings(findings, stdout, pol)
 	}
 	if firstErr != nil && len(findings) == 0 {
 		return nil, false, firstErr
@@ -111,9 +107,8 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 	return findings, false, nil
 }
 
-// appendNucleiFindings parses nuclei JSONL, dropping off-scope and (when seen
-// is non-nil) already-reported results.
-func appendNucleiFindings(findings []finding.Finding, seen map[string]bool, stdout []byte, pol *policy.Engine) []finding.Finding {
+// appendNucleiFindings parses nuclei JSONL, dropping off-scope results.
+func appendNucleiFindings(findings []finding.Finding, stdout []byte, pol *policy.Engine) []finding.Finding {
 	sc := bufio.NewScanner(bytes.NewReader(stdout))
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
@@ -133,14 +128,7 @@ func appendNucleiFindings(findings []finding.Finding, seen map[string]bool, stdo
 		if !pol.Check("GET", ep).Allowed {
 			continue
 		}
-		f := nucleiFinding(res, line)
-		if seen != nil {
-			if seen[f.Endpoint] {
-				continue
-			}
-			seen[f.Endpoint] = true
-		}
-		findings = append(findings, f)
+		findings = append(findings, nucleiFinding(res, line))
 	}
 	return findings
 }
@@ -173,7 +161,15 @@ func targetedNucleiArgs(base []string, target string, profiles map[string]techfp
 	if len(techs) == 0 {
 		return out
 	}
-	peers, err := k.ExcludePeerTags(techs)
+	// Trigger set is techs (confident); protected set is every tech with ANY
+	// evidence, so a weakly-detected peer is never excluded.
+	protected := p.Techs()
+	for t, c := range p.Confidence {
+		if c > 0 {
+			protected = append(protected, t)
+		}
+	}
+	peers, err := k.ExcludePeerTags(techs, protected)
 	if err != nil || len(peers) == 0 {
 		return out
 	}
@@ -190,11 +186,10 @@ func profileForTarget(target string, profiles map[string]techfp.TechProfile) (te
 		return p, true
 	}
 	if u, err := url.Parse(target); err == nil && u.Host != "" {
-		if p, ok := profiles[u.Host]; ok {
-			return p, true
-		}
-		if p, ok := profiles[u.Hostname()]; ok {
-			return p, true
+		for key, p := range profiles {
+			if strings.EqualFold(key, u.Host) || strings.EqualFold(key, u.Hostname()) || strings.EqualFold(key, target) {
+				return p, true
+			}
 		}
 	}
 	return techfp.TechProfile{}, false
