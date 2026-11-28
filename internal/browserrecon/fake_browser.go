@@ -12,6 +12,11 @@ type FakePage struct {
 	LinkList   []string
 	ScriptList []ScriptBody
 	Sess       Session
+
+	// Login-form support (FormPage).
+	Form         []FormField
+	LoginSession Session         // returned by SubmitForm
+	Submitted    *FormSubmission // if non-nil, receives the submission
 }
 
 func (p FakePage) InterceptedRequests() []Request { return p.Requests }
@@ -25,6 +30,7 @@ type FakeBrowser struct {
 
 	mu       sync.Mutex
 	Rendered []string // URLs passed to Render, in call order (including misses)
+	Injected Session  // last Session passed to SetSession
 }
 
 // NewFakeBrowser builds a FakeBrowser serving the given pages.
@@ -44,3 +50,23 @@ func (f *FakeBrowser) Render(_ context.Context, url string) (Page, error) {
 }
 
 func (f *FakeBrowser) Close() error { return nil }
+
+// FormFields, SubmitForm make FakePage a FormPage. Form describes the page's
+// inputs; a submit returns LoginSession and, when Submitted is non-nil,
+// records the submission there.
+func (p FakePage) FormFields() []FormField { return p.Form }
+
+func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (Session, error) {
+	if p.Submitted != nil {
+		*p.Submitted = sub
+	}
+	return p.LoginSession, nil
+}
+
+// SetSession makes FakeBrowser a SessionInjector; the value is kept in Injected.
+func (f *FakeBrowser) SetSession(s Session) error {
+	f.mu.Lock()
+	f.Injected = s
+	f.mu.Unlock()
+	return nil
+}

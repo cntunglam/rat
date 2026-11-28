@@ -30,6 +30,10 @@ type Engagement struct {
 	RefuseOnProduction bool           `yaml:"refuse_on_production"`
 	OutputDir          string         `yaml:"output_dir"`
 
+	// BrowserLogin optionally drives a login form in the recon browser to
+	// capture an authenticated session. Credentials are never logged.
+	BrowserLogin LoginSpec `yaml:"browser_login,omitempty"`
+
 	// Network reconnaissance options (Task 6). EnableCT additionally queries
 	// certificate transparency for subdomains; FullPortScan sweeps all TCP
 	// ports instead of the top-1000 set; UDPScan adds a (privileged) UDP scan.
@@ -65,6 +69,17 @@ const DefaultMaxLoopbacks = 3
 type Scope struct {
 	InScope    []string `yaml:"in_scope"`
 	OutOfScope []string `yaml:"out_of_scope"`
+}
+
+// LoginSpec describes a browser login form. The selector fields are optional;
+// when empty the form fields are located heuristically.
+type LoginSpec struct {
+	URL         string `yaml:"url"`
+	Username    string `yaml:"username"`
+	Password    string `yaml:"password"`
+	UserField   string `yaml:"user_field,omitempty"`
+	PassField   string `yaml:"pass_field,omitempty"`
+	SubmitField string `yaml:"submit_field,omitempty"`
 }
 
 // Account is a test identity used during the engagement.
