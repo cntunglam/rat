@@ -40,6 +40,8 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "test_crlf", Description: "Test a URL query parameter for CRLF injection / HTTP response splitting (non-destructive, GET-only).",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
+		{Name: "test_nosqli", Description: "Test a URL query parameter for NoSQL (operator) injection (non-destructive, GET-only; the parameter is sent as a Mongo-style $ne operator object).",
+			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "scan_frontend_secrets", Description: "Classify frontend secret candidates found during recon; records clearly-sensitive exposed secrets and returns the ambiguous ones for your triage.",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "run_nuclei", Description: "Run the nuclei scanner against in-scope targets for known CVEs and misconfigurations (non-destructive).",
@@ -51,7 +53,7 @@ func toolDefs() []llm.ToolDef {
 		{Name: "scan_ports", Description: "Scan the in-scope resolved IPs for exposed sensitive services (non-destructive).",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "record_finding", Description: "Record a verified finding. Evidence captured by earlier tool calls for the same endpoint is attached automatically.",
-			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, dom-xss, ssti, open-redirect, crlf, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication, subdomain-takeover, exposed-service."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
+			Schema: obj(`{"type":"object","properties":{"title":{"type":"string"},"class":{"type":"string","description":"Vulnerability class; use one of: broken-access-control, sql-injection, reflected-xss, dom-xss, ssti, open-redirect, crlf, nosql-injection, exposed-secret, exposed-secret-source, cve, misconfig, missing-authentication, subdomain-takeover, exposed-service."},"severity":{"type":"string"},"endpoint":{"type":"string"},"consequence":{"type":"string"},"remediation":{"type":"string"}},"required":["title","class","severity","endpoint","consequence","remediation"]}`)},
 	}
 }
 
@@ -109,7 +111,7 @@ var (
 	}
 	executeTools = map[string]bool{
 		"http_request": true, "compare_access": true, "test_unauthenticated_access": true,
-		"test_sqli": true, "test_reflected_xss": true, "test_ssti": true, "test_open_redirect": true, "test_crlf": true, "record_finding": true,
+		"test_sqli": true, "test_reflected_xss": true, "test_ssti": true, "test_open_redirect": true, "test_crlf": true, "test_nosqli": true, "record_finding": true,
 	}
 )
 
@@ -360,7 +362,7 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 	switch tc.Name {
 	case "http_request":
 		return p.URL, tc.Name + " " + safeMethod(p.Method) + " " + llm.RedactURL(p.URL), ""
-	case "test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf":
+	case "test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli":
 		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
 	case "run_dom_xss":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
@@ -564,6 +566,28 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return "", err
 		}
 		// CheckCRLF returns a value Finding; a zero Class means no hit.
+		if f.Class == "" {
+			return a.checkResult(nil, nil)
+		}
+		return a.checkResult(&f, nil)
+	case "test_nosqli":
+		var args struct {
+			URL   string `json:"url"`
+			Param string `json:"param"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// The class is tool-derived ("nosql-injection"), never from model args, so
+		// the model cannot steer the gate or the recorded class.
+		if ref := a.executeGate("nosql-injection", args.URL, args.Param); ref != "" {
+			return ref, nil
+		}
+		f, err := checks.CheckNoSQLi(ctx, a.eng, args.URL, args.Param)
+		if err != nil {
+			return "", err
+		}
+		// CheckNoSQLi returns a value Finding; a zero Class means no hit.
 		if f.Class == "" {
 			return a.checkResult(nil, nil)
 		}

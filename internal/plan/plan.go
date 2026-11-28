@@ -59,7 +59,13 @@ var readClasses = map[string]bool{
 	// split it into a real response header; it is non-destructive and GET-only, so
 	// a crlf proposal is accepted by `approve --all-safe` and the default-safe
 	// model gate.
-	"crlf":                   true,
+	"crlf": true,
+	// "nosql-injection": the NoSQL operator-injection active check rewrites a query
+	// parameter into a Mongo-style operator object (param[$ne]=orig) and only READS
+	// whether the response stably changes (a bypassed filter); it is non-destructive
+	// and GET-only, so a nosql-injection proposal is accepted by `approve --all-safe`
+	// and the default-safe model gate.
+	"nosql-injection":        true,
 	"missing-authentication": true,
 	"exposed-secret":         true,
 	"exposed-service":        true,
@@ -126,6 +132,8 @@ func CanonClass(s string) string {
 		return "open-redirect"
 	case "crlf", "crlf-injection", "http-response-splitting", "response-splitting":
 		return "crlf"
+	case "nosqli", "nosql", "nosql-injection", "no-sql-injection", "mongodb-injection":
+		return "nosql-injection"
 	default:
 		return n
 	}

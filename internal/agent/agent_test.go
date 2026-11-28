@@ -966,6 +966,32 @@ func firstInt(ss ...string) int {
 	return 0
 }
 
+// test_nosqli is hard-gated against an approved plan item. With no approved
+// nosql-injection item it is refused fail-closed: NO probe is sent and NO
+// candidate/finding is recorded. The class is tool-derived ("nosql-injection"),
+// never a model argument.
+func TestRunNoSQLi_RefusedWithoutApproval(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	// Execute phase with an EMPTY approved plan: nothing authorises a nosqli check.
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: nil})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_nosqli", map[string]string{"url": srv.URL + "/users?id=1", "param": "id"}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Equal(t, 0, hits, "no probe may be sent on a refusal")
+	assert.Empty(t, ag.candidates, "no candidate may be recorded without an approved item")
+	assert.Empty(t, store.List(), "no finding may be recorded without an approved item")
+}
+
 // test_open_redirect is hard-gated against an approved plan item. With no
 // approved open-redirect item it is refused fail-closed: NO probe is sent and NO
 // candidate/finding is recorded. The class is tool-derived ("open-redirect"),
