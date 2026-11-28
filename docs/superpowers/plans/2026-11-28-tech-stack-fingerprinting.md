@@ -22,7 +22,7 @@
 
 ## Review Focus
 
-- **Narrowing drops the baseline on a partial profile** (nginx known, backend unknown) → coverage regression. → Task 5 test (`TestTargetedArgs_AlwaysIncludesBaseline`).
+- **Narrowing excludes a stack that wasn't confidently ruled out** (detected tech, or an ungrouped tech, gets excluded) → coverage regression. → Task 5 test (`TestTargetedArgs_NeverExcludesDetectedOrUngrouped`).
 - **A low-confidence/empty fingerprint still narrows** → a real vuln class skipped. → Task 5 test (`TestTargetedArgs_LowConfidenceDoesNotNarrow`).
 - **A stack-check finding lands `Unverified=true`** (not native-verified) → credibility regression. → Task 6 test (`TestStackCheck_FindingIsNativeVerified`).
 - **A raw secret value is written to `history.db`** → NDA leak into a durable store. → Task 8 test (`TestHistory_MasksSecretValues`).
@@ -126,22 +126,26 @@ func TestMergeDetected_AddsTechsAndRaisesConfidence(t *testing.T)
 
 ---
 
-## Task 5: Consumer 1 — additive tech-tag targeting in `RunNuclei`
+## Task 5: Consumer 1 — exclude-peers nuclei targeting in `RunNuclei`
 
-**Files:** Modify `internal/checks/nuclei.go`, `internal/checks/nuclei_test.go`; update the `run_nuclei` caller in `internal/agent/tools.go` to pass the profile (threaded in Task 7 — here accept a nil-safe param).
+**Files:** Modify `internal/checks/nuclei.go`, `internal/checks/nuclei_test.go`; add exclusive-group data+query to `internal/kb` (`seed.sql`, `kb.go`, `kb_test.go`); update the `run_nuclei` caller in `internal/agent/tools.go` to pass the profile (threaded in Task 7 — here accept a nil-safe param).
+
+**REVISED (operator decision):** nuclei's `-tags` is an INCLUDE filter and its default run already runs every template, so additive `-tags` is redundant and delivers no workload reduction. Instead narrow via **`-exclude-tags`**, excluding only the mutually-exclusive peers of a confidently-detected tech. Single nuclei run (no redundant follow-up). Coverage-safe + fail-open.
 
 **Interfaces:**
-- `RunNuclei` gains a final param `profiles map[string]techfp.TechProfile` (nil-safe). Behavior: the **baseline args are unchanged** (the current untargeted template set still runs); when a target's profile has adequate-confidence techs, their `kb.NucleiTags` are **added** via `-tags` (additive) — never a `-templates` restriction that removes the baseline. A nil/empty/low-confidence profile ⇒ exactly today's untargeted run (fail open). Accepts a `*kb.KB` (nil-safe) for the tag lookup, or takes pre-resolved tags — builder's choice, but the targeting must be additive and fail-open.
-- Factor the arg construction into `func targetedNucleiArgs(base []string, target string, profiles map[string]techfp.TechProfile, k *kb.KB) []string` so it is unit-testable without exec.
+- `kb`: add a mutually-exclusive-group mapping (seed table e.g. `tech_exclusive_groups(tech, group_name)`; starter groups `cms` = wordpress/drupal/joomla/magento, `backend` = php/java/dotnet/ruby/python/nodejs/go). `func (k *KB) ExcludePeerTags(detected []string) ([]string, error)` — returns the nuclei tags of group-peers of the detected techs that are themselves NOT in `detected` (i.e. the stacks confidently ruled out). Nil-safe.
+- `RunNuclei` gains a final nil-safe param `profiles map[string]techfp.TechProfile` and a nil-safe `*kb.KB`. Behavior: for each target, gather its **adequate-confidence** detected techs; compute `ExcludePeerTags`; run nuclei ONCE with the existing baseline args **plus** `-exclude-tags <baseline excludes>,<peer tags>`. The detected stack's own tags and all agnostic templates are never excluded. nil/empty/low-confidence profile, nil KB ⇒ exactly today's untargeted run (fail open). Single run per target.
+- Factor arg construction into `func targetedNucleiArgs(base []string, target string, profiles map[string]techfp.TechProfile, k *kb.KB) []string` — returns base (+`-target`) plus any `-exclude-tags` peer additions; unit-testable without exec.
 
 - [ ] **Step 1: Write failing tests**
 ```go
-func TestTargetedArgs_AddsTagsForDetectedTech(t *testing.T)  // profile{wordpress} → args contain "-tags" with "wordpress".
-func TestTargetedArgs_AlwaysIncludesBaseline(t *testing.T)    // the baseline exclude-tags / untargeted flags remain present regardless of profile.
-func TestTargetedArgs_LowConfidenceDoesNotNarrow(t *testing.T) // empty/low-confidence profile → no -tags narrowing added; equals the untargeted arg set.
-func TestRunNuclei_NilProfileUnchanged(t *testing.T)          // nil profiles → identical behavior to before this task (regression guard).
+func TestExcludePeerTags_RulesOutConfidentPeers(t *testing.T) // kb: detected ["wordpress"] → excludes drupal/joomla/magento tags, NOT wordpress; detected ["php"] → excludes java/dotnet/... not php.
+func TestTargetedArgs_ExcludesPeerStacksWhenConfident(t *testing.T) // profile{wordpress high-conf} → args contain "-exclude-tags" including drupal; NOT excluding wordpress or agnostic tags.
+func TestTargetedArgs_NeverExcludesDetectedOrUngrouped(t *testing.T) // a detected tech and a tech in no exclusive group are never in the exclude list (coverage safety).
+func TestTargetedArgs_LowConfidenceDoesNotNarrow(t *testing.T) // empty/low-confidence profile or nil kb → no extra -exclude-tags; equals the untargeted arg set (fail open).
+func TestRunNuclei_NilProfileUnchanged(t *testing.T)          // nil profiles → identical behavior to before this task (regression guard); single run.
 ```
-- [ ] **Step 2–5:** fail → implement → `go test ./internal/checks/` (keep existing nuclei tests green) → commit `feat: additive tech-tag targeting for nuclei (consumer 1)`.
+- [ ] **Step 2–5:** fail → implement → `go build ./... && go vet ./... && go test ./...` (keep existing nuclei/agent + kb tests green; kb seed-hash rebuild still passes) → commit `feat: exclude-peers nuclei targeting (consumer 1)`.
 
 ---
 
