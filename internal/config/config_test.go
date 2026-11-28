@@ -102,6 +102,19 @@ func TestValidate_ModelVerifierRequiresModel(t *testing.T) {
 	require.NoError(t, e.validate())
 }
 
+func TestConfig_AuditLogDefaultsTrue(t *testing.T) {
+	// A config that omits audit_log resolves to true (the audit log is on by
+	// default): a bool's zero value is false, so this proves the Load-time seed.
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.True(t, e.AuditLog, "an omitted audit_log key must resolve to true")
+
+	// An explicit audit_log: false overwrites the seeded default.
+	off, err := Load("testdata/audit_off.yaml")
+	require.NoError(t, err)
+	require.False(t, off.AuditLog, "audit_log: false must disable the audit log")
+}
+
 func TestLoad_MaxLoopbacksDefaultsTo3(t *testing.T) {
 	// A config that does not set max_loopbacks defaults to 3.
 	e, err := Load("testdata/valid.yaml")

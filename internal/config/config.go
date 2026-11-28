@@ -62,6 +62,13 @@ type Engagement struct {
 	AutoApproveSafe             bool           `yaml:"auto_approve_safe"`
 	MaxLoopbacks                int            `yaml:"max_loopbacks"`
 	AllowModelApprovedMutations bool           `yaml:"allow_model_approved_mutations"`
+
+	// AuditLog turns on the per-workspace SQLite audit log (<workspace>/audit.db).
+	// It DEFAULTS TO TRUE: Load seeds the field true before decoding so an omitted
+	// key stays on, while an explicit `audit_log: false` reverts to today's
+	// behavior (no audit.db). A bool's zero value is false, so the default cannot
+	// live in applyDefaults — it is seeded in Load before the YAML overwrites it.
+	AuditLog bool `yaml:"audit_log"`
 }
 
 // VerifierHuman and VerifierModel are the accepted values for Engagement.Verifier.
@@ -145,7 +152,10 @@ func Load(path string) (*Engagement, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
-	var e Engagement
+	// Seed the audit-log default (true) BEFORE decoding: a bool's zero value is
+	// false, so an omitted `audit_log` key must leave this pre-set true untouched,
+	// while an explicit `audit_log: false` overwrites it.
+	e := Engagement{AuditLog: true}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&e); err != nil {
