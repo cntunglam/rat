@@ -36,7 +36,7 @@ func resultsWS(t *testing.T, fs ...finding.Finding) *workspace.Workspace {
 	require.NoError(t, w.Save())
 	store := finding.NewStore()
 	for _, f := range fs {
-		store.Add(f)
+		store.Add(context.Background(), f)
 	}
 	require.NoError(t, w.SaveResults(store))
 	return w

@@ -96,7 +96,7 @@ func TestRun_StopsOnEmptyToolCalls(t *testing.T) {
 
 func TestRun_TerminatesOnRequestBudgetAndKeepsPartialFindings(t *testing.T) {
 	e := setup(t, 1) // compare_access needs 2 requests
-	e.store.Add(finding.Finding{Title: "partial"})
+	e.store.Add(context.Background(), finding.Finding{Title: "partial"})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{compareCall(e)}},
 		llm.Response{ToolCalls: []llm.ToolCall{recordCall(e)}}, // must never be reached

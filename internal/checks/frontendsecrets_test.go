@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -93,7 +94,7 @@ func TestFrontendSecretFindings_SameAssetSecretsGetDistinctEndpoints(t *testing.
 		assert.NotContains(t, f.Endpoint, aws)
 		assert.NotContains(t, f.Endpoint, stripe)
 		assert.True(t, strings.HasPrefix(f.Endpoint, "https://a/app.js#"))
-		st.Add(f)
+		st.Add(context.Background(), f)
 	}
 	assert.Len(t, st.List(), 2)
 }

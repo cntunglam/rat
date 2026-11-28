@@ -414,7 +414,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		// A hit is backed by a successful native check, so the finding is recorded
 		// native-verified (Unverified=false) — never a model-asserted GET.
-		id := a.recordStackFinding(check, args.Target, ev)
+		id := a.recordStackFinding(ctx, check, args.Target, ev)
 		return marshal(map[string]any{"recorded": id, "check_id": check.ID, "class": check.Class})
 	case "run_dom_xss":
 		var args struct {
@@ -446,7 +446,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		// A hit is backed by a native browser observation of the unique marker
 		// executing in a sink, so the finding is recorded native-verified
 		// (Unverified=false) — never a model-asserted claim.
-		id := a.recordDOMXSSFinding(args.Target, args.Param, ev)
+		id := a.recordDOMXSSFinding(ctx, args.Target, args.Param, ev)
 		return marshal(map[string]any{"recorded": id, "class": domXSSClass})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
@@ -454,7 +454,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 			// Deterministic native classification: verified. The raw value
 			// stays in the store's local evidence only.
 			f.Unverified = false
-			a.store.Add(f)
+			a.store.Add(ctx, f)
 		}
 		type maskedCandidate struct {
 			Kind        string `json:"kind"`
@@ -476,13 +476,13 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return a.recordToolFindings(fs, skipped, true)
+		return a.recordToolFindings(ctx, fs, skipped, true)
 	case "scan_source_secrets":
 		fs, skipped, err := checks.ScanSourceSecrets(ctx, a.runner, a.sourceRepoPath)
 		if err != nil {
 			return "", err
 		}
-		return a.recordToolFindings(fs, skipped, false)
+		return a.recordToolFindings(ctx, fs, skipped, false)
 	case "enumerate_dns":
 		return a.enumerateDNS(ctx)
 	case "scan_ports":
@@ -501,7 +501,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		// endpoint- and class-matched native check backs it. Otherwise it is
 		// kept but flagged unverified so it is never presented as proven.
 		f.Unverified = !native
-		id := a.store.Add(f)
+		id := a.store.Add(ctx, f)
 		return marshal(map[string]string{"recorded": id})
 	case "propose_action":
 		var args struct {
@@ -536,7 +536,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 // registry entry (never from model args) and the raw probe evidence is attached.
 // The endpoint is the exact URL the probe hit (from the evidence) so the finding
 // points at the actually-exposed resource.
-func (a *Agent) recordStackFinding(check checks.StackCheck, target string, ev finding.Evidence) string {
+func (a *Agent) recordStackFinding(ctx context.Context, check checks.StackCheck, target string, ev finding.Evidence) string {
 	endpoint := target
 	if ev.Request.URL != "" {
 		endpoint = ev.Request.URL
@@ -553,14 +553,14 @@ func (a *Agent) recordStackFinding(check checks.StackCheck, target string, ev fi
 		Unverified:  false, // backed by a successful native check
 		Active:      true,  // produced by executing an approved plan item
 	}
-	return a.store.Add(f)
+	return a.store.Add(ctx, f)
 }
 
 // recordDOMXSSFinding stores a confirmed DOM-XSS detection as a native-verified
 // (Unverified=false), active finding. The class is the tool-derived constant and
 // the browser-captured observation (the injected PoC URL plus the marker and the
 // sink) is attached as raw evidence. The endpoint is the approved target.
-func (a *Agent) recordDOMXSSFinding(target, param string, ev finding.Evidence) string {
+func (a *Agent) recordDOMXSSFinding(ctx context.Context, target, param string, ev finding.Evidence) string {
 	f := finding.Finding{
 		Title:    "DOM-based XSS",
 		Class:    domXSSClass,
@@ -575,7 +575,7 @@ func (a *Agent) recordDOMXSSFinding(target, param string, ev finding.Evidence) s
 		Unverified: false, // backed by a native browser observation of execution
 		Active:     true,  // produced by executing an approved plan item
 	}
-	return a.store.Add(f)
+	return a.store.Add(ctx, f)
 }
 
 // stackFindingMeta returns human-readable title/consequence/remediation text for
@@ -614,7 +614,7 @@ func stackFindingMeta(check checks.StackCheck) (title, consequence, remediation 
 // native-verified and returns a compact summary for the provider. Only
 // title/severity/endpoint (and class when withClass) are sent; Evidence is
 // never included because it may hold a raw secret or fetched response data.
-func (a *Agent) recordToolFindings(fs []finding.Finding, skipped, withClass bool) (string, error) {
+func (a *Agent) recordToolFindings(ctx context.Context, fs []finding.Finding, skipped, withClass bool) (string, error) {
 	type item struct {
 		Title    string `json:"title"`
 		Severity string `json:"severity"`
@@ -624,7 +624,7 @@ func (a *Agent) recordToolFindings(fs []finding.Finding, skipped, withClass bool
 	items := make([]item, 0, len(fs))
 	for _, f := range fs {
 		f.Unverified = false
-		a.store.Add(f)
+		a.store.Add(ctx, f)
 		it := item{Title: f.Title, Severity: f.Severity, Endpoint: f.Endpoint}
 		if withClass {
 			it.Class = f.Class
@@ -727,7 +727,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 				// propagate so the loop reports the request-budget outcome. A
 				// policy block (or any other engine error) is non-fatal: skip it.
 				if errors.Is(err, httpengine.ErrBudget) {
-					if _, rerr := a.recordToolFindings(takeovers, false, true); rerr != nil {
+					if _, rerr := a.recordToolFindings(ctx, takeovers, false, true); rerr != nil {
 						return "", rerr
 					}
 					return "", err
@@ -749,7 +749,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 				f, err := netscan.CheckTakeover(ctx, a.eng, apex)
 				if err != nil {
 					if errors.Is(err, httpengine.ErrBudget) {
-						if _, rerr := a.recordToolFindings(takeovers, false, true); rerr != nil {
+						if _, rerr := a.recordToolFindings(ctx, takeovers, false, true); rerr != nil {
 							return "", rerr
 						}
 						return "", err
@@ -763,7 +763,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 	}
 
 	if len(takeovers) > 0 {
-		if _, err := a.recordToolFindings(takeovers, false, true); err != nil {
+		if _, err := a.recordToolFindings(ctx, takeovers, false, true); err != nil {
 			return "", err
 		}
 	}
@@ -784,7 +784,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 // scope-gated and cannot run without one).
 func (a *Agent) scanPorts(ctx context.Context) (string, error) {
 	if a.pol == nil {
-		return a.recordToolFindings(nil, true, true)
+		return a.recordToolFindings(ctx, nil, true, true)
 	}
 	// Scan the configured target hostnames AND any in-scope subdomains discovered
 	// by enumerate_dns (deduped). Each is still scope-gated at resolve time, so a
@@ -806,7 +806,7 @@ func (a *Agent) scanPorts(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return a.recordToolFindings(findings, skipped, true)
+	return a.recordToolFindings(ctx, findings, skipped, true)
 }
 
 func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {

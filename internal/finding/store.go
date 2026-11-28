@@ -1,10 +1,13 @@
 package finding
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"sync"
+
+	"github.com/lamcao/aipentest/internal/audit"
 )
 
 // Store is a concurrency-safe in-memory collection of findings.
@@ -13,6 +16,7 @@ type Store struct {
 	findings []Finding
 	byKey    map[string]string // dedupe key -> ID
 	maxID    int               // highest numeric ID issued or loaded
+	audit    audit.Sink        // optional; nil => no audit logging
 }
 
 // NewStore returns an empty Store.
@@ -20,23 +24,62 @@ func NewStore() *Store {
 	return &Store{byKey: map[string]string{}}
 }
 
+// SetAudit sets the audit sink that Add logs finding events to. A nil sink
+// disables logging; the call is nil-safe (a nil *audit.Log is itself a valid
+// no-op Sink).
+func (s *Store) SetAudit(sink audit.Sink) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audit = sink
+}
+
 // Add stores f and returns its ID. A finding identified by the same
 // Class+Endpoint as an existing one is not added again (the first, evidence-
 // bearing one wins); the existing ID is returned. Keying on class+endpoint
 // (not the title) collapses the same vulnerability re-reported with different
 // wording — a finding IS its (class, endpoint).
-func (s *Store) Add(f Finding) string {
+//
+// When an audit sink is set and the finding is actually added (not a dedupe
+// drop), Add emits one "finding" event under the span carried by ctx. A
+// deduped drop logs nothing.
+func (s *Store) Add(ctx context.Context, f Finding) string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	key := f.Class + "|" + f.Endpoint
 	if id, ok := s.byKey[key]; ok {
+		s.mu.Unlock()
 		return id
 	}
 	s.maxID++
 	f.ID = fmt.Sprintf("F-%03d", s.maxID)
 	s.findings = append(s.findings, f)
 	s.byKey[key] = f.ID
+	sink := s.audit
+	s.mu.Unlock()
+
+	if sink != nil {
+		s.logFinding(ctx, sink, f)
+	}
 	return f.ID
+}
+
+// logFinding emits one "finding" audit event. The raw endpoint goes only in
+// Target (audit.Log redacts it). It falls back to a fresh span with phase
+// "unknown" when ctx carries none, so the event is never dropped — the same
+// fallback the HTTP engine uses.
+func (s *Store) logFinding(ctx context.Context, sink audit.Sink, f Finding) {
+	sp, ok := audit.SpanFrom(ctx)
+	if !ok {
+		sp = audit.Span{ID: audit.NewSpanID(), Phase: "unknown"}
+	}
+	detail, _ := json.Marshal(struct {
+		Unverified bool `json:"unverified"`
+		Active     bool `json:"active"`
+	}{Unverified: f.Unverified, Active: f.Active})
+	sink.Log(audit.Event{
+		Phase: sp.Phase, Kind: "finding", SpanID: sp.ID, ParentID: sp.ParentID,
+		Target: f.Endpoint, Summary: f.Class + " " + f.Severity,
+		Detail: string(detail), Outcome: f.Class,
+	})
 }
 
 // List returns a copy of the findings in insertion order.

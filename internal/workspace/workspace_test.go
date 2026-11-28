@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -154,8 +155,8 @@ func TestSaveLoadResults_RoundTrips(t *testing.T) {
 	w, err := Create(t.TempDir(), "dig")
 	require.NoError(t, err)
 	s := finding.NewStore()
-	s.Add(finding.Finding{Title: "t", Class: "sqli", Endpoint: "GET /a", Active: true, Verification: "verified"})
-	s.Add(finding.Finding{Title: "u", Class: "xss", Endpoint: "GET /b", Unverified: true})
+	s.Add(context.Background(), finding.Finding{Title: "t", Class: "sqli", Endpoint: "GET /a", Active: true, Verification: "verified"})
+	s.Add(context.Background(), finding.Finding{Title: "u", Class: "xss", Endpoint: "GET /b", Unverified: true})
 	require.NoError(t, w.SaveResults(s))
 	got, err := w.LoadResults()
 	require.NoError(t, err)

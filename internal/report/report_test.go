@@ -1,6 +1,7 @@
 package report
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,7 @@ import (
 
 func sampleStore() *finding.Store {
 	s := finding.NewStore()
-	s.Add(finding.Finding{
+	s.Add(context.Background(), finding.Finding{
 		Title:       "Broken access control on orders",
 		Class:       "idor",
 		Severity:    "high",
@@ -72,12 +73,12 @@ func TestRender_TechnicalSectionHasEvidenceRequestResponse(t *testing.T) {
 
 func TestRender_MarksUnverifiedFindingsInBothTiers(t *testing.T) {
 	s := finding.NewStore()
-	s.Add(finding.Finding{
+	s.Add(context.Background(), finding.Finding{
 		ID: "x", Title: "Proven IDOR", Class: "idor", Severity: "high",
 		Endpoint: "/api/orders/2", Consequence: "Proven consequence.", Remediation: "Fix it.",
 		Evidence: []finding.Evidence{{Response: finding.CapturedResponse{Status: 200, Body: "data"}}},
 	})
-	s.Add(finding.Finding{
+	s.Add(context.Background(), finding.Finding{
 		ID: "y", Title: "Suspected secret leak", Class: "secret", Severity: "medium",
 		Endpoint: "/app.js", Consequence: "Possible consequence.", Remediation: "Rotate.",
 		Unverified: true,
@@ -119,10 +120,10 @@ func TestRender_WarnsOnOutOfScopeBlocks(t *testing.T) {
 
 func lifecycleStore() *finding.Store {
 	s := finding.NewStore()
-	s.Add(finding.Finding{Title: "Passive header leak", Class: "headers", Severity: "low", Endpoint: "/a", Consequence: "c1", Remediation: "r1"})
-	s.Add(finding.Finding{Title: "Verified SQLi", Class: "sqli", Severity: "high", Endpoint: "/b", Consequence: "c2", Remediation: "r2", Active: true, Verification: "verified"})
-	s.Add(finding.Finding{Title: "Rejected XSS", Class: "xss", Severity: "medium", Endpoint: "/c", Consequence: "c3", Remediation: "r3", Active: true, Verification: "rejected"})
-	s.Add(finding.Finding{Title: "Flaky IDOR", Class: "idor", Severity: "high", Endpoint: "/d", Consequence: "c4", Remediation: "r4", Active: true, Verification: "needs_rerun"})
+	s.Add(context.Background(), finding.Finding{Title: "Passive header leak", Class: "headers", Severity: "low", Endpoint: "/a", Consequence: "c1", Remediation: "r1"})
+	s.Add(context.Background(), finding.Finding{Title: "Verified SQLi", Class: "sqli", Severity: "high", Endpoint: "/b", Consequence: "c2", Remediation: "r2", Active: true, Verification: "verified"})
+	s.Add(context.Background(), finding.Finding{Title: "Rejected XSS", Class: "xss", Severity: "medium", Endpoint: "/c", Consequence: "c3", Remediation: "r3", Active: true, Verification: "rejected"})
+	s.Add(context.Background(), finding.Finding{Title: "Flaky IDOR", Class: "idor", Severity: "high", Endpoint: "/d", Consequence: "c4", Remediation: "r4", Active: true, Verification: "needs_rerun"})
 	return s
 }
 
@@ -162,7 +163,7 @@ func TestRender_ZeroFindingsAdmonition(t *testing.T) {
 
 func TestRender_NativeUnverifiedActiveIsNeverProven(t *testing.T) {
 	s := finding.NewStore()
-	s.Add(finding.Finding{Title: "Guessed IDOR", Class: "bola", Severity: "high", Endpoint: "/g",
+	s.Add(context.Background(), finding.Finding{Title: "Guessed IDOR", Class: "bola", Severity: "high", Endpoint: "/g",
 		Consequence: "c", Remediation: "r", Active: true, Unverified: true, Verification: "verified"})
 	dir := t.TempDir()
 	require.NoError(t, Render(s, RunStats{}, dir))

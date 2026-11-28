@@ -201,7 +201,7 @@ func TestRunNuclei_SameClassSameURLDistinctTemplatesStayDistinct(t *testing.T) {
 	assert.NotEqual(t, fs[0].Endpoint, fs[1].Endpoint)
 	st := finding.NewStore()
 	for _, f := range fs {
-		st.Add(f)
+		st.Add(context.Background(), f)
 	}
 	assert.Len(t, st.List(), 2)
 }
