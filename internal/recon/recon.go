@@ -396,3 +396,12 @@ func specPaths(file string) ([]string, error) {
 	sort.Strings(out)
 	return out, nil
 }
+
+// HarvestScript extracts endpoint literals and secret candidates from a
+// JavaScript body using the same patterns as Discover. src is recorded as the
+// secrets' SourceURL.
+func HarvestScript(body, src string) (endpoints []string, secrets []SecretCandidate) {
+	c := &collector{endpoints: map[string]bool{}, secrets: map[string]bool{}}
+	c.harvestJS(body, src)
+	return c.out.Endpoints, c.out.FrontendSecrets
+}
