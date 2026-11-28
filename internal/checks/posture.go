@@ -27,6 +27,7 @@ type PostureCheck struct {
 // PostureRegistry holds the built-in posture checks, keyed by CheckID.
 var PostureRegistry = map[string]PostureCheck{
 	"security-headers": {ID: "security-headers", Run: runSecurityHeaders},
+	"cookie-security":  {ID: "cookie-security", Run: runCookieSecurity},
 }
 
 // PostureCheckIDs returns the registered posture CheckIDs sorted, so proposal
@@ -169,6 +170,153 @@ func gradeSecurityHeaders(target string, ev finding.Evidence) []finding.Finding 
 			Evidence:    []finding.Evidence{ev},
 			Unverified:  false,
 		})
+	}
+	return out
+}
+
+// sessionCookieNames are the (lower-case) cookie names treated as session
+// credentials; other cookies (analytics, preferences) are not graded.
+var sessionCookieNames = map[string]bool{
+	"session": true, "sess": true, "sid": true, "sessionid": true, "jwt": true,
+	"token": true, "auth": true, "connect.sid": true, "phpsessid": true,
+	"jsessionid": true, "asp.net_sessionid": true,
+}
+
+// setCookie is one parsed Set-Cookie value reduced to what the check grades.
+type setCookie struct {
+	name                       string
+	httpOnly, secure, sameSite bool
+}
+
+// parseSetCookie isolates each cookie in a Set-Cookie header value and reads
+// its flags. The engine flattens repeated headers by joining them with ", ",
+// so the value is split on commas and a piece starts a new cookie only when
+// its first attribute is name=value; a piece such as the tail of an Expires
+// date ("21 Oct 2035 07:28:00 GMT") has no "=" there and continues the
+// previous cookie.
+func parseSetCookie(v string) []setCookie {
+	var out []setCookie
+	for _, piece := range strings.Split(v, ",") {
+		attrs := strings.Split(piece, ";")
+		first := strings.TrimSpace(attrs[0])
+		if eq := strings.Index(first, "="); eq > 0 {
+			out = append(out, setCookie{name: strings.TrimSpace(first[:eq])})
+			attrs = attrs[1:]
+		} else if len(out) == 0 {
+			continue
+		}
+		c := &out[len(out)-1]
+		for _, a := range attrs {
+			k := strings.ToLower(strings.TrimSpace(a))
+			if i := strings.Index(k, "="); i >= 0 {
+				name, val := strings.TrimSpace(k[:i]), strings.TrimSpace(k[i+1:])
+				if name == "samesite" && val != "" {
+					c.sameSite = true
+				}
+				continue
+			}
+			switch k {
+			case "httponly":
+				c.httpOnly = true
+			case "secure":
+				c.secure = true
+			}
+		}
+	}
+	return out
+}
+
+type cookieGap struct {
+	severity, title, consequence, remediation string
+}
+
+var cookieGaps = map[string]cookieGap{
+	"cookie-no-httponly": {"high",
+		"Session cookie missing HttpOnly flag",
+		"JavaScript running on the page can read this session cookie, so any XSS flaw lets an attacker steal the session and hijack the account.",
+		"Set the HttpOnly attribute on the session cookie."},
+	"cookie-no-secure": {"high",
+		"Session cookie missing Secure flag",
+		"The session cookie may be sent over plain HTTP, where a network attacker can capture it and hijack the session.",
+		"Set the Secure attribute on the session cookie so it is only sent over HTTPS."},
+	"cookie-no-samesite": {"medium",
+		"Session cookie missing SameSite attribute",
+		"Without SameSite the browser attaches the session cookie to cross-site requests, which enables cross-site request forgery.",
+		"Set SameSite=Lax (or Strict) on the session cookie."},
+}
+
+// runCookieSecurity grades session-cookie flags on the anonymous root
+// response and, when accountID is set, on an authenticated one (cookies set
+// after login are the ones that matter). Non-2xx / auth-failed probes are N/A.
+func runCookieSecurity(_ context.Context, eng *httpengine.Engine, target, accountID string) ([]finding.Finding, error) {
+	req := httpengine.Request{Method: "GET", URL: rootURL(target)}
+	probes := []func() (finding.Evidence, error){
+		func() (finding.Evidence, error) { return eng.DoAnonymous(req) },
+	}
+	if accountID != "" {
+		probes = append(probes, func() (finding.Evidence, error) { return eng.Do(accountID, req) })
+	}
+	var out []finding.Finding
+	seen := map[string]bool{}
+	for _, probe := range probes {
+		ev, err := probe()
+		if err != nil {
+			if errors.Is(err, httpengine.ErrAuthFailed) {
+				continue
+			}
+			return out, err
+		}
+		if ev.Response.Status < 200 || ev.Response.Status > 299 {
+			continue
+		}
+		for _, f := range gradeCookies(target, ev) {
+			// Mirror the store's Class|Endpoint dedupe: the same cookie seen by
+			// both probes is one finding (first-wins).
+			if k := f.Class + "|" + f.Endpoint; !seen[k] {
+				seen[k] = true
+				out = append(out, f)
+			}
+		}
+	}
+	return out, nil
+}
+
+// gradeCookies emits a finding per missing flag on each session cookie in ev.
+// Endpoint embeds the cookie name so per-cookie findings of one class do not
+// collapse on the store's Class|Endpoint dedupe key.
+func gradeCookies(target string, ev finding.Evidence) []finding.Finding {
+	v, ok := headerValue(ev.Response.Headers, "Set-Cookie")
+	if !ok {
+		return nil
+	}
+	var out []finding.Finding
+	for _, c := range parseSetCookie(v) {
+		if !sessionCookieNames[strings.ToLower(c.name)] {
+			continue
+		}
+		var classes []string
+		if !c.httpOnly {
+			classes = append(classes, "cookie-no-httponly")
+		}
+		if isHTTPS(target) && !c.secure {
+			classes = append(classes, "cookie-no-secure")
+		}
+		if !c.sameSite {
+			classes = append(classes, "cookie-no-samesite")
+		}
+		for _, class := range classes {
+			m := cookieGaps[class]
+			out = append(out, finding.Finding{
+				Title:       m.title + " (" + c.name + ")",
+				Class:       class,
+				Severity:    m.severity,
+				Endpoint:    rootURL(target) + " (cookie: " + c.name + ")",
+				Consequence: m.consequence,
+				Remediation: m.remediation,
+				Evidence:    []finding.Evidence{ev},
+				Unverified:  false,
+			})
+		}
 	}
 	return out
 }

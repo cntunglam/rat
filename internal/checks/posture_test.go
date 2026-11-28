@@ -127,3 +127,141 @@ func TestSecurityHeaders_Non2xxIsNA(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, fs)
 }
+
+// --- cookie-security ---
+
+func cookieHandler(cookies ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		for _, c := range cookies {
+			w.Header().Add("Set-Cookie", c)
+		}
+		w.WriteHeader(200)
+	}
+}
+
+func runCookies(t *testing.T, h http.HandlerFunc, acct string) ([]finding.Finding, string) {
+	t.Helper()
+	eng, base := engineFor(t, h)
+	fs, err := PostureRegistry["cookie-security"].Run(context.Background(), eng, base, acct)
+	require.NoError(t, err)
+	return fs, base
+}
+
+func TestCookieSecurity_FlagsMissingOnSessionCookie(t *testing.T) {
+	fs, base := runCookies(t, cookieHandler("sid=x"), "")
+	got := classesOf(fs)
+	require.Len(t, fs, 2)
+	hf, ok := got["cookie-no-httponly"]
+	require.True(t, ok)
+	assert.Equal(t, "high", hf.Severity)
+	assert.Equal(t, base+" (cookie: sid)", hf.Endpoint)
+	assert.False(t, hf.Unverified)
+	assert.False(t, hf.Active)
+	assert.NotEmpty(t, hf.Evidence)
+	assert.NotEmpty(t, hf.Title)
+	assert.NotEmpty(t, hf.Consequence)
+	assert.NotEmpty(t, hf.Remediation)
+	sf, ok := got["cookie-no-samesite"]
+	require.True(t, ok)
+	assert.Equal(t, "medium", sf.Severity)
+	assert.Contains(t, sf.Endpoint, "(cookie: sid)")
+	_, sec := got["cookie-no-secure"]
+	assert.False(t, sec, "http target: no Secure finding")
+}
+
+func TestCookieSecurity_FullyFlaggedCookieClean(t *testing.T) {
+	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"Set-Cookie": "sid=x; Path=/; HttpOnly; Secure; SameSite=Lax"}}}
+	assert.Empty(t, gradeCookies("https://a.test", ev))
+}
+
+func TestCookieSecurity_NoSecureOverHTTPS(t *testing.T) {
+	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"set-cookie": "sid=x; HttpOnly; SameSite=Lax"}}}
+	fs := gradeCookies("https://a.test", ev)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cookie-no-secure", fs[0].Class)
+	assert.Equal(t, "high", fs[0].Severity)
+}
+
+func TestCookieSecurity_NonSessionCookieIgnored(t *testing.T) {
+	fs, _ := runCookies(t, cookieHandler("_ga=x"), "")
+	assert.Empty(t, fs)
+}
+
+func TestCookieSecurity_TwoCookiesBothReported(t *testing.T) {
+	fs, _ := runCookies(t, cookieHandler("sid=x; SameSite=Lax", "token=y; SameSite=Lax"), "")
+	n := 0
+	eps := map[string]bool{}
+	for _, f := range fs {
+		if f.Class == "cookie-no-httponly" {
+			n++
+			eps[f.Endpoint] = true
+		}
+	}
+	assert.Equal(t, 2, n)
+	assert.Len(t, eps, 2)
+}
+
+func TestParseSetCookie_FlattenedWithExpires(t *testing.T) {
+	cs := parseSetCookie("sid=a; Expires=Wed, 21 Oct 2035 07:28:00 GMT; HttpOnly, token=b; Secure; SameSite=None")
+	require.Len(t, cs, 2)
+	assert.Equal(t, "sid", cs[0].name)
+	assert.True(t, cs[0].httpOnly)
+	assert.False(t, cs[0].secure)
+	assert.False(t, cs[0].sameSite)
+	assert.Equal(t, "token", cs[1].name)
+	assert.True(t, cs[1].secure)
+	assert.True(t, cs[1].sameSite)
+	assert.False(t, cs[1].httpOnly)
+}
+
+func TestCookieSecurity_ParsesFlattenedMultiCookie(t *testing.T) {
+	// The engine joins repeated Set-Cookie headers into one ", "-joined value.
+	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"Set-Cookie": "sid=a; HttpOnly; SameSite=Lax, jwt=b; Path=/; SameSite=Lax"}}}
+	fs := gradeCookies("http://a.test", ev)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cookie-no-httponly", fs[0].Class)
+	assert.Equal(t, "http://a.test (cookie: jwt)", fs[0].Endpoint)
+}
+
+func TestCookieSecurity_SecureNAOverHTTP(t *testing.T) {
+	fs, _ := runCookies(t, cookieHandler("sid=x; HttpOnly; SameSite=Lax"), "")
+	assert.Empty(t, fs)
+}
+
+func TestCookieSecurity_AuthProbeGradesPostLoginCookie(t *testing.T) {
+	h := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.Header().Add("Set-Cookie", "sessionid=zzz")
+		}
+		w.WriteHeader(200)
+	}
+	fs, _ := runCookies(t, h, "alice")
+	assert.Contains(t, classesOf(fs), "cookie-no-httponly")
+	fs, _ = runCookies(t, h, "")
+	assert.Empty(t, fs)
+}
+
+func TestCookieSecurity_NoAccountSkipsAuthProbe(t *testing.T) {
+	var authed int
+	h := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			authed++
+		}
+		w.WriteHeader(200)
+	}
+	fs, _ := runCookies(t, h, "")
+	assert.Empty(t, fs)
+	assert.Zero(t, authed)
+}
+
+func TestCookieSecurity_Non2xxNoFindings(t *testing.T) {
+	h := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "sid=x")
+		w.WriteHeader(500)
+	}
+	fs, _ := runCookies(t, h, "")
+	assert.Empty(t, fs)
+}
