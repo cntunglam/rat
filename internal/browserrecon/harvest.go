@@ -9,7 +9,8 @@ import (
 	"github.com/lamcao/aipentest/internal/recon"
 )
 
-// maxHarvestPages bounds how many pages one Harvest call will render.
+// maxHarvestPages is a safety bound only; when reached, remaining queued pages
+// are silently dropped (no error or marker is returned). It bounds how many pages one Harvest call will render.
 const maxHarvestPages = 50
 
 type harvestItem struct {
@@ -88,6 +89,9 @@ func Harvest(ctx context.Context, b Browser, startURLs []string, pol *policy.Eng
 				continue
 			}
 			abs.Fragment = ""
+			if !recon.IsStaticAsset(abs) {
+				addEP(abs.Path + querySuffix(abs))
+			}
 			next := abs.String()
 			if seen[next] {
 				continue

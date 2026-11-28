@@ -30,7 +30,7 @@ func TestHarvest_SurfacesRuntimeXHREndpoints(t *testing.T) {
 
 func TestHarvest_FollowsSameOriginLinksBounded(t *testing.T) {
 	b := NewFakeBrowser(map[string]FakePage{
-		"https://app.example.com/": {LinkList: []string{"https://app.example.com/a", "https://evil.example.com/z", "https://app.example.com/logout"}},
+		"https://app.example.com/": {LinkList: []string{"https://app.example.com/a", "https://evil.example.com/z", "https://app.example.com/logout", "https://app.example.com/search?q=1#frag", "https://app.example.com/app.css"}},
 		"https://app.example.com/a": {LinkList: []string{"https://app.example.com/b"},
 			Requests: []Request{{Method: "GET", URL: "https://app.example.com/api/a", ResourceType: "XHR"}}},
 		"https://app.example.com/b": {Requests: []Request{{Method: "GET", URL: "https://app.example.com/api/b", ResourceType: "XHR"}}},
@@ -39,7 +39,13 @@ func TestHarvest_FollowsSameOriginLinksBounded(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, s.Endpoints, "/api/a")
 	require.NotContains(t, s.Endpoints, "/api/b")
-	require.Equal(t, []string{"https://app.example.com/", "https://app.example.com/a"}, b.Rendered)
+	require.Contains(t, s.Endpoints, "/a")
+	require.Contains(t, s.Endpoints, "/search?q=1")
+	require.NotContains(t, s.Endpoints, "/b")
+	require.NotContains(t, s.Endpoints, "/logout")
+	require.NotContains(t, s.Endpoints, "/z")
+	require.NotContains(t, s.Endpoints, "/app.css")
+	require.NotContains(t, b.Rendered, "https://app.example.com/b")
 }
 
 func TestHarvest_HarvestsScriptSecrets(t *testing.T) {

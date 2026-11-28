@@ -275,7 +275,8 @@ var staticAssetExts = map[string]bool{
 	".woff": true, ".woff2": true, ".ttf": true, ".eot": true,
 }
 
-func isStaticAsset(u *url.URL) bool {
+// IsStaticAsset reports whether u points at a non-testable static asset.
+func IsStaticAsset(u *url.URL) bool {
 	return staticAssetExts[strings.ToLower(path.Ext(u.Path))]
 }
 
@@ -342,7 +343,7 @@ crawl:
 			// the query string so param-based checks can target it; skip static
 			// assets, and let c.endpoint dedup. Cross-origin links are left to the
 			// engine's scope enforcement and are not recorded as endpoints.
-			if abs.Host == base.Host && !isStaticAsset(abs) {
+			if abs.Host == base.Host && !IsStaticAsset(abs) {
 				ep := abs.Path
 				if abs.RawQuery != "" {
 					ep += "?" + abs.RawQuery
