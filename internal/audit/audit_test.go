@@ -1,0 +1,136 @@
+package audit
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func openTemp(t *testing.T) (*Log, string) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "audit.db")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l, p
+}
+
+func TestLog_RoundTripEvent(t *testing.T) {
+	l, p := openTemp(t)
+	want := Event{Phase: "recon", Kind: "http", SpanID: "s1", ParentID: "p1", Target: "https://a.example/x", Summary: "GET 200", Detail: "d", Outcome: "ok"}
+	l.Log(want)
+	l.Close()
+	got, err := Query(p, Filter{})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %v err %v", got, err)
+	}
+	if got[0] != want {
+		t.Fatalf("got %+v want %+v", got[0], want)
+	}
+}
+
+func TestLog_NilSinkIsNoOp(t *testing.T) {
+	var l *Log
+	l.Log(Event{Summary: "x"})
+	var s Sink = l
+	s.Log(Event{Summary: "y"})
+}
+
+func TestLog_RedactsSecrets(t *testing.T) {
+	l, p := openTemp(t)
+	l.Log(Event{Phase: "p", Kind: "http", SpanID: "s", Target: "https://a.example/x?token=abc123", Summary: "Authorization: Bearer xyz", Detail: "password=hunter2"})
+	l.Close()
+	got, _ := Query(p, Filter{})
+	if len(got) != 1 {
+		t.Fatal("no row")
+	}
+	e := got[0]
+	if strings.Contains(e.Target, "abc123") || strings.Contains(e.Summary, "xyz") || strings.Contains(e.Detail, "hunter2") {
+		t.Fatalf("not redacted: %+v", e)
+	}
+}
+
+func TestLog_PanicInWriteIsSwallowed(t *testing.T) {
+	l, _ := openTemp(t)
+	l.Close()
+	l.Log(Event{Phase: "p", Kind: "k", SpanID: "s", Summary: "after close"})
+	// zero-value Log (nil db) must not panic either
+	(&Log{}).Log(Event{Summary: "x"})
+}
+
+func TestLog_WriteErrorNonFatal(t *testing.T) {
+	l, _ := openTemp(t)
+	if _, err := l.db.Exec("DROP TABLE events"); err != nil {
+		t.Fatal(err)
+	}
+	l.Log(Event{Phase: "p", Kind: "k", SpanID: "s", Summary: "x"})
+}
+
+func TestLog_ConcurrentWritesSerialize(t *testing.T) {
+	l, p := openTemp(t)
+	const n = 50
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l.Log(Event{Phase: "p", Kind: "k", SpanID: "s", Summary: "x", ReqsUsed: 3})
+		}()
+	}
+	wg.Wait()
+	l.Close()
+	got, err := Query(p, Filter{})
+	if err != nil || len(got) != n {
+		t.Fatalf("rows %d err %v", len(got), err)
+	}
+}
+
+func TestSpan_ContextRoundTrip(t *testing.T) {
+	if _, ok := SpanFrom(context.Background()); ok {
+		t.Fatal("bare ctx should have no span")
+	}
+	s := Span{ID: NewSpanID(), ParentID: "p", Phase: "exec"}
+	got, ok := SpanFrom(WithSpan(context.Background(), s))
+	if !ok || got != s {
+		t.Fatalf("got %+v %v", got, ok)
+	}
+	if len(s.ID) == 0 || NewSpanID() == NewSpanID() {
+		t.Fatal("span ids should be non-empty and unique")
+	}
+}
+
+func TestQuery_Filters(t *testing.T) {
+	l, p := openTemp(t)
+	l.Log(Event{Phase: "recon", Kind: "http", SpanID: "1", Summary: "alpha"})
+	l.Log(Event{Phase: "exec", Kind: "http", SpanID: "2", Summary: "beta", Target: "https://t.example/needle"})
+	l.Log(Event{Phase: "exec", Kind: "finding", SpanID: "3", Summary: "gamma", Detail: "needle too"})
+	l.Close()
+	cases := []struct {
+		f    Filter
+		want []string
+	}{
+		{Filter{}, []string{"alpha", "beta", "gamma"}},
+		{Filter{Phase: "exec"}, []string{"beta", "gamma"}},
+		{Filter{Kind: "http"}, []string{"alpha", "beta"}},
+		{Filter{Grep: "needle"}, []string{"beta", "gamma"}},
+		{Filter{Phase: "exec", Kind: "finding"}, []string{"gamma"}},
+		{Filter{Since: "2000-01-01T00:00:00Z"}, []string{"alpha", "beta", "gamma"}},
+		{Filter{Since: "2999-01-01T00:00:00Z"}, nil},
+	}
+	for _, c := range cases {
+		got, err := Query(p, c.f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s []string
+		for _, e := range got {
+			s = append(s, e.Summary)
+		}
+		if strings.Join(s, ",") != strings.Join(c.want, ",") {
+			t.Errorf("%+v: got %v want %v", c.f, s, c.want)
+		}
+	}
+}
