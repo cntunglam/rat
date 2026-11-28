@@ -233,14 +233,15 @@ func PortScan(ctx context.Context, r toolexec.Runner, pol *policy.Engine, ips []
 			if !ok {
 				continue // bare / non-sensitive open port is never a finding.
 			}
-			// Edge adaptation by match confidence: a probe-confirmed service
-			// (name matched AND nmap got a real banner) is believed even on an
-			// edge host — a load balancer does not speak Postgres. A port-only
-			// match, or a service nmap merely guessed from the port (method
-			// "table"), is low-confidence and, on an edge-fronted host, is
-			// downgraded to "low" rather than reported at full severity.
+			// A match is reported at full table severity ONLY when it is
+			// probe-confirmed: nmap matched a real -sV banner (method "probed")
+			// against a sensitive service name. A bare open port is never a
+			// finding; likewise a service nmap merely GUESSED from the port number
+			// (method "table"/empty, no banner) or a port-only match is not
+			// evidence of that service, so it is downgraded to "low" on EVERY host
+			// — not just edge hosts — and annotated as unverified.
 			probeConfirmed := matchedByName && p.method == "probed"
-			downgrade := edge && !probeConfirmed
+			downgrade := !probeConfirmed
 			findings = append(findings, buildFinding(ip, p, svc, desc, edge, downgrade))
 		}
 	}
@@ -315,7 +316,14 @@ func buildFinding(ip string, p openPort, svc sensitiveService, desc string, edge
 	switch {
 	case downgrade:
 		severity = "low"
-		note += fmt.Sprintf(" Port open on an edge-fronted host (%s, more than %d open ports); service not probe-confirmed — likely edge/LB noise, verify manually.", ip, edgePortThreshold)
+		method := p.method
+		if method == "" {
+			method = "none"
+		}
+		note += fmt.Sprintf(" Service not banner-confirmed (nmap method=%s); port open but service identity unverified — verify manually.", method)
+		if edge {
+			note += fmt.Sprintf(" Host %s is also edge-fronted (more than %d open ports), so this is likely edge/LB noise.", ip, edgePortThreshold)
+		}
 	case edge:
 		note += fmt.Sprintf(" Host %s is edge-fronted (more than %d open ports), but this service is probe-confirmed; verify it is the origin and not the fronting device.", ip, edgePortThreshold)
 	}

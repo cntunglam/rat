@@ -54,19 +54,40 @@ func fakeNmap(stdout []byte) *toolexec.FakeRunner {
 }
 
 func TestPortScan_FlagsSensitiveService(t *testing.T) {
-	xml := nmapXML("10.0.0.5", portXML("tcp", "5432", "open", "postgresql", "PostgreSQL DB", "14.2"))
-	fr := fakeNmap(xml)
+	// A probe-confirmed (method="probed") sensitive service on a normal host is a
+	// full-severity finding.
+	t.Run("probe-confirmed is critical", func(t *testing.T) {
+		xml := nmapXML("10.0.0.5", portXMLm("tcp", "5432", "open", "postgresql", "PostgreSQL DB", "14.2", "probed"))
+		fr := fakeNmap(xml)
 
-	got, skipped, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.5"}, ScanOpts{})
-	require.NoError(t, err)
-	require.False(t, skipped)
-	require.Len(t, got, 1)
-	require.Equal(t, "exposed-service", got[0].Class)
-	require.Equal(t, "10.0.0.5:5432", got[0].Endpoint)
-	require.Equal(t, "critical", got[0].Severity)
-	require.Contains(t, strings.ToLower(got[0].Title), "postgresql")
-	require.NotEmpty(t, got[0].Evidence)
-	require.Contains(t, got[0].Evidence[0].Response.Body, "5432")
+		got, skipped, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.5"}, ScanOpts{})
+		require.NoError(t, err)
+		require.False(t, skipped)
+		require.Len(t, got, 1)
+		require.Equal(t, "exposed-service", got[0].Class)
+		require.Equal(t, "10.0.0.5:5432", got[0].Endpoint)
+		require.Equal(t, "critical", got[0].Severity)
+		require.Contains(t, strings.ToLower(got[0].Title), "postgresql")
+		require.NotEmpty(t, got[0].Evidence)
+		require.Contains(t, got[0].Evidence[0].Response.Body, "5432")
+	})
+
+	// The SAME postgres that nmap only GUESSED from the port (method="table", no
+	// banner) on a NON-edge host is not probe-confirmed, so it is downgraded to
+	// "low" and annotated as unverified — a bare open port is never critical.
+	t.Run("table-guessed on non-edge host is low", func(t *testing.T) {
+		xml := nmapXML("10.0.0.5", portXMLm("tcp", "5432", "open", "postgresql", "PostgreSQL DB", "14.2", "table"))
+		fr := fakeNmap(xml)
+
+		got, skipped, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.5"}, ScanOpts{})
+		require.NoError(t, err)
+		require.False(t, skipped)
+		require.Len(t, got, 1)
+		require.Equal(t, "10.0.0.5:5432", got[0].Endpoint)
+		require.Equal(t, "low", got[0].Severity)
+		require.Contains(t, strings.ToLower(got[0].Evidence[0].Note), "not banner-confirmed")
+		require.Contains(t, got[0].Evidence[0].Note, "method=table")
+	})
 }
 
 func TestPortScan_BareOpenPortNotFlagged(t *testing.T) {
