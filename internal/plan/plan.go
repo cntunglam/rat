@@ -53,7 +53,13 @@ var readClasses = map[string]bool{
 	// it (the engine never follows the off-scope target); it is non-destructive and
 	// GET-only, so an open-redirect proposal is accepted by `approve --all-safe`
 	// and the default-safe model gate.
-	"open-redirect":          true,
+	"open-redirect": true,
+	// "crlf": the CRLF / HTTP-response-splitting active check appends a CRLF and a
+	// unique marker header to a query parameter and only READS whether the server
+	// split it into a real response header; it is non-destructive and GET-only, so
+	// a crlf proposal is accepted by `approve --all-safe` and the default-safe
+	// model gate.
+	"crlf":                   true,
 	"missing-authentication": true,
 	"exposed-secret":         true,
 	"exposed-service":        true,
@@ -118,6 +124,8 @@ func CanonClass(s string) string {
 		return "ssti"
 	case "open-redirect", "open-redirection", "open-url-redirect", "unvalidated-redirect":
 		return "open-redirect"
+	case "crlf", "crlf-injection", "http-response-splitting", "response-splitting":
+		return "crlf"
 	default:
 		return n
 	}

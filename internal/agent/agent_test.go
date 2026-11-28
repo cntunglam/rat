@@ -1016,6 +1016,62 @@ func TestRunOpenRedirect_RunsWhenApproved(t *testing.T) {
 	assert.Equal(t, "open-redirect", ag.candidates[0].Class)
 }
 
+func TestRunCRLF_RefusedWithoutApproval(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		// An actual response-splitting sink, so a leaked probe would produce a
+		// finding: split the decoded param on CRLF and set the trailing line as a
+		// response header.
+		for _, line := range strings.Split(r.URL.Query().Get("lang"), "\r\n")[1:] {
+			if name, val, ok := strings.Cut(line, ": "); ok {
+				w.Header().Set(name, val)
+			}
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	// Execute phase with an EMPTY approved plan: nothing authorises the check.
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: nil})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_crlf", map[string]string{"url": srv.URL + "/page?lang=en", "param": "lang"}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Equal(t, 0, hits, "no probe may be sent on a refusal")
+	assert.Empty(t, ag.candidates, "no candidate may be recorded without an approved item")
+	assert.Empty(t, store.List(), "no finding may be recorded without an approved item")
+}
+
+// With an approved crlf plan item, the gate opens and the check runs against a
+// response-splitting sink, producing a native candidate for the class.
+func TestRunCRLF_RunsWhenApproved(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, line := range strings.Split(r.URL.Query().Get("lang"), "\r\n")[1:] {
+			if name, val, ok := strings.Cut(line, ": "); ok {
+				w.Header().Set(name, val)
+			}
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	item := plan.Item{Class: "crlf", Target: srv.URL + "/page", Param: "lang", Status: plan.StatusApproved}
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_crlf", map[string]string{"url": srv.URL + "/page?lang=en", "param": "lang"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	require.Len(t, ag.candidates, 1, "the approved crlf check must produce a candidate")
+	assert.Equal(t, "crlf", ag.candidates[0].Class)
+}
+
 func TestDispatch_ExecuteGateNegatives(t *testing.T) {
 	hits := 0
 	srv := sqliHitServer(t, &hits)

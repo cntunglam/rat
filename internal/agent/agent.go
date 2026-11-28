@@ -40,7 +40,7 @@ const systemPrompt = "You are an authorized security tester assessing only the i
 const discoverSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the DISCOVER phase. " +
 	"Tools: recon, http_request, scan_frontend_secrets, scan_source_secrets, run_nuclei, enumerate_dns, scan_ports, record_finding, propose_action. " +
 	"Method: call recon first to learn the attack surface; use the passive scanners and http_request to map it; call record_finding only for issues the passive tools have already verified (exposed secrets, CVEs, exposed services, subdomain takeover). " +
-	"Intrusive tests — SQL injection, reflected XSS, DOM-based XSS (dom-xss, proven in execute by a browser DOM-XSS check on a browser-harvested endpoint/param), server-side template injection (ssti), open redirect (open-redirect), access-control/IDOR, and unauthenticated-access checks — are NOT run in this phase. Instead PROPOSE each one with propose_action (class, target, param, rationale) for human approval; do not attempt to run them. " +
+	"Intrusive tests — SQL injection, reflected XSS, DOM-based XSS (dom-xss, proven in execute by a browser DOM-XSS check on a browser-harvested endpoint/param), server-side template injection (ssti), open redirect (open-redirect), CRLF injection / HTTP response splitting (crlf), access-control/IDOR, and unauthenticated-access checks — are NOT run in this phase. Instead PROPOSE each one with propose_action (class, target, param, rationale) for human approval; do not attempt to run them. " +
 	"Use the exact in-scope URLs and hosts that recon returns and never invent or guess out-of-scope hosts. " +
 	"The absence of a signal is not proof that something is secure. Stop when there is nothing left to discover or propose."
 
@@ -48,7 +48,7 @@ const discoverSystemPrompt = "You are an authorized security tester assessing on
 // already-approved plan. Each intrusive check is permitted only against an
 // approved plan item and is refused otherwise.
 const executeSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the EXECUTE phase. " +
-	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, test_ssti, test_open_redirect, run_stack_check, run_dom_xss, record_finding. " +
+	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, test_ssti, test_open_redirect, test_crlf, run_stack_check, run_dom_xss, record_finding. " +
 	"You run the already-approved test plan: each intrusive check is permitted only against an approved plan item and is refused otherwise. " +
 	"Method: for each approved item, run the matching check tool against its target (and param) — use run_stack_check for an approved native stack check (by its check_id), and run_dom_xss for an approved dom-xss item (by its target and param) — then call record_finding only for issues you have verified. " +
 	"Use the exact in-scope URLs and hosts from the approved plan and never invent or guess out-of-scope hosts. " +
