@@ -71,6 +71,62 @@ func TestOpenAI_MapsLengthFinishToMaxTokens(t *testing.T) {
 	assert.Equal(t, StopMaxTokens, r.StopReason)
 }
 
+// TestOpenAI_RetriesStarvedThinkingReply covers the thinking-model recovery: when
+// the first reply is truncated by the token cap with no payload (a reasoning model
+// that spent its whole budget thinking), Chat retries once with a larger budget
+// and returns the recovered answer. Mirrors the empirically observed Qwen/LM Studio
+// failure where reasoning_content consumes max_tokens and content comes back empty.
+func TestOpenAI_RetriesStarvedThinkingReply(t *testing.T) {
+	var limits []int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens           int64 `json:"max_tokens"`
+			MaxCompletionTokens int64 `json:"max_completion_tokens"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		lim := body.MaxTokens
+		if lim == 0 {
+			lim = body.MaxCompletionTokens
+		}
+		limits = append(limits, lim)
+		w.Header().Set("Content-Type", "application/json")
+		if len(limits) == 1 {
+			// First call: starved thinking reply — truncated, empty content, no tools.
+			_, _ = w.Write([]byte(chatJSON(`{"role":"assistant","content":""}`, "length")))
+			return
+		}
+		// Retry with the larger budget: the real answer fits.
+		_, _ = w.Write([]byte(chatJSON(`{"role":"assistant","content":"{\"approve_all\":true}"}`, "stop")))
+	}))
+	t.Cleanup(srv.Close)
+
+	r, err := NewOpenAICompatible("k", "qwen-thinking", srv.URL, 2048).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.Equal(t, `{"approve_all":true}`, r.Text)
+	assert.Equal(t, StopEndTurn, r.StopReason)
+	require.Len(t, limits, 2, "expected exactly one recovery retry")
+	assert.Equal(t, int64(2048), limits[0])
+	assert.Greater(t, limits[1], limits[0], "retry must escalate the token budget")
+}
+
+// TestOpenAI_NoRetryWhenMaxTokensUnset proves the recovery retry is gated on a
+// configured cap: with maxTokens=0 (server default) a truncated empty reply is
+// returned as-is, never retried (nothing to escalate to).
+func TestOpenAI_NoRetryWhenMaxTokensUnset(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatJSON(`{"role":"assistant","content":""}`, "length")))
+	}))
+	t.Cleanup(srv.Close)
+	r, err := NewOpenAICompatible("k", "m", srv.URL, 0).Chat(context.Background(), userHi, nil)
+	require.NoError(t, err)
+	assert.Equal(t, StopMaxTokens, r.StopReason)
+	assert.Equal(t, 1, calls, "no retry when there is no configured cap to escalate")
+}
+
 func TestOpenAI_ReplayReconstructsHistory(t *testing.T) {
 	var bodies []string
 	srv := mockServer(t, &bodies, 200, chatJSON(oaToolMsg, "tool_calls"))

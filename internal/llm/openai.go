@@ -52,14 +52,44 @@ func NewOpenAICompatible(apiKey, model, baseURL string, maxTokens int) *OpenAIPr
 	return &OpenAIProvider{client: openai.NewClient(opts...), model: model, maxTokens: int64(maxTokens), legacyMaxTokens: true}
 }
 
-// Chat implements Provider.
+// chatThinkingRetryFactor multiplies max_tokens for the single recovery retry
+// when a reply is truncated with no usable payload — the signature of a
+// "thinking" model whose chain-of-thought (billed against max_tokens, and
+// returned in a separate field we never read) consumed the whole budget before
+// any answer. Giving the answer room after the reasoning usually fixes it.
+const chatThinkingRetryFactor = 4
+
+// Chat implements Provider. It issues one completion, then — only when the reply
+// was truncated by the token cap with no usable payload (no text AND no tool
+// calls), which is how a thinking model starves its own answer with reasoning
+// tokens — retries once with a larger budget so the answer fits after the
+// reasoning. The retry is skipped when maxTokens is unset (server default), and a
+// failing retry falls back to the original non-error response.
 func (p *OpenAIProvider) Chat(ctx context.Context, msgs []Message, tools []ToolDef) (Response, error) {
+	resp, err := p.chatWithLimit(ctx, msgs, tools, p.maxTokens)
+	if err != nil {
+		return Response{}, err
+	}
+	if p.maxTokens > 0 && resp.StopReason == StopMaxTokens && resp.Text == "" && len(resp.ToolCalls) == 0 {
+		if retry, rerr := p.chatWithLimit(ctx, msgs, tools, p.maxTokens*chatThinkingRetryFactor); rerr == nil {
+			return retry, nil
+		}
+		// Retry failed (e.g. the larger budget exceeds the context window): keep the
+		// original, non-error response so behaviour is no worse than before the fix.
+	}
+	return resp, nil
+}
+
+// chatWithLimit issues a single chat completion with maxTokens as the output cap
+// (0 leaves the server default). It carries all request construction and response
+// mapping; Chat layers the thinking-model recovery retry on top of it.
+func (p *OpenAIProvider) chatWithLimit(ctx context.Context, msgs []Message, tools []ToolDef, maxTokens int64) (Response, error) {
 	params := openai.ChatCompletionNewParams{Model: openai.ChatModel(p.model)}
-	if p.maxTokens > 0 {
+	if maxTokens > 0 {
 		if p.legacyMaxTokens {
-			params.MaxTokens = openai.Int(p.maxTokens)
+			params.MaxTokens = openai.Int(maxTokens)
 		} else {
-			params.MaxCompletionTokens = openai.Int(p.maxTokens)
+			params.MaxCompletionTokens = openai.Int(maxTokens)
 		}
 	}
 	for _, m := range msgs {
