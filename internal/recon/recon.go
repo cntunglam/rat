@@ -91,6 +91,19 @@ func isJS(u *url.URL) bool {
 	return e == ".js" || e == ".mjs"
 }
 
+// staticAssetExts are extensions for non-testable static assets that should not
+// be surfaced as endpoints when harvested from a link's href/src/action.
+var staticAssetExts = map[string]bool{
+	".js": true, ".mjs": true, ".css": true, ".map": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".svg": true,
+	".ico": true, ".webp": true, ".avif": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".eot": true,
+}
+
+func isStaticAsset(u *url.URL) bool {
+	return staticAssetExts[strings.ToLower(path.Ext(u.Path))]
+}
+
 type item struct {
 	url   string
 	depth int
@@ -145,6 +158,19 @@ crawl:
 				continue
 			}
 			abs.Fragment = ""
+			// Record same-origin links as endpoints. Anchor/form/src links are
+			// otherwise crawled but never surfaced, so an endpoint reachable only
+			// via <a href>/<form action> never reaches the attack surface. Keep
+			// the query string so param-based checks can target it; skip static
+			// assets, and let c.endpoint dedup. Cross-origin links are left to the
+			// engine's scope enforcement and are not recorded as endpoints.
+			if abs.Host == base.Host && !isStaticAsset(abs) {
+				ep := abs.Path
+				if abs.RawQuery != "" {
+					ep += "?" + abs.RawQuery
+				}
+				c.endpoint(ep)
+			}
 			next := abs.String()
 			if seen[next] {
 				continue

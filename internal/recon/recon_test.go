@@ -56,6 +56,25 @@ func TestDiscover_ExtractsLinkedEndpoints(t *testing.T) {
 	assert.Equal(t, 1, count, "endpoints deduplicated")
 }
 
+func TestDiscover_SurfacesAnchorOnlyEndpoints(t *testing.T) {
+	// Endpoints reachable ONLY via an HTML anchor (referenced in no JS) must be
+	// surfaced WITH their query params, so later param-based checks can target
+	// them. Static assets must not pollute the surface, and cross-origin links
+	// must not be recorded as endpoints.
+	srv := site(t, `<html><head><script src="/app.js"></script></head><body>
+<a href="/api/search?q=shoes">search</a>
+<a href="/api/greet?name=guest">greet</a>
+<a href="http://offscope.example.com/x">x</a>
+</body></html>`, ``)
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Contains(t, s.Endpoints, "/api/search?q=shoes")
+	assert.Contains(t, s.Endpoints, "/api/greet?name=guest")
+	for _, e := range s.Endpoints {
+		assert.NotContains(t, e, "offscope.example.com", "cross-origin link must not be surfaced as an endpoint")
+	}
+}
+
 func TestDiscover_ExtractsFrontendSecretCandidate(t *testing.T) {
 	srv := site(t, `<script src="app.js"></script>`, `var cfg = {api_key:"AKIAABCDEFGHIJKLMNOP"};`)
 	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
