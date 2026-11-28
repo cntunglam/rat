@@ -20,7 +20,9 @@ type TechProfile struct {
 	Frameworks   []string
 	CMS          []string
 	JSLibs       []string
-	Confidence   map[string]int
+	// Other holds technologies from Detection B whose category is unknown.
+	Other      []string
+	Confidence map[string]int
 }
 
 // Techs returns every detected technology, sorted and de-duplicated.
@@ -40,6 +42,7 @@ func (p TechProfile) Techs() []string {
 	add(p.Frameworks...)
 	add(p.CMS...)
 	add(p.JSLibs...)
+	add(p.Other...)
 	sort.Strings(out)
 	return out
 }
@@ -192,4 +195,99 @@ func compiled(pattern string) *regexp.Regexp {
 	}
 	reCache.Store(pattern, re)
 	return re
+}
+
+// detectedConfidence is the confidence assigned to a technology reported by
+// nuclei tech-detection (Detection B).
+const detectedConfidence = 70
+
+var (
+	knownServers = setOf("nginx", "apache", "apache http server", "iis", "microsoft-iis", "lighttpd", "caddy", "litespeed", "openresty", "tomcat", "jetty")
+	knownLangs   = setOf("php", "python", "ruby", "java", "node.js", "nodejs", "asp.net", "go", "perl")
+	knownFrames  = setOf("django", "flask", "rails", "ruby on rails", "laravel", "spring", "spring boot", "express", "symfony", "struts", "next.js", "nuxt.js", "react", "angular", "vue.js", "vue")
+	knownCMS     = setOf("wordpress", "drupal", "joomla", "magento", "ghost", "typo3", "shopify")
+	knownJSLibs  = setOf("jquery", "bootstrap", "lodash", "moment.js", "d3", "backbone.js", "underscore.js")
+)
+
+func setOf(ss ...string) map[string]bool {
+	m := make(map[string]bool, len(ss))
+	for _, s := range ss {
+		m[s] = true
+	}
+	return m
+}
+
+// MergeDetected folds Detection B's technology names into Detection A's
+// per-host profiles without mutating the inputs. Techs already present
+// (case-insensitive) have their confidence raised via noisy-or with
+// detectedConfidence; new techs are bucketed by a small known-name table
+// (unknown names go to Other). Confidence is never lowered. Hosts only in
+// detected get a new profile.
+func MergeDetected(profiles map[string]TechProfile, detected map[string][]string) map[string]TechProfile {
+	out := make(map[string]TechProfile, len(profiles)+len(detected))
+	for h, p := range profiles {
+		out[h] = cloneProfile(p)
+	}
+	for host, techs := range detected {
+		p, ok := out[host]
+		if !ok {
+			p = TechProfile{Host: host, Confidence: map[string]int{}}
+		}
+		for _, raw := range techs {
+			name := strings.ToLower(strings.TrimSpace(raw))
+			if name == "" {
+				continue
+			}
+			if existing := findTech(p, name); existing != "" {
+				p.Confidence[existing] = noisyOr(p.Confidence[existing], detectedConfidence)
+				continue
+			}
+			switch {
+			case knownServers[name] && p.Server == "":
+				p.Server = name
+			case knownLangs[name]:
+				p.BackendLangs = append(p.BackendLangs, name)
+			case knownFrames[name]:
+				p.Frameworks = append(p.Frameworks, name)
+			case knownCMS[name]:
+				p.CMS = append(p.CMS, name)
+			case knownJSLibs[name]:
+				p.JSLibs = append(p.JSLibs, name)
+			default:
+				p.Other = append(p.Other, name)
+			}
+			p.Confidence[name] = max(p.Confidence[name], detectedConfidence)
+		}
+		for _, s := range []*[]string{&p.BackendLangs, &p.Frameworks, &p.CMS, &p.JSLibs, &p.Other} {
+			sort.Strings(*s)
+		}
+		out[host] = p
+	}
+	return out
+}
+
+func noisyOr(a, b int) int { return 100 - (100-clamp(a))*(100-clamp(b))/100 }
+
+// findTech returns the stored spelling of a tech (compared lowercase) or "".
+func findTech(p TechProfile, lower string) string {
+	for _, t := range p.Techs() {
+		if strings.ToLower(t) == lower {
+			return t
+		}
+	}
+	return ""
+}
+
+func cloneProfile(p TechProfile) TechProfile {
+	c := p
+	c.BackendLangs = append([]string(nil), p.BackendLangs...)
+	c.Frameworks = append([]string(nil), p.Frameworks...)
+	c.CMS = append([]string(nil), p.CMS...)
+	c.JSLibs = append([]string(nil), p.JSLibs...)
+	c.Other = append([]string(nil), p.Other...)
+	c.Confidence = make(map[string]int, len(p.Confidence))
+	for k, v := range p.Confidence {
+		c.Confidence[k] = v
+	}
+	return c
 }
