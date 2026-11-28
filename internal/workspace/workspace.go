@@ -19,6 +19,7 @@ import (
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/lamcao/aipentest/internal/techfp"
 )
 
 // ErrLoopCap is returned by RecordLoop once the number of loop-backs exceeds the
@@ -43,10 +44,11 @@ const (
 )
 
 const (
-	stateFile   = "state.json"
-	surfaceFile = "surface.json"
-	planFile    = "plan.json"
-	resultsFile = "results.json"
+	stateFile        = "state.json"
+	surfaceFile      = "surface.json"
+	planFile         = "plan.json"
+	resultsFile      = "results.json"
+	techProfilesFile = "techprofiles.json"
 )
 
 func validPhase(p string) bool {
@@ -170,6 +172,27 @@ func (w *Workspace) LoadResults() (*finding.Store, error) {
 // SaveResults persists the findings store (same JSON shape as ExportJSON).
 func (w *Workspace) SaveResults(s *finding.Store) error {
 	return writeJSON(filepath.Join(w.Dir, resultsFile), s.List())
+}
+
+// SaveTechProfiles persists the per-host tech fingerprints produced in discover
+// (keyed by host[:port]) so a later phase can thread them back into the agent.
+func (w *Workspace) SaveTechProfiles(profiles map[string]techfp.TechProfile) error {
+	return writeJSON(filepath.Join(w.Dir, techProfilesFile), profiles)
+}
+
+// LoadTechProfiles reads the persisted per-host tech fingerprints. A run that
+// produced none (e.g. the kb was unavailable) left no file: that is not an
+// error and yields a nil map, so execute still runs with no profiles.
+func (w *Workspace) LoadTechProfiles() (map[string]techfp.TechProfile, error) {
+	path := filepath.Join(w.Dir, techProfilesFile)
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var profiles map[string]techfp.TechProfile
+	if err := readJSON(path, &profiles); err != nil {
+		return nil, err
+	}
+	return profiles, nil
 }
 
 // transcriptFile returns the per-phase transcript filename.

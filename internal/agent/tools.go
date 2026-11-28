@@ -403,7 +403,10 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		return marshal(map[string]any{"recorded": len(sensitive), "unknown": masked})
 	case "run_nuclei":
-		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets, nil, nil) // real profiles and KB threaded in Task 7
+		// Task 7: pass the detected profiles and the fingerprint kb so nuclei is
+		// targeted additively (and confidently-ruled-out peers excluded). Both are
+		// nil-safe: a nil kb makes RunNuclei fall open to the untargeted run.
+		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets, a.techProfiles, a.kb)
 		if err != nil {
 			return "", err
 		}

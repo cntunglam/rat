@@ -7,17 +7,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/lamcao/aipentest/internal/kb"
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/netscan"
 	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/lamcao/aipentest/internal/techfp"
 	"github.com/lamcao/aipentest/internal/toolexec"
 )
 
@@ -126,6 +129,14 @@ type Agent struct {
 	approvedPlan []plan.Item // the already-approved plan the execute gate checks against
 	proposed     []plan.Item // items the model proposed this run (discover mode)
 
+	// Tech fingerprinting (Task 7). techProfiles are the per-host fingerprints
+	// detected in discover (threaded in so run_nuclei can target additively and
+	// the discover model sees a per-host tech summary); kb is the fingerprint
+	// knowledge base run_nuclei consults for tech->tag mappings. Both are
+	// nil-safe: a nil kb makes RunNuclei fall open to the untargeted run.
+	techProfiles map[string]techfp.TechProfile
+	kb           *kb.KB
+
 	// Seeded carry-over so a later phase continues the same conversation/budget.
 	seedTokens     int
 	seedTranscript []llm.Message
@@ -151,6 +162,15 @@ type PhaseOptions struct {
 	// from a prior phase so a continued run accounts for both.
 	SeedTokens     int
 	SeedTranscript []llm.Message
+	// TechProfiles are the per-host tech fingerprints from discover. run_nuclei
+	// uses them to target templates additively (and exclude confidently-ruled-out
+	// peers), and the discover model is shown a per-host tech summary. Nil means
+	// no fingerprinting ran; the pipeline then behaves exactly as before.
+	TechProfiles map[string]techfp.TechProfile
+	// KB is the opened fingerprint knowledge base run_nuclei consults for
+	// tech->nuclei-tag mappings. Nil-safe: a nil kb makes RunNuclei fall open to
+	// the untargeted run. The caller owns the handle and closes it.
+	KB *kb.KB
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -207,12 +227,21 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 	if len(phaseOpts.SeedTranscript) > 0 {
 		seedTranscript = append(seedTranscript, phaseOpts.SeedTranscript...)
 	}
+	// Copy the profiles map so the agent never aliases (or mutates) the caller's.
+	var techProfiles map[string]techfp.TechProfile
+	if len(phaseOpts.TechProfiles) > 0 {
+		techProfiles = make(map[string]techfp.TechProfile, len(phaseOpts.TechProfiles))
+		for h, p := range phaseOpts.TechProfiles {
+			techProfiles[h] = p
+		}
+	}
 	return &Agent{p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets,
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
 		phase: phaseOpts.Phase, approvedPlan: approvedPlan,
-		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript}
+		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
+		techProfiles: techProfiles, kb: phaseOpts.KB}
 }
 
 // Proposed returns a copy of the plan items the model proposed this run (via
@@ -331,6 +360,36 @@ func hostnameOf(target string) string {
 // estimateTokens is a rough chars/4 estimate; providers expose no usage.
 func estimateTokens(s string) int { return (len(s) + 3) / 4 }
 
+// techSummaryMessage renders a per-host tech line from the fingerprint profiles,
+// shown to the discover model. Hosts are sorted for determinism; a host with no
+// detected techs is omitted, and an empty result (no profiles, or none with
+// techs) yields "" so no message is added.
+func techSummaryMessage(profiles map[string]techfp.TechProfile) string {
+	if len(profiles) == 0 {
+		return ""
+	}
+	hosts := make([]string, 0, len(profiles))
+	for h := range profiles {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	var b strings.Builder
+	b.WriteString("Fingerprinted tech stack per host:")
+	any := false
+	for _, h := range hosts {
+		techs := profiles[h].Techs()
+		if len(techs) == 0 {
+			continue
+		}
+		any = true
+		b.WriteString("\n- " + h + ": " + strings.Join(techs, ", "))
+	}
+	if !any {
+		return ""
+	}
+	return b.String()
+}
+
 // Run executes the loop until the model stops calling tools or a budget is hit.
 // Budget exhaustion (requests, duration, tokens) ends the run cleanly with nil.
 func (a *Agent) Run(ctx context.Context) error {
@@ -355,6 +414,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		msgs = []llm.Message{
 			{Role: "system", Text: systemPromptFor(a.phase)},
 			{Role: "user", Text: accts},
+		}
+		// Discover: show the model a per-host tech summary from fingerprinting so
+		// it can reason about the stack (which native checks apply, which CVEs are
+		// plausible) alongside the recon surface.
+		if a.phase == "discover" {
+			if sum := techSummaryMessage(a.techProfiles); sum != "" {
+				msgs = append(msgs, llm.Message{Role: "user", Text: sum})
+			}
 		}
 		for _, m := range msgs {
 			tokens += estimateTokens(m.Text)
