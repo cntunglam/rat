@@ -1076,7 +1076,7 @@ func TestDispatch_HTTPRequestMutationGate(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
 	newAgent := func(phase string, items ...plan.Item) *Agent {
 		return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
-			[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: phase, Plan: items})
+			[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: phase, Plan: items, AllowDestructive: true})
 	}
 	post := func(target string) llm.ToolCall {
 		return call("1", "http_request", map[string]string{"method": "POST", "url": target, "body": "x"})
@@ -1538,4 +1538,31 @@ func TestDispatch_ResultOutcomes(t *testing.T) {
 		require.Len(t, s.ev, 2)
 		assert.Equal(t, "error", s.ev[1].Outcome)
 	})
+}
+
+func TestDestructiveRefusedWhenSwitchOff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	target := srv.URL + "/thing"
+	approved := plan.Item{Class: "account-takeover", Target: target, Mutating: true, Status: plan.StatusApproved}
+	mk := func(allow bool) *Agent {
+		return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
+			[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{approved}, AllowDestructive: allow})
+	}
+	post := call("1", "http_request", map[string]string{"method": "POST", "url": target, "body": "x"})
+
+	off := mk(false)
+	out, err := off.dispatch(context.Background(), post)
+	require.NoError(t, err)
+	assert.Contains(t, out, httpGateRefusalPrefix)
+	assert.Contains(t, out, "allow_destructive")
+	assert.Zero(t, off.eng.RequestsUsed())
+
+	on := mk(true)
+	out, err = on.dispatch(context.Background(), post)
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Equal(t, 1, on.eng.RequestsUsed())
 }

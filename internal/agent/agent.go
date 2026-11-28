@@ -102,10 +102,11 @@ type Agent struct {
 	accounts []config.Account
 	budgets  config.Budgets
 
-	pol            *policy.Engine
-	targets        []string
-	sourceRepoPath string
-	runner         toolexec.Runner
+	pol              *policy.Engine
+	allowDestructive bool // allow_destructive master switch (point-of-use check)
+	targets          []string
+	sourceRepoPath   string
+	runner           toolexec.Runner
 
 	// Network reconnaissance (Task 6).
 	resolver     netscan.Resolver
@@ -195,6 +196,10 @@ type PhaseOptions struct {
 	// execute proceeds exactly as before. The caller owns its lifecycle (builds it,
 	// injects the session, and Closes it after the run).
 	Browser browserrecon.Browser
+	// AllowDestructive is the engagement's allow_destructive kill-switch. A
+	// mutating http_request is refused unless it is true (in addition to an
+	// approved mutating plan item). Default false.
+	AllowDestructive bool
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -263,7 +268,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser,
+		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, allowDestructive: phaseOpts.AllowDestructive,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }

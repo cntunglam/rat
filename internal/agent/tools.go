@@ -216,7 +216,7 @@ func (a *Agent) approvedMutatingForTarget(target string) bool {
 // of policy config. An idempotent (GET/HEAD/OPTIONS) request is always allowed.
 // A non-idempotent (mutating) request is refused in the discover phase
 // unconditionally — discovery is always non-destructive — and in the execute
-// phase unless an approved mutating plan item covers its target. The legacy ("")
+// phase unless allow_destructive is on AND an approved mutating plan item covers its target. The legacy ("")
 // phase is unchanged. A non-empty return is a refusal: the caller must send no
 // request and record nothing.
 func (a *Agent) httpRequestGate(method, target string) string {
@@ -227,6 +227,9 @@ func (a *Agent) httpRequestGate(method, target string) string {
 	case "discover":
 		return fmt.Sprintf("%s with a mutating method (%s) is not allowed in the discover phase; propose it for approval and run it under execute", httpGateRefusalPrefix, safeMethod(method))
 	case "execute":
+		if !a.allowDestructive {
+			return fmt.Sprintf("%s with a mutating method (%s) is refused: allow_destructive is not enabled for this engagement", httpGateRefusalPrefix, safeMethod(method))
+		}
 		if a.approvedMutatingForTarget(target) {
 			return ""
 		}
