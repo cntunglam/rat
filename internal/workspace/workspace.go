@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
@@ -32,6 +33,7 @@ const (
 	stateFile   = "state.json"
 	surfaceFile = "surface.json"
 	planFile    = "plan.json"
+	resultsFile = "results.json"
 )
 
 func validPhase(p string) bool {
@@ -128,6 +130,26 @@ func (w *Workspace) LoadPlan() ([]plan.Item, error) {
 // SavePlan persists the plan items.
 func (w *Workspace) SavePlan(items []plan.Item) error {
 	return writeJSON(filepath.Join(w.Dir, planFile), items)
+}
+
+// LoadResults reads the persisted findings into a new store.
+func (w *Workspace) LoadResults() (*finding.Store, error) {
+	path := filepath.Join(w.Dir, resultsFile)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %q: %w", path, err)
+	}
+	defer f.Close()
+	s := finding.NewStore()
+	if err := s.Load(f); err != nil {
+		return nil, fmt.Errorf("parse %q: %w", path, err)
+	}
+	return s, nil
+}
+
+// SaveResults persists the findings store (same JSON shape as ExportJSON).
+func (w *Workspace) SaveResults(s *finding.Store) error {
+	return writeJSON(filepath.Join(w.Dir, resultsFile), s.List())
 }
 
 // ConfigDigest is a stable SHA-256 hex over the config's identity fields

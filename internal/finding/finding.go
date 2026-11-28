@@ -38,4 +38,10 @@ type Finding struct {
 	// backs this finding. Such findings are kept but must be presented as
 	// unproven so they are never reported as verified.
 	Unverified bool `json:"unverified,omitempty"`
+	// Active is true when the finding was produced by executing an approved
+	// plan item; false for passive observations made during discover.
+	Active bool `json:"active,omitempty"`
+	// Verification is the verify-phase outcome: "verified", "rejected",
+	// "needs_rerun", or "" (not yet verified / passive).
+	Verification string `json:"verification,omitempty"`
 }

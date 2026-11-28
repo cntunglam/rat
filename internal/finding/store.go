@@ -46,6 +46,32 @@ func (s *Store) List() []Finding {
 	return out
 }
 
+// Load replaces the store's contents with findings decoded from r, the
+// inverse of ExportJSON. Stored IDs are preserved and the dedupe index is
+// rebuilt, so later Adds keep deduplicating and ID sequencing continues.
+// On a decode error the store is left unchanged.
+func (s *Store) Load(r io.Reader) error {
+	var in []Finding
+	if err := json.NewDecoder(r).Decode(&in); err != nil {
+		return fmt.Errorf("load findings: %w", err)
+	}
+	byKey := make(map[string]string, len(in))
+	kept := make([]Finding, 0, len(in))
+	for _, f := range in {
+		key := f.Class + "|" + f.Endpoint
+		if _, dup := byKey[key]; dup {
+			continue
+		}
+		byKey[key] = f.ID
+		kept = append(kept, f)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.findings = kept
+	s.byKey = byKey
+	return nil
+}
+
 // ExportJSON writes all findings as an indented JSON array.
 func (s *Store) ExportJSON(w io.Writer) error {
 	enc := json.NewEncoder(w)

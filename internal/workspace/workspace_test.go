@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
@@ -111,6 +112,18 @@ func TestWriteJSON_FileMode0600(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm(), f)
 	}
+}
+
+func TestSaveLoadResults_RoundTrips(t *testing.T) {
+	w, err := Create(t.TempDir(), "dig")
+	require.NoError(t, err)
+	s := finding.NewStore()
+	s.Add(finding.Finding{Title: "t", Class: "sqli", Endpoint: "GET /a", Active: true, Verification: "verified"})
+	s.Add(finding.Finding{Title: "u", Class: "xss", Endpoint: "GET /b", Unverified: true})
+	require.NoError(t, w.SaveResults(s))
+	got, err := w.LoadResults()
+	require.NoError(t, err)
+	assert.Equal(t, s.List(), got.List())
 }
 
 func TestSaveLoadPlan_RoundTrips(t *testing.T) {

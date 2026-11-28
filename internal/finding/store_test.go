@@ -47,6 +47,47 @@ func TestStore_ExportJSONRoundTrips(t *testing.T) {
 	require.Equal(t, s.List(), got)
 }
 
+func TestStore_ExportThenLoadRoundTrips(t *testing.T) {
+	s := NewStore()
+	active := sample()
+	active.Active = true
+	active.Verification = "verified"
+	s.Add(active)
+	passive := sample()
+	passive.Endpoint = "GET /api/other"
+	s.Add(passive)
+
+	var buf bytes.Buffer
+	require.NoError(t, s.ExportJSON(&buf))
+	s2 := NewStore()
+	require.NoError(t, s2.Load(&buf))
+	require.Equal(t, s.List(), s2.List())
+	require.True(t, s2.List()[0].Active)
+	require.Equal(t, "verified", s2.List()[0].Verification)
+	// Loaded store keeps dedupe and ID sequencing.
+	require.Equal(t, "F-001", s2.Add(active))
+	third := sample()
+	third.Endpoint = "GET /api/third"
+	require.Equal(t, "F-003", s2.Add(third))
+}
+
+func TestFinding_PassiveKeepsUnverifiedSemantics(t *testing.T) {
+	s := NewStore()
+	f := sample()
+	f.Unverified = true
+	s.Add(f)
+	var buf bytes.Buffer
+	require.NoError(t, s.ExportJSON(&buf))
+	require.NotContains(t, buf.String(), `"active"`)
+	require.NotContains(t, buf.String(), `"verification"`)
+	s2 := NewStore()
+	require.NoError(t, s2.Load(&buf))
+	got := s2.List()[0]
+	require.True(t, got.Unverified)
+	require.False(t, got.Active)
+	require.Equal(t, "", got.Verification)
+}
+
 func TestStore_DedupesSameClassEndpointDifferentTitle(t *testing.T) {
 	s := NewStore()
 	f1 := sample()
