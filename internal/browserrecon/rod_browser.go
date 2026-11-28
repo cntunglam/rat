@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
@@ -264,4 +265,69 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	out.reqs = append([]Request(nil), reqs...)
 	r.mu.Unlock()
 	return out, nil
+}
+
+// ProbeDOMXSS navigates to injectedURL (which already carries the marked,
+// non-destructive payload in param) in a gated page and reports whether the
+// marker executed in a DOM sink — i.e. whether window[domXSSMarkerGlobal]
+// equals this probe's unique marker. It is NON-DESTRUCTIVE: it only renders and
+// reads a marker global; it takes no other action. The target is scope-checked
+// before navigation (defense in depth) even though the browser-level interceptor
+// also gates every request the page makes. It serializes with Render via
+// renderMu so the interceptor attributes requests to this probe alone.
+func (r *rodBrowser) ProbeDOMXSS(ctx context.Context, injectedURL, param, marker string) (DOMXSSObservation, error) {
+	if d := r.pol.CheckScope(injectedURL); !d.Allowed {
+		r.abortedScope.Add(1)
+		return DOMXSSObservation{}, fmt.Errorf("browserrecon: dom-xss: refusing to inject into out-of-scope target (%s)", d.Reason)
+	}
+
+	r.renderMu.Lock()
+	defer r.renderMu.Unlock()
+
+	var reqs []Request
+	r.mu.Lock()
+	r.collector = &reqs
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.collector = nil
+		r.mu.Unlock()
+	}()
+
+	page, err := r.newGatedPage(ctx)
+	if err != nil {
+		return DOMXSSObservation{}, err
+	}
+	defer page.Close()
+	if err := page.Navigate(injectedURL); err != nil {
+		return DOMXSSObservation{}, err
+	}
+	if err := page.WaitLoad(); err != nil {
+		return DOMXSSObservation{}, err
+	}
+
+	// An <img onerror> sink fires asynchronously after the (failed) image load,
+	// so poll the marker briefly rather than reading it once. The marker VALUE is
+	// unique per probe, so a true read is proof THIS payload executed.
+	executed := false
+	for i := 0; i < 20; i++ {
+		res, err := page.Context(ctx).Eval(`(g, m) => window[g] === m`, domXSSMarkerGlobal, marker)
+		if err != nil {
+			return DOMXSSObservation{}, err
+		}
+		if res.Value.Bool() {
+			executed = true
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	obs := DOMXSSObservation{Executed: executed, Sink: "script-executing DOM sink"}
+	if info, ierr := page.Info(); ierr == nil {
+		obs.FinalURL = info.URL
+	}
+	return obs, nil
 }

@@ -36,6 +36,21 @@ type FakeBrowser struct {
 	mu       sync.Mutex
 	Rendered []string // URLs passed to Render, in call order (including misses)
 	Injected Session  // last Session passed to SetSession
+
+	// DOMXSSSinks scripts the fake DOM-XSS prober: a param mapped to true is an
+	// UNESCAPED sink where an injected marker executes; any other param (false or
+	// absent) is escaped/encoded and the marker never fires.
+	DOMXSSSinks map[string]bool
+	// DOMXSSProbes records every ProbeDOMXSS call, so a test can assert that NO
+	// browser action was taken on a gate refusal (it stays empty).
+	DOMXSSProbes []DOMXSSProbe
+}
+
+// DOMXSSProbe records one ProbeDOMXSS call made against the fake browser.
+type DOMXSSProbe struct {
+	URL    string
+	Param  string
+	Marker string
 }
 
 // NewFakeBrowser builds a FakeBrowser serving the given pages.
@@ -74,6 +89,20 @@ func (f *FakeBrowser) SetSession(s Session) error {
 	f.Injected = s
 	f.mu.Unlock()
 	return nil
+}
+
+// ProbeDOMXSS makes FakeBrowser a DOMXSSProber: it records the probe and reports
+// the marker as executed only for a param scripted as an unescaped sink in
+// DOMXSSSinks. It takes no real action — it is a scripted stand-in for a live
+// browser's sink observation.
+func (f *FakeBrowser) ProbeDOMXSS(_ context.Context, injectedURL, param, marker string) (DOMXSSObservation, error) {
+	f.mu.Lock()
+	f.DOMXSSProbes = append(f.DOMXSSProbes, DOMXSSProbe{URL: injectedURL, Param: param, Marker: marker})
+	f.mu.Unlock()
+	if f.DOMXSSSinks[param] {
+		return DOMXSSObservation{Executed: true, Sink: "img-onerror", FinalURL: injectedURL}, nil
+	}
+	return DOMXSSObservation{Executed: false}, nil
 }
 
 // SubmitFormByIndex makes FakePage an IndexSubmitter, recording the index. Like

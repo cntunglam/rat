@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/checks"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
@@ -1259,6 +1260,75 @@ func TestDiscover_NoApprovedPlanMessage(t *testing.T) {
 	for _, m := range p.Calls[0].Msgs {
 		assert.NotContains(t, m.Text, "Approved plan")
 	}
+}
+
+// newDOMXSSAgent builds an execute-phase agent wired to a FakeBrowser, scoped to
+// target's host, for the DOM-XSS execute-tool tests.
+func newDOMXSSAgent(t *testing.T, target string, items []plan.Item, fb browserrecon.Browser) *Agent {
+	t.Helper()
+	u, _ := url.Parse(target)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil,
+		config.Budgets{}, pol, []string{target}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: items, Browser: fb})
+}
+
+// run_dom_xss is hard-gated against an approved, PARAM-keyed plan item. With no
+// approved item (or one for a different param), it is refused fail-closed: NO
+// browser action is taken and NO finding is recorded. The class is the
+// tool-derived "dom-xss" constant, never a model argument (the tool exposes no
+// class arg), so the gate cannot be steered by the model.
+func TestRunDOMXSS_RefusedWithoutApprovedItem(t *testing.T) {
+	const target = "https://app.example.test/search"
+
+	t.Run("no approved item at all", func(t *testing.T) {
+		fb := browserrecon.NewFakeBrowser(nil)
+		fb.DOMXSSSinks = map[string]bool{"q": true} // a sink exists, but no approval
+		ag := newDOMXSSAgent(t, target, nil, fb)
+
+		out, err := ag.dispatch(context.Background(), call("1", "run_dom_xss", map[string]string{"target": target, "param": "q"}))
+		require.NoError(t, err)
+		assert.Contains(t, out, gateRefusalPrefix)
+		assert.Empty(t, fb.DOMXSSProbes, "fail-closed: no browser action may be taken on a refusal")
+		assert.Empty(t, ag.store.List(), "no finding may be recorded without an approved item")
+	})
+
+	t.Run("approved item for a DIFFERENT param does not gate this param open", func(t *testing.T) {
+		fb := browserrecon.NewFakeBrowser(nil)
+		fb.DOMXSSSinks = map[string]bool{"q": true}
+		// Same class+target but a different param must not authorise param q.
+		other := plan.Item{Class: "dom-xss", Target: target, Param: "other", Status: plan.StatusApproved}
+		ag := newDOMXSSAgent(t, target, []plan.Item{other}, fb)
+
+		out, err := ag.dispatch(context.Background(), call("1", "run_dom_xss", map[string]string{"target": target, "param": "q"}))
+		require.NoError(t, err)
+		assert.Contains(t, out, gateRefusalPrefix)
+		assert.Empty(t, fb.DOMXSSProbes, "fail-closed: no browser action for an unapproved param")
+		assert.Empty(t, ag.store.List())
+	})
+}
+
+// With an approved param-keyed dom-xss item, a confirmed sink execution records a
+// NATIVE-VERIFIED finding (Unverified==false), active, with the browser
+// observation attached as evidence — never a model-asserted claim.
+func TestRunDOMXSS_FindingNativeVerified(t *testing.T) {
+	const target = "https://app.example.test/search"
+	fb := browserrecon.NewFakeBrowser(nil)
+	fb.DOMXSSSinks = map[string]bool{"q": true}
+	item := plan.Item{Class: "dom-xss", Target: target, Param: "q", Status: plan.StatusApproved}
+	ag := newDOMXSSAgent(t, target, []plan.Item{item}, fb)
+
+	out, err := ag.dispatch(context.Background(), call("1", "run_dom_xss", map[string]string{"target": target, "param": "q"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+
+	require.Len(t, fb.DOMXSSProbes, 1, "an approved item must drive the browser exactly once")
+	fs := ag.store.List()
+	require.Len(t, fs, 1, "a confirmed DOM-XSS must record exactly one finding")
+	assert.False(t, fs[0].Unverified, "a native-verified DOM-XSS finding must have Unverified==false")
+	assert.Equal(t, "dom-xss", fs[0].Class, "the class is the tool-derived constant")
+	assert.True(t, fs[0].Active, "an executed finding must be flagged active")
+	assert.NotEmpty(t, fs[0].Evidence, "the browser observation must be attached as evidence")
 }
 
 // A stack-check plan item proposed for approval is non-mutating, so it is

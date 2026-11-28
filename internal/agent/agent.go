@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
@@ -46,9 +47,9 @@ const discoverSystemPrompt = "You are an authorized security tester assessing on
 // already-approved plan. Each intrusive check is permitted only against an
 // approved plan item and is refused otherwise.
 const executeSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the EXECUTE phase. " +
-	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, run_stack_check, record_finding. " +
+	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, run_stack_check, run_dom_xss, record_finding. " +
 	"You run the already-approved test plan: each intrusive check is permitted only against an approved plan item and is refused otherwise. " +
-	"Method: for each approved item, run the matching check tool against its target (and param) — use run_stack_check for an approved native stack check (by its check_id) — then call record_finding only for issues you have verified. " +
+	"Method: for each approved item, run the matching check tool against its target (and param) — use run_stack_check for an approved native stack check (by its check_id), and run_dom_xss for an approved dom-xss item (by its target and param) — then call record_finding only for issues you have verified. " +
 	"Use the exact in-scope URLs and hosts from the approved plan and never invent or guess out-of-scope hosts. " +
 	"The absence of a signal is not proof that something is secure. Stop when the approved plan is exhausted."
 
@@ -129,6 +130,13 @@ type Agent struct {
 	approvedPlan []plan.Item // the already-approved plan the execute gate checks against
 	proposed     []plan.Item // items the model proposed this run (discover mode)
 
+	// browser is the scope-gated recon browser the execute-phase run_dom_xss tool
+	// drives. It is nil unless the pipeline built one (BrowserRecon on + a Chrome
+	// binary); run_dom_xss is advertised ONLY when it is non-nil, so a missing
+	// browser simply means the tool is not offered. The agent does not own its
+	// lifecycle: the caller builds it, injects the session and Closes it.
+	browser browserrecon.Browser
+
 	// Tech fingerprinting (Task 7). techProfiles are the per-host fingerprints
 	// detected in discover (threaded in so run_nuclei can target additively and
 	// the discover model sees a per-host tech summary); kb is the fingerprint
@@ -171,6 +179,11 @@ type PhaseOptions struct {
 	// tech->nuclei-tag mappings. Nil-safe: a nil kb makes RunNuclei fall open to
 	// the untargeted run. The caller owns the handle and closes it.
 	KB *kb.KB
+	// Browser is the scope-gated recon browser the execute-phase run_dom_xss tool
+	// drives. Nil means no browser is available, so run_dom_xss is not offered and
+	// execute proceeds exactly as before. The caller owns its lifecycle (builds it,
+	// injects the session, and Closes it after the run).
+	Browser browserrecon.Browser
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -239,7 +252,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, approvedPlan: approvedPlan,
+		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }
@@ -433,7 +446,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		ctx, cancel = context.WithTimeout(ctx, a.budgets.MaxDuration)
 		defer cancel()
 	}
-	tools := toolDefsFor(a.phase)
+	tools := a.toolDefsForPhase()
 	// Seed the token count from a prior phase. When a transcript is carried over,
 	// its tokens were already counted there, so do NOT re-estimate them; only the
 	// default system+accounts seed is counted fresh.

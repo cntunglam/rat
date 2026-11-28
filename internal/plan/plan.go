@@ -51,6 +51,11 @@ var readClasses = map[string]bool{
 	// "form": a form is read-safe only at GET; POST/other methods are
 	// classified mutating by method in Classify.
 	"form": true,
+	// "dom-xss": a DOM-XSS check injects a uniquely-marked, non-destructive
+	// marker payload and only READS whether it executed in a sink; it mutates
+	// nothing, so a dom-xss proposal is accepted by `approve --all-safe` and the
+	// default-safe model gate.
+	"dom-xss": true,
 }
 
 // Classify reports whether a test is mutating. It is non-mutating only when

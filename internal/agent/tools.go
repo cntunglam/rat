@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/checks"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
@@ -70,6 +71,25 @@ func runStackCheckDef() llm.ToolDef {
 		Schema:      json.RawMessage(`{"type":"object","properties":{"check_id":{"type":"string"},"target":{"type":"string"}},"required":["check_id","target"]}`)}
 }
 
+// domXSSClass is the tool-derived vulnerability class for the DOM-XSS execute
+// check. The run_dom_xss gate and the recorded finding ALWAYS use this constant,
+// NEVER a model argument (run_dom_xss exposes no class arg), so the model cannot
+// steer the gate or the recorded class.
+const domXSSClass = "dom-xss"
+
+// runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
+// DOM-XSS check against one page parameter. Like the other intrusive tools it is
+// hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
+// from model args) and the run is refused unless an approved, PARAM-keyed plan
+// item matches (dom-xss, target, param). A confirmed sink execution records a
+// native-verified finding. It is advertised ONLY in execute and ONLY when a
+// browser is available, so it lives outside the always-on toolDefs set.
+func runDOMXSSDef() llm.ToolDef {
+	return llm.ToolDef{Name: "run_dom_xss",
+		Description: "Run an approved DOM-XSS check against a page parameter (execute phase): a real browser injects a uniquely-marked, non-destructive payload into the parameter and confirms whether it executes in a DOM sink. Permitted only for an approved plan item matching (dom-xss, target, param); refused otherwise. A confirmed execution records a native-verified finding.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"},"param":{"type":"string"}},"required":["target","param"]}`)}
+}
+
 // discoverTools and executeTools name the tools each phase exposes. discover is
 // propose-only plus passive detection; execute offers the intrusive checks (each
 // still hard-gated in dispatch against the approved plan) plus the plumbing they
@@ -103,6 +123,20 @@ func toolDefsFor(phase string) []llm.ToolDef {
 	}
 }
 
+// toolDefsForPhase returns the tools advertised for this agent's phase, including
+// the browser-dependent run_dom_xss tool when (and only when) the agent is in the
+// execute phase AND a browser is available. Without a browser, run_dom_xss is not
+// offered — and, because toolAllowedInPhase consults this same set, a model that
+// emits it anyway is refused at dispatch. It is a method (not the free
+// toolDefsFor) because the browser-availability decision is per-agent.
+func (a *Agent) toolDefsForPhase() []llm.ToolDef {
+	defs := toolDefsFor(a.phase)
+	if a.phase == "execute" && a.browser != nil {
+		defs = append(defs, runDOMXSSDef())
+	}
+	return defs
+}
+
 // filterToolDefs returns the full tool defs whose names are in allow, preserving
 // order.
 func filterToolDefs(allow map[string]bool) []llm.ToolDef {
@@ -123,7 +157,7 @@ func (a *Agent) toolAllowedInPhase(name string) bool {
 	if a.phase == "" {
 		return true
 	}
-	for _, d := range toolDefsFor(a.phase) {
+	for _, d := range a.toolDefsForPhase() {
 		if d.Name == name {
 			return true
 		}
@@ -382,6 +416,38 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		// native-verified (Unverified=false) — never a model-asserted GET.
 		id := a.recordStackFinding(check, args.Target, ev)
 		return marshal(map[string]any{"recorded": id, "check_id": check.ID, "class": check.Class})
+	case "run_dom_xss":
+		var args struct {
+			Target string `json:"target"`
+			Param  string `json:"param"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// Defense in depth: the tool is advertised only when a browser is present,
+		// but never take a browser action without one.
+		if a.browser == nil {
+			return "", errors.New("run_dom_xss: no browser is available")
+		}
+		// Hard gate: the class is the tool-derived "dom-xss" constant (NEVER from
+		// model args), keyed by target AND param. Refuse unless an approved plan
+		// item matches — fail-closed: no browser action is taken and nothing is
+		// recorded on refusal.
+		if ref := a.executeGate(domXSSClass, args.Target, args.Param); ref != "" {
+			return ref, nil
+		}
+		hit, ev, err := browserrecon.CheckDOMXSS(ctx, a.browser, args.Target, args.Param)
+		if err != nil {
+			return "", err
+		}
+		if !hit {
+			return `{"result":"no DOM-XSS sink execution observed; absence of a signal is not proof the parameter is safe"}`, nil
+		}
+		// A hit is backed by a native browser observation of the unique marker
+		// executing in a sink, so the finding is recorded native-verified
+		// (Unverified=false) — never a model-asserted claim.
+		id := a.recordDOMXSSFinding(args.Target, args.Param, ev)
+		return marshal(map[string]any{"recorded": id, "class": domXSSClass})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
 		for _, f := range sensitive {
@@ -486,6 +552,28 @@ func (a *Agent) recordStackFinding(check checks.StackCheck, target string, ev fi
 		Evidence:    []finding.Evidence{ev},
 		Unverified:  false, // backed by a successful native check
 		Active:      true,  // produced by executing an approved plan item
+	}
+	return a.store.Add(f)
+}
+
+// recordDOMXSSFinding stores a confirmed DOM-XSS detection as a native-verified
+// (Unverified=false), active finding. The class is the tool-derived constant and
+// the browser-captured observation (the injected PoC URL plus the marker and the
+// sink) is attached as raw evidence. The endpoint is the approved target.
+func (a *Agent) recordDOMXSSFinding(target, param string, ev finding.Evidence) string {
+	f := finding.Finding{
+		Title:    "DOM-based XSS",
+		Class:    domXSSClass,
+		Severity: "high",
+		Endpoint: target,
+		Consequence: "A client-side script writes the \"" + param + "\" parameter into a DOM sink without escaping, so an " +
+			"attacker-controlled value executes as script in the victim's browser (session theft, account takeover, request forgery).",
+		Remediation: "Never pass untrusted input to a DOM sink (innerHTML, outerHTML, document.write, eval, or an event-handler " +
+			"attribute). Encode for the exact HTML/JS context or use safe DOM APIs (textContent, setAttribute with validated " +
+			"values) and enforce a strict Content-Security-Policy.",
+		Evidence:   []finding.Evidence{ev},
+		Unverified: false, // backed by a native browser observation of execution
+		Active:     true,  // produced by executing an approved plan item
 	}
 	return a.store.Add(f)
 }

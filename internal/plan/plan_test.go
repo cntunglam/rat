@@ -24,6 +24,16 @@ func TestClassify_UnknownClassDefaultsMutating(t *testing.T) {
 	assert.True(t, Classify("sql-injection", "TRACE"))
 }
 
+// A dom-xss plan item is non-mutating: a marked-payload DOM read is
+// non-destructive, so it is a read-oriented class. This lets `approve
+// --all-safe` and the default-safe model gate accept a dom-xss proposal.
+func TestDOMXSS_ClassifiedNonMutating(t *testing.T) {
+	assert.False(t, Classify("dom-xss", ""), "a dom-xss test is non-mutating")
+	assert.False(t, Classify("dom-xss", "GET"), "a dom-xss test is non-mutating at GET")
+	// Canonicalisation still routes a synonym spelling to the same read class.
+	assert.False(t, Classify("DOM-XSS", ""))
+}
+
 func TestCanonTarget_StripsQueryAndTrailingSlash(t *testing.T) {
 	assert.Equal(t, "http://h/a", CanonTarget("http://H/a/?q=1"))
 	assert.Equal(t, "http://h", CanonTarget("http://h/"))
