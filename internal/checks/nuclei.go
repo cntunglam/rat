@@ -38,14 +38,14 @@ type nucleiResult struct {
 // nuclei runs outside our HTTP engine, so only in-scope targets are ever passed.
 // skipped is true when nuclei is absent or no target is in scope.
 //
-// Tech targeting is strictly additive. The baseline invocation (all in-scope
-// targets, full non-destructive template set) is built and run exactly as
-// before. nuclei's -tags is an INCLUDE filter, so it must never be added to the
-// baseline run; instead, for each target whose profile has adequate-confidence
-// techs, a separate supplemental invocation with -tags runs afterwards and its
-// findings are merged (de-duplicated). Supplemental failures are ignored. A
-// nil/empty/low-confidence profile or nil KB means no supplemental run at all.
-// profiles is keyed by host; k (optional, nil-safe) resolves techs to tags.
+// Tech targeting only NARROWS by exclusion and fails open. For each target,
+// techs detected with adequate confidence rule out their mutually-exclusive
+// peers (e.g. wordpress => drupal/joomla/magento); those peer tags are appended
+// to -exclude-tags. The detected stack's own tags and all agnostic templates
+// are never excluded. Targets are grouped by identical exclude set so each
+// target is scanned exactly once. A nil/empty/low-confidence profile or nil KB
+// adds no excludes, giving exactly the untargeted run. profiles is keyed by
+// host; k (optional, nil-safe) supplies the peer lookup.
 func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string, profiles map[string]techfp.TechProfile, k ...*kb.KB) (findings []finding.Finding, skipped bool, err error) {
 	if pol == nil || !r.Available("nuclei") {
 		return nil, true, nil
@@ -54,11 +54,13 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 	// public third-party servers. -disable-redirects: no off-scope redirect following.
 	base := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
 		"-no-interactsh", "-disable-redirects", "-rate-limit", "50"}
-	args := append([]string{}, base...)
+	var kbase *kb.KB
+	if len(k) > 0 {
+		kbase = k[0]
+	}
 	var inScope []string
 	for _, t := range targets {
 		if pol.Check("GET", t).Allowed {
-			args = append(args, "-target", t)
 			inScope = append(inScope, t)
 		}
 	}
@@ -71,28 +73,40 @@ func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targe
 		return nil, true, nil
 	}
 
-	stdout, _, runErr := r.Run(ctx, "nuclei", args...)
-	findings = appendNucleiFindings(findings, nil, stdout, pol)
-	if runErr != nil && len(findings) == 0 {
-		return nil, false, runErr
+	// Group targets by identical (possibly narrowed) argument prefix.
+	type group struct {
+		prefix  []string
+		targets []string
+	}
+	var groups []*group
+	byKey := map[string]*group{}
+	for _, t := range inScope {
+		full := targetedNucleiArgs(base, t, profiles, kbase)
+		prefix := full[:len(full)-2] // drop trailing "-target", t
+		key := strings.Join(prefix, "\x00")
+		g := byKey[key]
+		if g == nil {
+			g = &group{prefix: prefix}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.targets = append(g.targets, t)
 	}
 
-	// Supplemental tag-targeted runs (additive; errors never affect the result).
-	var kbase *kb.KB
-	if len(k) > 0 {
-		kbase = k[0]
-	}
-	seen := map[string]bool{}
-	for _, f := range findings {
-		seen[f.Endpoint] = true
-	}
-	for _, t := range inScope {
-		targeted := targetedNucleiArgs(base, t, profiles, kbase)
-		if indexOfStr(targeted, "-tags") < 0 {
-			continue
+	var firstErr error
+	for _, g := range groups {
+		args := append([]string{}, g.prefix...)
+		for _, t := range g.targets {
+			args = append(args, "-target", t)
 		}
-		out, _, _ := r.Run(ctx, "nuclei", targeted...)
-		findings = appendNucleiFindings(findings, seen, out, pol)
+		stdout, _, runErr := r.Run(ctx, "nuclei", args...)
+		if runErr != nil && firstErr == nil {
+			firstErr = runErr
+		}
+		findings = appendNucleiFindings(findings, nil, stdout, pol)
+	}
+	if firstErr != nil && len(findings) == 0 {
+		return nil, false, firstErr
 	}
 	return findings, false, nil
 }
@@ -135,11 +149,12 @@ func appendNucleiFindings(findings []finding.Finding, seen map[string]bool, stdo
 // tech to contribute nuclei tags.
 const minTagConfidence = 50
 
-// targetedNucleiArgs returns base plus "-target <target>", and, when the
-// target's profile has adequate-confidence techs that map to nuclei tags, a
-// "-tags" list. Callers must treat a result with "-tags" as a SUPPLEMENTAL
-// invocation (nuclei -tags restricts the template set); the baseline run
-// never uses it. No/low-confidence profile or nil kb returns base+target only.
+// targetedNucleiArgs returns base plus "-target <target>". When the target's
+// profile has adequate-confidence techs (>= minTagConfidence) whose exclusive
+// peers map to nuclei tags, those tags are appended to base's -exclude-tags
+// value. It only ever adds excludes for peers of detected techs; detected and
+// ungrouped techs are never excluded. No/low-confidence profile or nil kb
+// returns base+target unchanged.
 func targetedNucleiArgs(base []string, target string, profiles map[string]techfp.TechProfile, k *kb.KB) []string {
 	out := append(append([]string{}, base...), "-target", target)
 	if k == nil || len(profiles) == 0 {
@@ -158,11 +173,16 @@ func targetedNucleiArgs(base []string, target string, profiles map[string]techfp
 	if len(techs) == 0 {
 		return out
 	}
-	tags, err := k.NucleiTags(techs)
-	if err != nil || len(tags) == 0 {
+	peers, err := k.ExcludePeerTags(techs)
+	if err != nil || len(peers) == 0 {
 		return out
 	}
-	return append(out, "-tags", strings.Join(tags, ","))
+	i := indexOfStr(out, "-exclude-tags")
+	if i < 0 || i+1 >= len(out) {
+		return out
+	}
+	out[i+1] = out[i+1] + "," + strings.Join(peers, ",")
+	return out
 }
 
 func profileForTarget(target string, profiles map[string]techfp.TechProfile) (techfp.TechProfile, bool) {

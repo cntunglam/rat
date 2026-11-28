@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS tech_nuclei_tags (
     PRIMARY KEY (tech, nuclei_tag)
 );
 
+CREATE TABLE IF NOT EXISTS tech_exclusive_groups (
+    tech       TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    PRIMARY KEY (tech, group_name)
+);
+
 CREATE TABLE IF NOT EXISTS tech_checks (
     tech        TEXT NOT NULL,   -- "*" applies to every target
     check_id    TEXT NOT NULL,
@@ -63,3 +69,18 @@ INSERT INTO tech_checks (tech, check_id, description) VALUES
     ('php',    'php-lfi',             'PHP local file inclusion via file/page parameters'),
     ('*',      'git-exposed',         'Exposed .git directory'),
     ('*',      'env-exposed',         'Exposed .env file');
+
+-- Techs in one group are mutually exclusive on a single host: confidently
+-- detecting one rules out its peers (used to narrow nuclei, never to widen).
+INSERT INTO tech_exclusive_groups (tech, group_name) VALUES
+    ('wordpress', 'cms'),
+    ('drupal',    'cms'),
+    ('joomla',    'cms'),
+    ('magento',   'cms'),
+    ('php',       'backend'),
+    ('java',      'backend'),
+    ('dotnet',    'backend'),
+    ('ruby',      'backend'),
+    ('python',    'backend'),
+    ('nodejs',    'backend'),
+    ('go',        'backend');

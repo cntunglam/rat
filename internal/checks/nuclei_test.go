@@ -221,22 +221,34 @@ func testKB(t *testing.T) *kb.KB {
 	return k
 }
 
-func TestTargetedArgs_AddsTagsForDetectedTech(t *testing.T) {
-	args := targetedNucleiArgs(baselineNucleiArgs, "http://a.test", wpProfile(90), testKB(t))
-	i := indexOf(args, "-tags")
+func excludeVal(t *testing.T, args []string) []string {
+	t.Helper()
+	i := indexOf(args, "-exclude-tags")
 	require.GreaterOrEqual(t, i, 0)
-	assert.Contains(t, strings.Split(args[i+1], ","), "wordpress")
-	assert.Contains(t, args, "http://a.test")
+	return strings.Split(args[i+1], ",")
 }
 
-func TestTargetedArgs_AlwaysIncludesBaseline(t *testing.T) {
-	for _, p := range []map[string]techfp.TechProfile{nil, wpProfile(10), wpProfile(90)} {
-		args := targetedNucleiArgs(baselineNucleiArgs, "http://a.test", p, testKB(t))
-		assert.Equal(t, baselineNucleiArgs, args[:len(baselineNucleiArgs)])
-		i := indexOf(args, "-exclude-tags")
-		require.GreaterOrEqual(t, i, 0)
-		assert.Equal(t, "dos,intrusive,fuzzing", args[i+1])
+func TestTargetedArgs_ExcludesPeerStacksWhenConfident(t *testing.T) {
+	args := targetedNucleiArgs(baselineNucleiArgs, "http://a.test", wpProfile(90), testKB(t))
+	ex := excludeVal(t, args)
+	assert.Subset(t, ex, []string{"dos", "intrusive", "fuzzing", "drupal", "joomla", "magento"})
+	assert.NotContains(t, ex, "wordpress")
+	assert.NotContains(t, ex, "wp-plugin")
+	assert.NotContains(t, args, "-tags")
+	assert.Equal(t, []string{"-target", "http://a.test"}, args[len(args)-2:])
+}
+
+func TestTargetedArgs_NeverExcludesDetectedOrUngrouped(t *testing.T) {
+	p := map[string]techfp.TechProfile{"a.test": {
+		CMS: []string{"wordpress"}, BackendLangs: []string{"php"}, Frameworks: []string{"spring"}, Server: "nginx",
+		Confidence: map[string]int{"wordpress": 90, "php": 90, "spring": 90, "nginx": 90},
+	}}
+	ex := excludeVal(t, targetedNucleiArgs(baselineNucleiArgs, "http://a.test", p, testKB(t)))
+	for _, never := range []string{"wordpress", "wp-plugin", "php", "spring", "springboot", "nginx", "apache", "django"} {
+		assert.NotContains(t, ex, never)
 	}
+	assert.Contains(t, ex, "drupal")
+	assert.Contains(t, ex, "dotnet")
 }
 
 func TestTargetedArgs_LowConfidenceDoesNotNarrow(t *testing.T) {
@@ -246,7 +258,6 @@ func TestTargetedArgs_LowConfidenceDoesNotNarrow(t *testing.T) {
 	} {
 		assert.Equal(t, want, targetedNucleiArgs(baselineNucleiArgs, "http://a.test", p, testKB(t)), name)
 	}
-	// nil KB fails open too.
 	assert.Equal(t, want, targetedNucleiArgs(baselineNucleiArgs, "http://a.test", wpProfile(90), nil))
 }
 
@@ -258,14 +269,11 @@ func TestRunNuclei_NilProfileUnchanged(t *testing.T) {
 	assert.Equal(t, append(append([]string{"nuclei"}, baselineNucleiArgs...), "-target", "http://a.test"), r.Calls[0])
 }
 
-// nuclei -tags is an include filter, so the targeted run must be a SEPARATE
-// supplemental invocation; the baseline run must still happen untouched.
-func TestRunNuclei_TargetingIsSupplementalNotRestrictive(t *testing.T) {
-	r := fakeNuclei(nucleiMisconfig + "\n")
-	fs, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, wpProfile(90), testKB(t))
+func TestRunNuclei_NarrowedIsSingleRun(t *testing.T) {
+	r := fakeNuclei("")
+	_, _, err := RunNuclei(context.Background(), r, nucleiPolicy(), []string{"http://a.test"}, wpProfile(90), testKB(t))
 	require.NoError(t, err)
-	require.Len(t, r.Calls, 2)
-	assert.Equal(t, append(append([]string{"nuclei"}, baselineNucleiArgs...), "-target", "http://a.test"), r.Calls[0])
-	assert.Contains(t, r.Calls[1], "-tags")
-	assert.Len(t, fs, 1, "duplicate findings across runs are collapsed")
+	require.Len(t, r.Calls, 1)
+	assert.Contains(t, excludeVal(t, r.Calls[0]), "drupal")
+	assert.NotContains(t, r.Calls[0], "-tags")
 }

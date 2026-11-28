@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -77,7 +78,7 @@ func seed(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, t := range []string{"tech_signatures", "tech_nuclei_tags", "tech_checks", "kb_meta"} {
+	for _, t := range []string{"tech_signatures", "tech_nuclei_tags", "tech_exclusive_groups", "tech_checks", "kb_meta"} {
 		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
 			return fmt.Errorf("kb: reset: %w", err)
 		}
@@ -135,6 +136,75 @@ func (k *KB) NucleiTags(techs []string) ([]string, error) {
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// ExcludePeerTags returns the nuclei tags of techs that share an exclusive
+// group with a detected tech but are not themselves detected. A peer's tags
+// are its tech_nuclei_tags rows, or the tech name when it has none. Any tag
+// that also belongs to a detected tech is dropped, so a detected stack is
+// never excluded. Nil-safe; empty input returns nil.
+func (k *KB) ExcludePeerTags(detected []string) ([]string, error) {
+	if k == nil || len(detected) == 0 {
+		return nil, nil
+	}
+	det := map[string]bool{}
+	for _, d := range detected {
+		det[d] = true
+	}
+	q := `SELECT DISTINCT tech FROM tech_exclusive_groups WHERE group_name IN (
+	        SELECT group_name FROM tech_exclusive_groups WHERE tech IN (` + placeholders(len(detected)) + `)) ORDER BY tech`
+	rows, err := k.db.Query(q, toArgs(detected)...)
+	if err != nil {
+		return nil, err
+	}
+	var peers []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if !det[s] {
+			peers = append(peers, s)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(peers) == 0 {
+		return nil, nil
+	}
+	protected := map[string]bool{}
+	for _, d := range detected {
+		protected[d] = true
+	}
+	dt, err := k.NucleiTags(detected)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range dt {
+		protected[t] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range peers {
+		tags, err := k.NucleiTags([]string{p})
+		if err != nil {
+			return nil, err
+		}
+		if len(tags) == 0 {
+			tags = []string{p}
+		}
+		for _, t := range tags {
+			if !protected[t] && !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // Checks returns stack checks for the given techs, plus generic ("*") checks.

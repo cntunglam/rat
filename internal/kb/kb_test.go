@@ -163,3 +163,43 @@ func TestOpen_RebuildsWhenSeedHashChanges(t *testing.T) {
 		t.Fatal("rebuilt DB empty")
 	}
 }
+
+func TestExcludePeerTags_RulesOutConfidentPeers(t *testing.T) {
+	k, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	got, err := k.ExcludePeerTags([]string{"wordpress"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]bool{}
+	for _, g := range got {
+		set[g] = true
+	}
+	for _, want := range []string{"drupal", "joomla", "magento"} {
+		if !set[want] {
+			t.Errorf("missing %s in %v", want, got)
+		}
+	}
+	for _, bad := range []string{"wordpress", "wp-plugin", "php"} {
+		if set[bad] {
+			t.Errorf("must not exclude %s: %v", bad, got)
+		}
+	}
+	got, _ = k.ExcludePeerTags([]string{"php"})
+	if len(got) == 0 || got[0] == "php" {
+		t.Errorf("php peers: %v", got)
+	}
+	if g, err := k.ExcludePeerTags(nil); err != nil || g != nil {
+		t.Errorf("nil: %v %v", g, err)
+	}
+	if g, _ := k.ExcludePeerTags([]string{"nginx"}); g != nil {
+		t.Errorf("ungrouped should exclude nothing: %v", g)
+	}
+	var nk *KB
+	if g, err := nk.ExcludePeerTags([]string{"php"}); err != nil || g != nil {
+		t.Errorf("nil kb: %v %v", g, err)
+	}
+}
