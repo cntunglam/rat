@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -72,9 +73,28 @@ type Log struct {
 	db *sql.DB
 }
 
+// dsn builds a modernc/sqlite file: URI for path. The path is percent-encoded
+// via net/url so a workspace path containing '?', '#' or '%' is not misparsed
+// (both Go's first-'?'-wins DSN split and SQLite's own URI path parser), and a
+// busy_timeout pragma is set so a concurrent reader (e.g. `aipentest log`)
+// during an active run retries briefly instead of failing with SQLITE_BUSY.
+// When readOnly is set the database is opened mode=ro.
+//
+// OmitHost keeps a relative path (e.g. "aipentest-workspace/audit.db") from
+// being rendered as "file://aipentest-workspace/..." where the first segment
+// would be misread as a URI authority; the result is "file:<escaped-path>".
+func dsn(path string, readOnly bool) string {
+	raw := "_pragma=busy_timeout(5000)"
+	if readOnly {
+		raw = "mode=ro&" + raw
+	}
+	u := url.URL{Scheme: "file", OmitHost: true, Path: path, RawQuery: raw}
+	return u.String()
+}
+
 // Open eagerly opens/creates the audit database at path and its schema.
 func Open(path string) (*Log, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +168,7 @@ type Filter struct{ Phase, Kind, Since, Grep string }
 
 // Query reads events from the database at path (read-only), ordered by seq.
 func Query(path string, f Filter) ([]Event, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := sql.Open("sqlite", dsn(path, true))
 	if err != nil {
 		return nil, err
 	}

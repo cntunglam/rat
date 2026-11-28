@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -59,6 +60,52 @@ func TestQuery_ReturnsSeqAndTs(t *testing.T) {
 	}
 	if got[0].Seq == 99 {
 		t.Fatal("caller seq must be ignored")
+	}
+}
+
+func TestOpenQuery_SpecialCharPathRoundTrips(t *testing.T) {
+	// A workspace directory whose name contains characters that break a naive
+	// "file:"+path DSN ('?', '#', '%', space) must still open, write and read.
+	dir := filepath.Join(t.TempDir(), "odd name #1 ?x %z")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "audit.db")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	l.Log(Event{Phase: "recon", Kind: "http", SpanID: "s", Summary: "hello"})
+	l.Close()
+	got, err := Query(p, Filter{})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(got) != 1 || got[0].Summary != "hello" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestOpenQuery_RelativePathRoundTrips(t *testing.T) {
+	// A relative workspace path (as the legacy `-workspace aipentest-workspace`
+	// default produces) must not be rendered as a file://<host> URI.
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("ws sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join("ws sub", "audit.db")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	l.Log(Event{Phase: "recon", Kind: "http", SpanID: "s", Summary: "rel"})
+	l.Close()
+	got, err := Query(p, Filter{})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(got) != 1 || got[0].Summary != "rel" {
+		t.Fatalf("got %+v", got)
 	}
 }
 
