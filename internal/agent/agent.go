@@ -15,6 +15,7 @@ import (
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/netscan"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/recon"
 	"github.com/lamcao/aipentest/internal/toolexec"
@@ -80,6 +81,41 @@ type Agent struct {
 	// discoveredHosts accumulates in-scope subdomain names found by enumerate_dns
 	// so a later scan_ports also scans them, not just the configured targets.
 	discoveredHosts []string
+
+	// Phased-engagement state (Task 3).
+	//   phase: "" (legacy: full tool set), "discover" (propose-only + passive
+	//   detection), or "execute" (intrusive checks hard-gated against approvedPlan).
+	//   An unrecognised phase exposes NO tools and refuses every dispatch
+	//   (fail-closed).
+	phase        string
+	approvedPlan []plan.Item // the already-approved plan the execute gate checks against
+	proposed     []plan.Item // items the model proposed this run (discover mode)
+
+	// Seeded carry-over so a later phase continues the same conversation/budget.
+	seedTokens     int
+	seedTranscript []llm.Message
+
+	// Captured at the end of Run for persistence by the pipeline.
+	transcript []llm.Message
+	tokensUsed int
+}
+
+// PhaseOptions scopes the agent to a single engagement phase. The zero value
+// (Phase == "") preserves the legacy single-phase behaviour: the full tool set
+// and no plan gate.
+type PhaseOptions struct {
+	// Phase is "", "discover" or "execute". Any other value is treated as
+	// unknown and fails closed: no tools are offered and every dispatch is
+	// refused.
+	Phase string
+	// Plan is the already-approved plan the execute gate matches intrusive
+	// checks against. Only items with Status == plan.StatusApproved can gate a
+	// check open.
+	Plan []plan.Item
+	// SeedTokens and SeedTranscript carry token count and conversation history
+	// from a prior phase so a continued run accounts for both.
+	SeedTokens     int
+	SeedTranscript []llm.Message
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -114,7 +150,7 @@ func (a *Agent) Outcome() string {
 }
 
 // New builds an Agent.
-func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface recon.Surface, accounts []config.Account, budgets config.Budgets, pol *policy.Engine, targets []string, sourceRepoPath string, runner toolexec.Runner, netOpts NetworkOptions) *Agent {
+func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface recon.Surface, accounts []config.Account, budgets config.Budgets, pol *policy.Engine, targets []string, sourceRepoPath string, runner toolexec.Runner, netOpts NetworkOptions, phaseOpts PhaseOptions) *Agent {
 	if runner == nil {
 		runner = toolexec.NewExecRunner()
 	}
@@ -126,10 +162,55 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		// client (bounded by a timeout), never through the target-scoped engine.
 		netOpts.CTDoer = &http.Client{Timeout: 15 * time.Second}
 	}
+	// Copy the caller's plan and seed transcript so the agent never aliases (or
+	// later mutates) the caller's backing arrays.
+	var approvedPlan []plan.Item
+	if len(phaseOpts.Plan) > 0 {
+		approvedPlan = append(approvedPlan, phaseOpts.Plan...)
+	}
+	var seedTranscript []llm.Message
+	if len(phaseOpts.SeedTranscript) > 0 {
+		seedTranscript = append(seedTranscript, phaseOpts.SeedTranscript...)
+	}
 	return &Agent{p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets,
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
-		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan}
+		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
+		phase: phaseOpts.Phase, approvedPlan: approvedPlan,
+		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript}
+}
+
+// Proposed returns a copy of the plan items the model proposed this run (via
+// propose_action in discover mode).
+func (a *Agent) Proposed() []plan.Item {
+	if len(a.proposed) == 0 {
+		return nil
+	}
+	return append([]plan.Item(nil), a.proposed...)
+}
+
+// Transcript returns a copy of the full message list as it stood when Run last
+// returned, for persistence and seeding a later phase.
+func (a *Agent) Transcript() []llm.Message {
+	if len(a.transcript) == 0 {
+		return nil
+	}
+	return append([]llm.Message(nil), a.transcript...)
+}
+
+// TokensUsed returns the token count after Run, seeded by PhaseOptions.SeedTokens.
+func (a *Agent) TokensUsed() int { return a.tokensUsed }
+
+// approvedFor reports whether the already-approved plan covers an intrusive
+// check of (class, target, param). It is the execute-mode hard gate: only an
+// item with Status == StatusApproved that Matches can authorise a check.
+func (a *Agent) approvedFor(class, target, param string) bool {
+	for _, it := range a.approvedPlan {
+		if it.Status == plan.StatusApproved && plan.Matches(it, class, target, param) {
+			return true
+		}
+	}
+	return false
 }
 
 // targetHostnames returns the deduplicated, lowercased, in-scope hostnames
@@ -189,19 +270,34 @@ func (a *Agent) Run(ctx context.Context) error {
 		ctx, cancel = context.WithTimeout(ctx, a.budgets.MaxDuration)
 		defer cancel()
 	}
-	tools := toolDefs()
-	accts := "Accounts:"
-	for _, ac := range a.accounts {
-		accts += fmt.Sprintf(" %s(role=%s)", ac.ID, ac.Role)
+	tools := toolDefsFor(a.phase)
+	// Seed the token count from a prior phase. When a transcript is carried over,
+	// its tokens were already counted there, so do NOT re-estimate them; only the
+	// default system+accounts seed is counted fresh.
+	tokens := a.seedTokens
+	var msgs []llm.Message
+	if len(a.seedTranscript) > 0 {
+		msgs = append([]llm.Message(nil), a.seedTranscript...)
+	} else {
+		accts := "Accounts:"
+		for _, ac := range a.accounts {
+			accts += fmt.Sprintf(" %s(role=%s)", ac.ID, ac.Role)
+		}
+		msgs = []llm.Message{
+			{Role: "system", Text: systemPrompt},
+			{Role: "user", Text: accts},
+		}
+		for _, m := range msgs {
+			tokens += estimateTokens(m.Text)
+		}
 	}
-	msgs := []llm.Message{
-		{Role: "system", Text: systemPrompt},
-		{Role: "user", Text: accts},
-	}
-	tokens := 0
-	for _, m := range msgs {
-		tokens += estimateTokens(m.Text)
-	}
+	// Capture the final conversation and token count on every return path for
+	// persistence (Transcript/TokensUsed). msgs and tokens are captured by
+	// reference, so the defer reads their values as of the return.
+	defer func() {
+		a.transcript = msgs
+		a.tokensUsed = tokens
+	}()
 	var (
 		dupStreak          int
 		unproductiveStreak int

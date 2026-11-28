@@ -76,7 +76,7 @@ func TestRun_EnumerateDNSRecordsTakeover(t *testing.T) {
 		llm.Response{Text: "done"},
 	)
 	ag := New(p, eng, store, recon.Surface{}, nil, config.Budgets{}, pol, []string{host}, "", nil,
-		NetworkOptions{EnableCT: true, Resolver: fake, CTDoer: ct})
+		NetworkOptions{EnableCT: true, Resolver: fake, CTDoer: ct}, PhaseOptions{})
 
 	require.NoError(t, ag.Run(context.Background()))
 
@@ -115,7 +115,7 @@ func TestRun_EnumerateDNSApexCNAMETakeover(t *testing.T) {
 		llm.Response{Text: "done"},
 	)
 	ag := New(p, eng, store, recon.Surface{}, nil, config.Budgets{}, pol, []string{host}, "", nil,
-		NetworkOptions{EnableCT: false, Resolver: fake})
+		NetworkOptions{EnableCT: false, Resolver: fake}, PhaseOptions{})
 
 	require.NoError(t, ag.Run(context.Background()))
 
@@ -148,7 +148,7 @@ func TestRun_EnumerateDNSDropsWildcardCTName(t *testing.T) {
 		llm.Response{Text: "done"},
 	)
 	ag := New(p, httpengine.New(nil, pol, 100), store, recon.Surface{}, nil, config.Budgets{}, pol,
-		[]string{"http://" + host}, "", nil, NetworkOptions{EnableCT: true, Resolver: fake, CTDoer: ct})
+		[]string{"http://" + host}, "", nil, NetworkOptions{EnableCT: true, Resolver: fake, CTDoer: ct}, PhaseOptions{})
 
 	require.NoError(t, ag.Run(context.Background()))
 
@@ -184,7 +184,7 @@ func TestRun_ScanPortsIncludesDiscoveredSubdomain(t *testing.T) {
 		llm.Response{Text: "done"},
 	)
 	ag := New(p, httpengine.New(nil, pol, 100), store, recon.Surface{}, nil, config.Budgets{}, pol,
-		[]string{"example.com"}, "", runner, NetworkOptions{Resolver: fake})
+		[]string{"example.com"}, "", runner, NetworkOptions{Resolver: fake}, PhaseOptions{})
 
 	require.NoError(t, ag.Run(context.Background()))
 
@@ -218,7 +218,7 @@ func TestRun_ScanPortsRecordsSensitiveService(t *testing.T) {
 		llm.Response{Text: "done"},
 	)
 	ag := New(p, httpengine.New(nil, pol, 100), store, recon.Surface{}, nil, config.Budgets{}, pol,
-		[]string{"db.example.com"}, "", runner, NetworkOptions{Resolver: fake})
+		[]string{"db.example.com"}, "", runner, NetworkOptions{Resolver: fake}, PhaseOptions{})
 
 	require.NoError(t, ag.Run(context.Background()))
 
@@ -242,7 +242,7 @@ func TestRun_NetworkToolsSkipGracefully(t *testing.T) {
 		llm.Response{Text: "done"},
 	)
 	ag := New(p, httpengine.New(nil, pol, 100), store, recon.Surface{}, nil, config.Budgets{}, pol,
-		[]string{"http://a.test"}, "", runner, NetworkOptions{EnableCT: false, Resolver: fake})
+		[]string{"http://a.test"}, "", runner, NetworkOptions{EnableCT: false, Resolver: fake}, PhaseOptions{})
 
 	require.NoError(t, ag.Run(context.Background()))
 	assert.Empty(t, store.List(), "no findings should be recorded")

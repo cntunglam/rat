@@ -14,6 +14,7 @@ import (
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/lamcao/aipentest/internal/recon"
 	"github.com/lamcao/aipentest/internal/toolexec"
@@ -49,7 +50,7 @@ func setup(t *testing.T, maxReq int) env {
 }
 
 func (e env) agent(p llm.Provider, b config.Budgets) *Agent {
-	return New(p, e.eng, e.store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, b, nil, nil, "", nil, NetworkOptions{})
+	return New(p, e.eng, e.store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, b, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{})
 }
 
 func call(id, name string, args any) llm.ToolCall {
@@ -167,7 +168,7 @@ func TestRun_ReconSecretValuesRedactedToProvider(t *testing.T) {
 		Endpoints:       []string{"/api/x"},
 		FrontendSecrets: []recon.SecretCandidate{{Value: awsKey, Kind: "aws_access_key", SourceURL: "http://t/app.js"}},
 	}
-	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
 		llm.Response{},
@@ -237,7 +238,7 @@ func TestRun_ErroredHTTPRequestDoesNotBecomeFindingEvidence(t *testing.T) {
 	accts := []config.Account{{ID: "alice", Role: "user", BearerToken: rawToken}, {ID: "bob", Role: "user", BearerToken: "bobtoken"}}
 	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
 	store := finding.NewStore()
-	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
+	ag := New(nil, httpengine.New(accts, pol, 20), store, recon.Surface{}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{})
 
 	res := srv.URL + "/secret"
 	p := llm.NewFake(
@@ -442,7 +443,7 @@ func TestRun_XSSMalformedArgsDoesNotCrash(t *testing.T) {
 }
 
 func scanSurfaceAgent(t *testing.T, e env, cands ...recon.SecretCandidate) (*Agent, *llm.FakeProvider) {
-	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
+	ag := New(nil, e.eng, e.store, recon.Surface{FrontendSecrets: cands}, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "scan_frontend_secrets", nil)}},
 		llm.Response{},
@@ -531,7 +532,7 @@ func extAgent(e env, r toolexec.Runner, pol *policy.Engine, targets []string, re
 	}
 	rs = append(rs, llm.Response{Text: "done"})
 	p := llm.NewFake(rs...)
-	return New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, pol, targets, repo, r, NetworkOptions{}), p
+	return New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, pol, targets, repo, r, NetworkOptions{}, PhaseOptions{}), p
 }
 
 func TestRun_RunNucleiRecordsFindings(t *testing.T) {
@@ -773,7 +774,7 @@ func TestRun_SurfaceSourceURLQueryStrippedToProvider(t *testing.T) {
 		Endpoints:       []string{"https://app/api?id=1&session=LEAKTOKEN#frag"},
 		FrontendSecrets: []recon.SecretCandidate{{Value: "someval", Kind: "token", SourceURL: "https://app/x?token=LEAKTOKEN"}},
 	}
-	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{})
+	ag := New(nil, e.eng, e.store, surface, []config.Account{{ID: "alice"}, {ID: "bob"}}, config.Budgets{}, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{})
 	p := llm.NewFake(
 		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
 		llm.Response{},
@@ -799,4 +800,173 @@ func TestRedactEndpointURL_DropsUserinfo(t *testing.T) {
 	assert.NotContains(t, got, "hunter2")
 	assert.NotContains(t, got, "user")
 	assert.Contains(t, got, "id=REDACTED")
+}
+
+// -- Task 3: phase-scoped agent ------------------------------------------------
+
+// sqliHitServer returns a server emulating a SQL-injectable endpoint (odd quote
+// count -> SQL error) that counts every hit, so a test can prove a check did or
+// did not run.
+func sqliHitServer(t *testing.T, hits *int) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*hits++
+		id := r.URL.Query().Get("id")
+		if strings.Count(id, "'")%2 == 1 {
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte("You have an error in your SQL syntax; check the manual near '''"))
+			return
+		}
+		_, _ = w.Write([]byte("item " + id))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func toolNameSet(defs []llm.ToolDef) map[string]bool {
+	names := map[string]bool{}
+	for _, d := range defs {
+		names[d.Name] = true
+	}
+	return names
+}
+
+func TestDispatch_DiscoverModeHasNoIntrusiveTools(t *testing.T) {
+	names := toolNameSet(toolDefsFor("discover"))
+	assert.True(t, names["propose_action"], "discover must offer propose_action")
+	for _, intrusive := range []string{"test_sqli", "compare_access", "test_unauthenticated_access", "test_reflected_xss"} {
+		assert.False(t, names[intrusive], "discover must not offer %s", intrusive)
+	}
+	// Passive discovery scanners remain available.
+	for _, passive := range []string{"recon", "http_request", "record_finding", "run_nuclei", "scan_ports"} {
+		assert.True(t, names[passive], "discover should offer %s", passive)
+	}
+}
+
+func TestRun_DiscoverProposesActions(t *testing.T) {
+	e := setup(t, 20)
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "propose_action", map[string]string{
+			"class": "sql-injection", "target": "http://h/s", "param": "q", "rationale": "dynamic param",
+		})}},
+		llm.Response{Text: "done"},
+	)
+	ag := New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{Phase: "discover"})
+	require.NoError(t, ag.Run(context.Background()))
+	prop := ag.Proposed()
+	require.Len(t, prop, 1)
+	assert.Equal(t, plan.StatusProposed, prop[0].Status)
+	assert.False(t, prop[0].Mutating, "a GET-class sql-injection proposal is non-mutating")
+	assert.Equal(t, "sql-injection", prop[0].Class)
+	assert.NotEmpty(t, prop[0].ID)
+}
+
+func TestDispatch_ExecuteRefusesUnapprovedTarget(t *testing.T) {
+	hits := 0
+	srv := sqliHitServer(t, &hits)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	item := plan.Item{Class: "sql-injection", Target: srv.URL + "/item", Param: "id", Status: plan.StatusApproved}
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}})
+	// Same in-scope host, DIFFERENT path: scope allows it, but no approved plan item covers it.
+	out, err := ag.dispatch(context.Background(), call("1", "test_sqli", map[string]string{"url": srv.URL + "/OTHER?id=1", "param": "id"}))
+	require.NoError(t, err)
+	assert.Contains(t, out, "refused: no approved plan item")
+	assert.Equal(t, 0, hits, "no check must run for an unapproved target")
+	assert.Empty(t, ag.candidates, "no candidate must be recorded")
+}
+
+func TestDispatch_ExecuteRunsApprovedTargetPayloadFree(t *testing.T) {
+	hits := 0
+	srv := sqliHitServer(t, &hits)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	item := plan.Item{Class: "sql-injection", Target: srv.URL + "/item", Param: "id", Status: plan.StatusApproved}
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}})
+	// ANY payload value in the query is allowed: the gate matches on class+target+param, not the payload.
+	out, err := ag.dispatch(context.Background(), call("1", "test_sqli", map[string]string{"url": srv.URL + "/item?id=whatever", "param": "id"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Greater(t, hits, 0, "the approved check must actually run")
+	require.Len(t, ag.candidates, 1, "the approved check must produce a candidate")
+}
+
+func TestDispatch_ExecuteGateNegatives(t *testing.T) {
+	hits := 0
+	srv := sqliHitServer(t, &hits)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	newAgent := func(item plan.Item, phase string) *Agent {
+		return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
+			[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: phase, Plan: []plan.Item{item}})
+	}
+	approved := plan.Item{Class: "sql-injection", Target: srv.URL + "/item", Param: "id", Status: plan.StatusApproved}
+
+	t.Run("wrong param", func(t *testing.T) {
+		hits = 0
+		ag := newAgent(approved, "execute")
+		out, err := ag.dispatch(context.Background(), call("1", "test_sqli", map[string]string{"url": srv.URL + "/item?name=x", "param": "name"}))
+		require.NoError(t, err)
+		assert.Contains(t, out, "refused: no approved plan item")
+		assert.Equal(t, 0, hits)
+	})
+	t.Run("different class tool on approved target", func(t *testing.T) {
+		hits = 0
+		ag := newAgent(approved, "execute")
+		out, err := ag.dispatch(context.Background(), call("1", "test_reflected_xss", map[string]string{"url": srv.URL + "/item?id=1", "param": "id"}))
+		require.NoError(t, err)
+		assert.Contains(t, out, "refused: no approved plan item")
+		assert.Equal(t, 0, hits)
+	})
+	for _, st := range []plan.Status{plan.StatusProposed, plan.StatusRejected, plan.StatusExecuted} {
+		t.Run("status "+string(st)+" is not approved", func(t *testing.T) {
+			hits = 0
+			item := approved
+			item.Status = st
+			ag := newAgent(item, "execute")
+			out, err := ag.dispatch(context.Background(), call("1", "test_sqli", map[string]string{"url": srv.URL + "/item?id=1", "param": "id"}))
+			require.NoError(t, err)
+			assert.Contains(t, out, "refused: no approved plan item")
+			assert.Equal(t, 0, hits)
+		})
+	}
+	t.Run("intrusive tool rejected in discover phase", func(t *testing.T) {
+		hits = 0
+		ag := newAgent(approved, "discover")
+		_, err := ag.dispatch(context.Background(), call("1", "test_sqli", map[string]string{"url": srv.URL + "/item?id=1", "param": "id"}))
+		require.Error(t, err, "test_sqli must not be dispatchable in discover phase")
+		assert.Equal(t, 0, hits)
+	})
+	t.Run("unknown phase refuses every tool", func(t *testing.T) {
+		ag := newAgent(approved, "Execute") // not a recognized phase
+		_, err := ag.dispatch(context.Background(), call("1", "recon", nil))
+		require.Error(t, err, "an unknown phase must expose no tools")
+	})
+}
+
+func TestRun_SeedsTokensAndTranscript(t *testing.T) {
+	e := setup(t, 20)
+	seed := []llm.Message{{Role: "system", Text: "seeded system prompt"}, {Role: "user", Text: "prior phase context"}}
+	p := llm.NewFake(llm.Response{Text: "done"})
+	ag := New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, nil, nil, "", nil, NetworkOptions{},
+		PhaseOptions{SeedTokens: 1000, SeedTranscript: seed})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.GreaterOrEqual(t, ag.TokensUsed(), 1000, "token count must be seeded by SeedTokens")
+	tr := ag.Transcript()
+	require.NotEmpty(t, tr)
+	assert.Equal(t, "seeded system prompt", tr[0].Text, "the seeded transcript must lead the message list")
+}
+
+func TestNew_LegacyPhaseEmptyUnchanged(t *testing.T) {
+	legacy := toolDefsFor("")
+	full := toolDefs()
+	require.Len(t, legacy, len(full), "legacy phase must expose exactly the current full tool set")
+	names := toolNameSet(legacy)
+	for _, d := range full {
+		assert.True(t, names[d.Name], "legacy must include %s", d.Name)
+	}
+	assert.False(t, names["propose_action"], "legacy must not expose propose_action")
 }

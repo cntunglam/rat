@@ -13,6 +13,7 @@ import (
 	"github.com/lamcao/aipentest/internal/httpengine"
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/netscan"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
 
@@ -46,6 +47,92 @@ func toolDefs() []llm.ToolDef {
 	}
 }
 
+// proposeActionDef is the discover-phase tool the model uses to PROPOSE an
+// intrusive test instead of running it. The proposal is persisted for human
+// approval; nothing is executed. Intrusive tests (SQLi, XSS, access-control
+// checks) are not offered in discover, so this is the only way to queue one.
+func proposeActionDef() llm.ToolDef {
+	return llm.ToolDef{Name: "propose_action",
+		Description: "Propose an intrusive test for human approval (discover phase). Nothing runs now: the test is only queued. Use one of the record_finding vulnerability classes for class, the in-scope URL from recon for target, and the query parameter name (if any) for param.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"class":{"type":"string"},"target":{"type":"string"},"param":{"type":"string"},"rationale":{"type":"string"}},"required":["class","target","rationale"]}`)}
+}
+
+// discoverTools and executeTools name the tools each phase exposes. discover is
+// propose-only plus passive detection; execute offers the intrusive checks (each
+// still hard-gated in dispatch against the approved plan) plus the plumbing they
+// need. propose_action is discover-only; the discovery scanners are discover-only.
+var (
+	discoverTools = map[string]bool{
+		"recon": true, "http_request": true, "scan_frontend_secrets": true,
+		"scan_source_secrets": true, "run_nuclei": true, "enumerate_dns": true,
+		"scan_ports": true, "record_finding": true,
+	}
+	executeTools = map[string]bool{
+		"http_request": true, "compare_access": true, "test_unauthenticated_access": true,
+		"test_sqli": true, "test_reflected_xss": true, "record_finding": true,
+	}
+)
+
+// toolDefsFor returns the tools advertised for a phase. "" is legacy (the full
+// current set, unchanged). An unrecognised phase returns NO tools, so a
+// misconfigured phase fails closed rather than exposing intrusive tools.
+func toolDefsFor(phase string) []llm.ToolDef {
+	switch phase {
+	case "":
+		return toolDefs()
+	case "discover":
+		out := filterToolDefs(discoverTools)
+		return append(out, proposeActionDef())
+	case "execute":
+		return filterToolDefs(executeTools)
+	default:
+		return nil
+	}
+}
+
+// filterToolDefs returns the full tool defs whose names are in allow, preserving
+// order.
+func filterToolDefs(allow map[string]bool) []llm.ToolDef {
+	var out []llm.ToolDef
+	for _, d := range toolDefs() {
+		if allow[d.Name] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// toolAllowedInPhase reports whether a tool name may be dispatched in the
+// current phase. Legacy ("") allows the full set. It is a dispatch-level guard
+// so a model that emits a tool the phase does not advertise (e.g. test_sqli in
+// discover) is refused rather than reaching the check.
+func (a *Agent) toolAllowedInPhase(name string) bool {
+	if a.phase == "" {
+		return true
+	}
+	for _, d := range toolDefsFor(a.phase) {
+		if d.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// executeGate enforces the execute-phase approval gate for one intrusive check.
+// It returns a non-empty refusal string (and the caller must run no check and
+// record nothing) when the phase is execute and no approved plan item covers
+// (class, target, param). In any other phase it is a no-op. class is derived
+// from the tool name, never from model arguments.
+func (a *Agent) executeGate(class, target, param string) string {
+	if a.phase != "execute" {
+		return ""
+	}
+	if a.approvedFor(class, target, param) {
+		return ""
+	}
+	return fmt.Sprintf("refused: no approved plan item for %s %s", class, target)
+}
+
 func marshal(v any) (string, error) {
 	b, err := json.Marshal(v)
 	return string(b), err
@@ -54,6 +141,13 @@ func marshal(v any) (string, error) {
 // dispatch runs one tool call and returns the raw (unredacted) result text.
 // httpengine.ErrBudget is returned wrapped so the loop can stop cleanly.
 func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
+	// Phase-level hard guard: a model may only emit a tool its phase advertises.
+	// This is the second line (after toolDefsFor) that stops an execute-phase
+	// intrusive tool from being run in discover, or anything running under an
+	// unrecognised phase. Returned as an error so stall detection counts it.
+	if !a.toolAllowedInPhase(tc.Name) {
+		return "", fmt.Errorf("tool %q is not available in the %q phase", tc.Name, a.phase)
+	}
 	switch tc.Name {
 	case "recon":
 		// The provider never sees raw frontend secret values; a.surface stays raw.
@@ -96,6 +190,9 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
+		if ref := a.executeGate("broken-access-control", args.URL, ""); ref != "" {
+			return ref, nil
+		}
 		f, err := checks.CompareAccess(a.eng, args.OwnerID, args.OtherID, args.URL)
 		return a.checkResult(f, err)
 	case "test_unauthenticated_access":
@@ -104,6 +201,9 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		if ref := a.executeGate("missing-authentication", args.URL, ""); ref != "" {
+			return ref, nil
 		}
 		f, err := checks.CheckUnauthenticatedAccess(a.eng, args.URL)
 		return a.checkResult(f, err)
@@ -115,6 +215,9 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
+		if ref := a.executeGate("sql-injection", args.URL, args.Param); ref != "" {
+			return ref, nil
+		}
 		f, err := checks.CheckSQLi(a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
 	case "test_reflected_xss":
@@ -124,6 +227,9 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		if ref := a.executeGate("reflected-xss", args.URL, args.Param); ref != "" {
+			return ref, nil
 		}
 		f, err := checks.CheckReflectedXSS(a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
@@ -179,6 +285,29 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		f.Unverified = !native
 		id := a.store.Add(f)
 		return marshal(map[string]string{"recorded": id})
+	case "propose_action":
+		var args struct {
+			Class     string `json:"class"`
+			Target    string `json:"target"`
+			Param     string `json:"param"`
+			Rationale string `json:"rationale"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// Reject junk so an empty-class or empty-target proposal never lands in
+		// the plan (it could never be matched or approved meaningfully).
+		if strings.TrimSpace(args.Class) == "" || strings.TrimSpace(args.Target) == "" {
+			return "", fmt.Errorf("invalid args: class and target are required")
+		}
+		// No HTTP method at propose time in Project 1, so Classify sees "": a
+		// known read-class proposal is non-mutating, everything else mutating.
+		item := plan.Item{
+			Class: args.Class, Target: args.Target, Param: args.Param, Rationale: args.Rationale,
+			Mutating: plan.Classify(args.Class, ""), Status: plan.StatusProposed, ID: plan.NewID(),
+		}
+		a.proposed = append(a.proposed, item)
+		return marshal(map[string]any{"proposed": item.ID, "class": item.Class, "target": item.Target, "mutating": item.Mutating})
 	default:
 		return "", fmt.Errorf("unknown tool %q", tc.Name)
 	}
@@ -410,7 +539,7 @@ func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native
 		// probe) must never vouch for an unrelated finding (e.g. reflected-xss).
 		// Classes are canonicalized so a model synonym (idor, sqli, xss) still
 		// matches the canonical class the native check emits.
-		if a.candidates[i].Endpoint == f.Endpoint && canonClass(a.candidates[i].Class) == canonClass(f.Class) {
+		if a.candidates[i].Endpoint == f.Endpoint && plan.CanonClass(a.candidates[i].Class) == plan.CanonClass(f.Class) {
 			return a.candidates[i].Evidence, true
 		}
 	}
@@ -421,28 +550,6 @@ func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native
 		return a.lastEvidence, false
 	}
 	return nil, false
-}
-
-// canonClass normalizes a vulnerability-class string and maps common synonyms
-// to the canonical class the native checks emit, so the credibility gate is not
-// defeated by the model labelling a finding with an equivalent name (e.g. idor
-// for broken-access-control). Unknown classes pass through in normalized form.
-func canonClass(s string) string {
-	n := strings.ToLower(strings.TrimSpace(s))
-	n = strings.ReplaceAll(n, "_", "-")
-	n = strings.ReplaceAll(n, " ", "-")
-	switch n {
-	case "idor", "bola", "bfla":
-		return "broken-access-control"
-	case "missing-authentication", "missing-auth", "unauthenticated-access", "unauthenticated", "no-authentication", "no-auth":
-		return "missing-authentication"
-	case "sqli", "sql-injection":
-		return "sql-injection"
-	case "xss", "reflected-xss":
-		return "reflected-xss"
-	default:
-		return n
-	}
 }
 
 // redactEvidence returns a deep copy of ev with secret-bearing string fields
