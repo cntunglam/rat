@@ -87,10 +87,15 @@ var (
 	gitConfigRe         = regexp.MustCompile(`(?i)\[core\]|repositoryformatversion`)
 	envFileRe           = regexp.MustCompile(`(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=`)
 	springActuatorEnvRe = regexp.MustCompile(`(?i)"?propertySources"?|"?activeProfiles"?`)
-	djangoDebugRe       = regexp.MustCompile(`(?i)you're seeing this error because you have[\s]+debug\s*=\s*true|<div id="traceback">|Django Version:|Request Method:.*Request URL:|DEBUG\s*=\s*True`)
-	lfiPasswdRe         = regexp.MustCompile(`(?m)^root:[^:]*:0:0:`)
-	lfiCandidateParams  = []string{"file", "page", "path", "template", "include", "doc"}
-	lfiTraversalCanary  = strings.Repeat("../", 10) + "etc/passwd"
+	// Only SOUND markers of the actual Django debug error page: the full
+	// explanatory sentence Django emits, and the debug page's traceback block.
+	// A bare mention of "DEBUG=True" (config docs, a log viewer, an SPA shell
+	// echoing the string) must NOT match — that would be a false native-verified
+	// finding, the exact failure this product guards against.
+	djangoDebugRe      = regexp.MustCompile(`(?i)you're seeing this error because you have[\s]+debug\s*=\s*true|<div id=['"]traceback['"]>`)
+	lfiPasswdRe        = regexp.MustCompile(`(?m)^root:[^:]*:0:0:`)
+	lfiCandidateParams = []string{"file", "page", "path", "template", "include", "doc"}
+	lfiTraversalCanary = strings.Repeat("../", 10) + "etc/passwd"
 )
 
 // rootURL reduces target to scheme://host (dropping any path, query and
@@ -130,6 +135,11 @@ func probeMarker(path string, re *regexp.Regexp, note string) func(context.Conte
 // runDjangoDebug requests a path that does not exist so a DEBUG=True Django
 // instance answers with its debug error page, and detects that page's distinctive
 // markers. The probe is a plain GET and mutates nothing.
+//
+// Two guards keep this from recording a false native-verified finding: the
+// response must be an error-page status (404/500 — Django's debug page appears
+// on an error, never a normal 200), and the body must carry a SOUND debug-page
+// marker (not a mere mention of the "DEBUG=True" string).
 func runDjangoDebug(_ context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
 	// A deterministic, unlikely path so the probe is reproducible and harmless.
 	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: rootURL(target) + "/aipentest-stack-probe-nonexistent"})
@@ -138,6 +148,12 @@ func runDjangoDebug(_ context.Context, eng *httpengine.Engine, target string) (b
 			return false, ev, nil
 		}
 		return false, ev, err
+	}
+	switch ev.Response.Status {
+	case 404, 500:
+		// Django renders its debug page on these error statuses.
+	default:
+		return false, ev, nil
 	}
 	if djangoDebugRe.MatchString(ev.Response.Body) {
 		ev.Note = appendNote(ev.Note, "the error page exposes a Django DEBUG=True traceback (stack frames, settings and source context leak to clients)")
