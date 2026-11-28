@@ -427,12 +427,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			prevCall = key
 			out, err := a.dispatch(ctx, tc)
 			if err == nil {
-				// An execute-gate refusal returns a nil error but did no work, so
-				// it must count as unproductive: otherwise a model that varies the
-				// refused target each turn resets the streak and loops to the
-				// iteration cap. (A phase-guard refusal returns an error and is
-				// already counted below.)
-				if strings.HasPrefix(out, gateRefusalPrefix) {
+				// An execute-gate or http_request-gate refusal returns a nil error
+				// but did no work, so it must count as unproductive: otherwise a
+				// model that varies the refused target each turn resets the streak
+				// and loops to the iteration cap. (A phase-guard refusal returns an
+				// error and is already counted below.)
+				if strings.HasPrefix(out, gateRefusalPrefix) || strings.HasPrefix(out, httpGateRefusalPrefix) {
 					unproductiveStreak++
 				} else {
 					unproductiveStreak = 0

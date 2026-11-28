@@ -71,6 +71,25 @@ func TestModelVerifier_ParsesAdvanceAndLoop(t *testing.T) {
 	assert.Equal(t, Decision{Action: "loop", To: "execute", Notes: "retest after fix"}, dec)
 }
 
+// Fix 3: the results gate must fail closed on an unparseable or unknown reply —
+// it must never advance (into verified) on garbage, matching the plan gate.
+func TestModelVerifier_ResultsGateFailsClosedOnGarbage(t *testing.T) {
+	w := resultsWS(t, finding.Finding{Title: "t", Class: "broken-access-control", Endpoint: "http://h/a", Active: true})
+	for _, reply := range []string{
+		"total nonsense, there is no json here",
+		`{"action":"frobnicate"}`,
+		`{"action":"loop","to":"nowhere"}`,
+		`{"action":"pause"}`,
+	} {
+		fake := llm.NewFake(llm.Response{Text: reply})
+		v := ModelVerifier{P: fake}
+		dec, err := v.ReviewResults(context.Background(), w)
+		require.Error(t, err, "reply %q must fail closed, not advance", reply)
+		assert.ErrorIs(t, err, ErrUnparseableResults)
+		assert.NotEqual(t, "advance", dec.Action, "a garbage reply must never advance into verified")
+	}
+}
+
 func TestModelVerifier_DefaultSafeRefusesMutating(t *testing.T) {
 	// AllowMutations is false: the model "approves" the mutating item, but the
 	// gate forces it to rejected. Only the non-mutating item may be approved.

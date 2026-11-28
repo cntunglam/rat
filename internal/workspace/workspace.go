@@ -80,7 +80,12 @@ type State struct {
 	// OutOfScopeBlocked accumulates, across phases, how many requests were
 	// refused as out of scope, so the final report can warn about it.
 	OutOfScopeBlocked int
-	UpdatedAt         time.Time
+	// PhaseOutcomes records, per phase name ("discover"/"execute"), why that
+	// phase's agent run stopped (the agent's Outcome()). The report consults it so
+	// a budget/stall/truncated/iteration-cap stop is never presented as a clean
+	// completed run just because the gate advanced.
+	PhaseOutcomes map[string]string
+	UpdatedAt     time.Time
 }
 
 // Workspace is an engagement directory plus its loaded state.

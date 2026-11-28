@@ -123,6 +123,71 @@ func (a *Agent) toolAllowedInPhase(name string) bool {
 // sync with executeGate's message.
 const gateRefusalPrefix = "refused: no approved plan item"
 
+// httpGateRefusalPrefix begins every http_request phase-gate refusal. Like
+// gateRefusalPrefix, the loop matches it to count a refusal as unproductive for
+// stall detection, so a model that keeps emitting mutating requests is stopped
+// instead of running to the iteration cap.
+const httpGateRefusalPrefix = "refused: http_request"
+
+// safeMethod normalizes an HTTP method the way the engine does (trim, upper, an
+// empty method defaults to GET), so the gate decides on the exact method that
+// will actually be sent.
+func safeMethod(method string) string {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		return "GET"
+	}
+	return m
+}
+
+// isIdempotentMethod reports whether a (normalized) method is read-only/safe.
+// GET/HEAD/OPTIONS are safe; every other method is treated as mutating and must
+// be gated.
+func isIdempotentMethod(method string) bool {
+	switch safeMethod(method) {
+	case "GET", "HEAD", "OPTIONS":
+		return true
+	}
+	return false
+}
+
+// approvedMutatingForTarget reports whether the already-approved plan authorises
+// a mutating raw http_request against target. It reuses the execute gate's target
+// canonicalization via plan.Matches and requires an approved, Mutating item; the
+// item's own class/param are passed so only the target has to match.
+func (a *Agent) approvedMutatingForTarget(target string) bool {
+	for _, it := range a.approvedPlan {
+		if it.Status == plan.StatusApproved && it.Mutating && plan.Matches(it, it.Class, target, it.Param) {
+			return true
+		}
+	}
+	return false
+}
+
+// httpRequestGate enforces the phase gate for a raw http_request, independently
+// of policy config. An idempotent (GET/HEAD/OPTIONS) request is always allowed.
+// A non-idempotent (mutating) request is refused in the discover phase
+// unconditionally — discovery is always non-destructive — and in the execute
+// phase unless an approved mutating plan item covers its target. The legacy ("")
+// phase is unchanged. A non-empty return is a refusal: the caller must send no
+// request and record nothing.
+func (a *Agent) httpRequestGate(method, target string) string {
+	if isIdempotentMethod(method) {
+		return ""
+	}
+	switch a.phase {
+	case "discover":
+		return fmt.Sprintf("%s with a mutating method (%s) is not allowed in the discover phase; propose it for approval and run it under execute", httpGateRefusalPrefix, safeMethod(method))
+	case "execute":
+		if a.approvedMutatingForTarget(target) {
+			return ""
+		}
+		return fmt.Sprintf("%s with a mutating method (%s) requires an approved mutating plan item for %s", httpGateRefusalPrefix, safeMethod(method), target)
+	default:
+		return "" // legacy single-phase mode: unchanged
+	}
+}
+
 // executeGate enforces the execute-phase approval gate for one intrusive check.
 // It returns a non-empty refusal string (and the caller must run no check and
 // record nothing) when the phase is execute and no approved plan item covers
@@ -167,6 +232,13 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// Phase gate: a mutating (non-idempotent) raw request is refused in discover
+		// unconditionally, and in execute without an approved mutating plan item, so
+		// "discover is non-destructive" and "no mutating action without an approved
+		// plan item" hold regardless of policy config. No request is made on refusal.
+		if ref := a.httpRequestGate(args.Method, args.URL); ref != "" {
+			return ref, nil
 		}
 		req := httpengine.Request{Method: args.Method, URL: args.URL, Headers: args.Headers, Body: args.Body}
 		var ev finding.Evidence

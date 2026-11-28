@@ -1057,3 +1057,67 @@ func TestTranscript_TrimsDanglingToolCallsOnMidBatchStop(t *testing.T) {
 	assert.True(t, sawAssistantTool, "a complete tool turn must be kept")
 	assert.True(t, sawToolResult, "the answered tool result must be kept")
 }
+
+// Fix 1: http_request is phase-gated independently of policy config. A mutating
+// (non-idempotent) raw request is refused in discover unconditionally and in
+// execute without an approved mutating plan item, and no request is made on a
+// refusal; an idempotent GET is always allowed.
+func TestDispatch_HTTPRequestMutationGate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	newAgent := func(phase string, items ...plan.Item) *Agent {
+		return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
+			[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: phase, Plan: items})
+	}
+	post := func(target string) llm.ToolCall {
+		return call("1", "http_request", map[string]string{"method": "POST", "url": target, "body": "x"})
+	}
+	target := srv.URL + "/thing"
+
+	t.Run("discover refuses a mutating method and makes no request", func(t *testing.T) {
+		ag := newAgent("discover")
+		out, err := ag.dispatch(context.Background(), post(target))
+		require.NoError(t, err)
+		assert.Contains(t, out, httpGateRefusalPrefix)
+		assert.Zero(t, ag.eng.RequestsUsed(), "no request budget may be spent on refusal")
+	})
+
+	t.Run("discover still allows an idempotent GET", func(t *testing.T) {
+		ag := newAgent("discover")
+		out, err := ag.dispatch(context.Background(), call("1", "http_request", map[string]string{"method": "GET", "url": srv.URL + "/g"}))
+		require.NoError(t, err)
+		assert.NotContains(t, out, "refused")
+		assert.Equal(t, 1, ag.eng.RequestsUsed(), "an idempotent request is sent")
+	})
+
+	t.Run("execute refuses a mutating method with only a non-mutating approved item", func(t *testing.T) {
+		safe := plan.Item{Class: "sql-injection", Target: target, Mutating: false, Status: plan.StatusApproved}
+		ag := newAgent("execute", safe)
+		out, err := ag.dispatch(context.Background(), post(target))
+		require.NoError(t, err)
+		assert.Contains(t, out, httpGateRefusalPrefix)
+		assert.Zero(t, ag.eng.RequestsUsed())
+	})
+
+	t.Run("execute refuses when the matching mutating item is only proposed", func(t *testing.T) {
+		proposed := plan.Item{Class: "account-takeover", Target: target, Mutating: true, Status: plan.StatusProposed}
+		ag := newAgent("execute", proposed)
+		out, err := ag.dispatch(context.Background(), post(target))
+		require.NoError(t, err)
+		assert.Contains(t, out, httpGateRefusalPrefix)
+		assert.Zero(t, ag.eng.RequestsUsed())
+	})
+
+	t.Run("execute allows a mutating method with an approved mutating item", func(t *testing.T) {
+		approved := plan.Item{Class: "account-takeover", Target: target, Mutating: true, Status: plan.StatusApproved}
+		ag := newAgent("execute", approved)
+		out, err := ag.dispatch(context.Background(), post(target))
+		require.NoError(t, err)
+		assert.NotContains(t, out, "refused")
+		assert.Equal(t, 1, ag.eng.RequestsUsed(), "the approved mutating request must actually be sent")
+	})
+}

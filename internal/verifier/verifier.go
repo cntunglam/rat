@@ -224,10 +224,17 @@ func (m ModelVerifier) ReviewPlan(ctx context.Context, w *workspace.Workspace) (
 	return Decision{Action: "advance", Notes: v.Notes}, nil
 }
 
+// ErrUnparseableResults is returned by ModelVerifier.ReviewResults when the
+// model's results-gate reply cannot be parsed or is not a recognised decision.
+// The results gate fails closed — it does NOT advance into verified — mirroring
+// the plan gate, so a garbage reply never rubber-stamps the findings as verified.
+var ErrUnparseableResults = errors.New("results gate reply could not be parsed")
+
 // ReviewResults sends a redacted summary of the findings to the model and returns
-// its advance/loop decision. A reply that is not a well-formed advance or a loop
-// to discover/execute advances (fail-forward to the report; the gate never
-// pauses and never loops on garbage).
+// its advance/loop decision. It fails closed: a reply that is neither a clean
+// advance nor a loop to discover/execute returns ErrUnparseableResults rather
+// than advancing, so the engagement is never marked verified on an unparseable or
+// unknown gate reply.
 func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace) (Decision, error) {
 	store, err := w.LoadResults()
 	if err != nil {
@@ -260,14 +267,19 @@ func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace
 	}
 	var d Decision
 	if err := parseJSONObject(resp.Text, &d); err != nil {
-		return Decision{Action: "advance"}, nil
+		// Fail closed: an unparseable gate reply must not advance into verified.
+		return Decision{}, fmt.Errorf("%w: %v", ErrUnparseableResults, err)
 	}
-	if d.Action == "loop" && (d.To == "discover" || d.To == "execute") {
+	switch {
+	case d.Action == "advance":
+		return Decision{Action: "advance", Notes: d.Notes}, nil
+	case d.Action == "loop" && (d.To == "discover" || d.To == "execute"):
 		return Decision{Action: "loop", To: d.To, Notes: d.Notes}, nil
+	default:
+		// An unknown action, a pause, or a loop to an invalid target is not a
+		// recognised decision: fail closed rather than silently advancing.
+		return Decision{}, fmt.Errorf("%w: unrecognised action %q (to=%q)", ErrUnparseableResults, d.Action, d.To)
 	}
-	// Anything else (advance, pause, or unrecognised) advances: the model gate
-	// must never pause, and must not loop on an invalid target.
-	return Decision{Action: "advance", Notes: d.Notes}, nil
 }
 
 // loadPlan returns the plan items, treating a missing plan file as empty.
