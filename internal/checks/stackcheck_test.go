@@ -44,6 +44,116 @@ func TestStackCheck_GitExposedDetectsAndEvidences(t *testing.T) {
 	})
 }
 
+// C1 regression: the env/git/spring marker checks must NOT fire a (often
+// critical) native-verified finding on an HTML 200 shell or a soft-404 catch-all
+// host, where reflected page content can contain a marker token. A real,
+// text/plain secrets file / git config still hits.
+func TestStackCheck_MarkerChecksRejectHTMLAndSoft404(t *testing.T) {
+	t.Run("env-exposed: HTML 200 with a content= line is NOT a hit", func(t *testing.T) {
+		// The body is served text/html but, reflected into the page, carries
+		// lines that WOULD satisfy the marker (a content= line plus KEY=value
+		// lines). Only the Content-Type guard stops the hit, so this pins that
+		// guard specifically (not the soft-404 or marker-tightening guards).
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.env" {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte("<!DOCTYPE html><html><head>\ncontent=\"spa-shell\"\nAPP_KEY=reflected\nDATABASE_URL=echoed\n</head><body>app</body></html>"))
+				return
+			}
+			w.WriteHeader(404)
+		})
+		check, _ := StackRegistry.Lookup("env-exposed")
+		hit, _, err := check.Run(context.Background(), eng, base)
+		require.NoError(t, err)
+		assert.False(t, hit, "an HTML 200 with a content= line must not satisfy env-exposed")
+	})
+
+	t.Run("git-exposed: HTML 200 containing [core]/repositoryformatversion is NOT a hit", func(t *testing.T) {
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.git/config" {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte(`<html><body>docs: a [core] section has repositoryformatversion = 0</body></html>`))
+				return
+			}
+			w.WriteHeader(404)
+		})
+		check, _ := StackRegistry.Lookup("git-exposed")
+		hit, _, err := check.Run(context.Background(), eng, base)
+		require.NoError(t, err)
+		assert.False(t, hit, "an HTML 200 echoing git-config tokens must not satisfy git-exposed")
+	})
+
+	t.Run("soft-404 host (200 on any path) is NOT a hit for any marker check", func(t *testing.T) {
+		// Catch-all: every path answers 200 text/plain, even with valid markers in
+		// the body. Only the soft-404 canary can explain the no-hit here.
+		eng, base := engineFor(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("[core]\nrepositoryformatversion = 0\nAPP_KEY=abc\nDB_PASSWORD=xyz\npropertySources activeProfiles\n"))
+		})
+		for _, id := range []string{"env-exposed", "git-exposed", "spring-actuator-env"} {
+			check, _ := StackRegistry.Lookup(id)
+			hit, _, err := check.Run(context.Background(), eng, base)
+			require.NoError(t, err)
+			assert.Falsef(t, hit, "%s must not fire against a soft-404 catch-all host", id)
+		}
+	})
+}
+
+// C1: the real-positive cases must still hit when the secrets file / git config
+// is served text/plain with structured content, and single-token or
+// single-section bodies must not.
+func TestStackCheck_MarkerChecksRealPositivesAndTightening(t *testing.T) {
+	plainServer := func(path, body string) (func(http.ResponseWriter, *http.Request)) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == path {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte(body))
+				return
+			}
+			w.WriteHeader(404)
+		}
+	}
+
+	t.Run("text/plain .env with multiple KEY=value lines is a hit", func(t *testing.T) {
+		eng, base := engineFor(t, plainServer("/.env", "APP_KEY=base64:abcdef\nDATABASE_URL=mysql://u:p@h/db\nDEBUG=0\n"))
+		check, _ := StackRegistry.Lookup("env-exposed")
+		hit, ev, err := check.Run(context.Background(), eng, base)
+		require.NoError(t, err)
+		assert.True(t, hit, "a structured text/plain .env must be detected")
+		assert.Equal(t, 200, ev.Response.Status)
+		assert.Contains(t, ev.Request.URL, "/.env")
+	})
+
+	t.Run("text/plain .env with a single bland ident= line is NOT a hit", func(t *testing.T) {
+		eng, base := engineFor(t, plainServer("/.env", "content=home\n"))
+		check, _ := StackRegistry.Lookup("env-exposed")
+		hit, _, err := check.Run(context.Background(), eng, base)
+		require.NoError(t, err)
+		assert.False(t, hit, "a single non-secret ident= line must not satisfy env-exposed")
+	})
+
+	t.Run("text/plain .git/config with [core] AND repositoryformatversion is a hit", func(t *testing.T) {
+		eng, base := engineFor(t, plainServer("/.git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"))
+		check, _ := StackRegistry.Lookup("git-exposed")
+		hit, ev, err := check.Run(context.Background(), eng, base)
+		require.NoError(t, err)
+		assert.True(t, hit, "a real text/plain git config must be detected")
+		assert.Contains(t, ev.Response.Body, "repositoryformatversion")
+	})
+
+	t.Run("text/plain body with [core] but no repositoryformatversion is NOT a hit", func(t *testing.T) {
+		eng, base := engineFor(t, plainServer("/.git/config", "[core]\n\tsomething = else\n"))
+		check, _ := StackRegistry.Lookup("git-exposed")
+		hit, _, err := check.Run(context.Background(), eng, base)
+		require.NoError(t, err)
+		assert.False(t, hit, "the [core] header alone must not satisfy git-exposed")
+	})
+}
+
 func TestStackCheck_DjangoDebugDetectsRealPageOnly(t *testing.T) {
 	check, ok := StackRegistry.Lookup("django-debug")
 	require.True(t, ok, "django-debug must be registered")

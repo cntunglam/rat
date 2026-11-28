@@ -66,9 +66,27 @@ func (h *History) Close() error { return h.db.Close() }
 
 func mask(s string) string { return llm.Redact(s) }
 
-// evidenceText renders evidence as masked text. Headers are redacted as
-// "key: value" lines so Authorization-style secrets are caught.
-func evidenceText(evs []finding.Evidence) string {
+// secretBodyMarker replaces a secrets-file evidence body in the durable history
+// so no raw secret is ever stored. A secrets-exposure finding's body IS the
+// secrets file (an .env with APP_KEY=/DATABASE_URL=, or a bare harvested
+// frontend token), and llm.Redact's narrow value regexes miss those, so the
+// body is stored as this marker rather than redacted in place.
+const secretBodyMarker = "[REDACTED secrets-file body]"
+
+// isSecretExposureClass reports whether a finding's class means its evidence
+// body is itself a secret (so the body must be stored as a marker, not masked).
+func isSecretExposureClass(class string) bool {
+	return class == "exposed-secret" || class == "exposed-secret-source"
+}
+
+// evidenceText renders evidence as masked text. Header values are redacted by
+// NAME first (llm.RedactHeaderValue catches Cookie/Set-Cookie and
+// credential-named headers that the value regexes miss), then the whole
+// "key: value" line is masked so Authorization: Basic/Token credentials are
+// still caught. For a secrets-exposure finding the request/response body is
+// replaced with a marker, because the body is a secrets file whose values
+// llm.Redact does not fully mask.
+func evidenceText(class string, evs []finding.Evidence) string {
 	var b strings.Builder
 	hdrs := func(m map[string]string) {
 		keys := make([]string, 0, len(m))
@@ -77,19 +95,26 @@ func evidenceText(evs []finding.Evidence) string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			b.WriteString(mask(k+": "+m[k]) + "\n")
+			b.WriteString(mask(k+": "+llm.RedactHeaderValue(k, m[k])) + "\n")
 		}
+	}
+	secretBody := isSecretExposureClass(class)
+	body := func(s string) string {
+		if secretBody {
+			return secretBodyMarker
+		}
+		return mask(s)
 	}
 	for _, e := range evs {
 		fmt.Fprintf(&b, "%s %s\n", e.Request.Method, mask(e.Request.URL))
 		hdrs(e.Request.Headers)
 		if e.Request.Body != "" {
-			b.WriteString(mask(e.Request.Body) + "\n")
+			b.WriteString(body(e.Request.Body) + "\n")
 		}
 		fmt.Fprintf(&b, "-> %d\n", e.Response.Status)
 		hdrs(e.Response.Headers)
 		if e.Response.Body != "" {
-			b.WriteString(mask(e.Response.Body) + "\n")
+			b.WriteString(body(e.Response.Body) + "\n")
 		}
 		if e.Note != "" {
 			b.WriteString("note: " + mask(e.Note) + "\n")
@@ -146,7 +171,7 @@ func (h *History) Append(eng Engagement, profiles map[string]techfp.TechProfile,
 		}
 		if _, err := tx.Exec(`INSERT INTO findings(engagement_id,class,severity,endpoint,verification,active,title,consequence,evidence) VALUES(?,?,?,?,?,?,?,?,?)`,
 			id, f.Class, f.Severity, mask(f.Endpoint), f.Verification, active,
-			mask(f.Title), mask(f.Consequence), evidenceText(f.Evidence)); err != nil {
+			mask(f.Title), mask(f.Consequence), evidenceText(f.Class, f.Evidence)); err != nil {
 			return err
 		}
 	}

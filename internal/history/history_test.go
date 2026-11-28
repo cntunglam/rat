@@ -71,3 +71,54 @@ func TestHistory_MasksSecretValues(t *testing.T) {
 	assert.Contains(t, title, "[REDACTED]")
 	assert.Contains(t, ev, "[REDACTED]")
 }
+
+// C2: a Cookie / Set-Cookie session credential is masked by NAME (llm.Redact's
+// value regexes miss `sessionid=...`), so the raw session value never reaches a
+// durable history row. history.db is the first durable store to persist
+// account-authenticated evidence, so this is the credibility/security seam.
+func TestHistory_MasksSessionCookies(t *testing.T) {
+	h := open(t)
+	const session = "sessionid=SECRETVAL-abc123"
+	const setCookie = "PHPSESSID=OTHERSECRET-9z; Path=/; HttpOnly"
+	f := finding.Finding{
+		Title: "Auth-gated resource", Class: "broken-access-control", Severity: "high",
+		Endpoint: "https://x.example.com/account",
+		Evidence: []finding.Evidence{{
+			Request:  finding.CapturedRequest{Method: "GET", URL: "https://x.example.com/account", Headers: map[string]string{"Cookie": session}},
+			Response: finding.CapturedResponse{Status: 200, Headers: map[string]string{"Set-Cookie": setCookie}},
+		}},
+	}
+	require.NoError(t, h.Append(Engagement{Name: "e", Target: "t", Outcome: "o"}, nil, []finding.Finding{f}))
+
+	var ev string
+	require.NoError(t, h.db.QueryRow(`SELECT evidence FROM findings`).Scan(&ev))
+	for _, s := range []string{"SECRETVAL-abc123", "OTHERSECRET-9z"} {
+		assert.NotContains(t, ev, s, "a raw session credential must never be stored")
+	}
+	assert.Contains(t, ev, "[REDACTED]")
+}
+
+// C2: a secrets-exposure finding's evidence body IS a secrets file whose
+// APP_KEY=/DATABASE_URL= values llm.Redact does not mask. The durable row must
+// store a marker instead of the raw body, so neither value is persisted.
+func TestHistory_MasksSecretsFileBody(t *testing.T) {
+	h := open(t)
+	const appKey = "base64:9f8e7d6c5b4aSECRET"
+	const dbURL = "postgres://admin:hunter2secret@db.internal/app"
+	f := finding.Finding{
+		Title: "Exposed .env file", Class: "exposed-secret", Severity: "critical",
+		Endpoint: "https://x.example.com/.env",
+		Evidence: []finding.Evidence{{
+			Request:  finding.CapturedRequest{Method: "GET", URL: "https://x.example.com/.env"},
+			Response: finding.CapturedResponse{Status: 200, Body: "APP_KEY=" + appKey + "\nDATABASE_URL=" + dbURL + "\n"},
+		}},
+	}
+	require.NoError(t, h.Append(Engagement{Name: "e", Target: "t", Outcome: "o"}, nil, []finding.Finding{f}))
+
+	var ev string
+	require.NoError(t, h.db.QueryRow(`SELECT evidence FROM findings`).Scan(&ev))
+	for _, s := range []string{appKey, dbURL, "hunter2secret"} {
+		assert.NotContains(t, ev, s, "a secrets-file value must never be stored")
+	}
+	assert.Contains(t, ev, "[REDACTED secrets-file body]")
+}

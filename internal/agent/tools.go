@@ -768,8 +768,8 @@ func redactEvidence(ev finding.Evidence) finding.Evidence {
 	ev.Note = llm.Redact(ev.Note)
 	ev.Request.Body = llm.Redact(ev.Request.Body)
 	ev.Response.Body = llm.Redact(ev.Response.Body)
-	ev.Request.Headers = redactHeaders(ev.Request.Headers)
-	ev.Response.Headers = redactHeaders(ev.Response.Headers)
+	ev.Request.Headers = llm.RedactHeaders(ev.Request.Headers)
+	ev.Response.Headers = llm.RedactHeaders(ev.Response.Headers)
 	return ev
 }
 
@@ -784,35 +784,10 @@ func redactEvidenceSlice(in []finding.Evidence) []finding.Evidence {
 	return out
 }
 
-// redactHeaders returns a NEW map with sensitive header values masked. The
-// key=value regex alone misses Cookie/Set-Cookie credentials (e.g. session=...)
-// and Basic/raw tokens, so sensitive headers are masked by name.
-func redactHeaders(h map[string]string) map[string]string {
-	if h == nil {
-		return nil
-	}
-	out := make(map[string]string, len(h))
-	for k, v := range h {
-		out[k] = redactHeaderValue(k, v)
-	}
-	return out
-}
-
-func redactHeaderValue(name, value string) string {
-	n := strings.ToLower(name)
-	switch {
-	case n == "cookie" || n == "set-cookie":
-		return "[REDACTED]"
-	case n == "authorization" || n == "proxy-authorization":
-		return llm.Redact(value) // preserves Bearer/Basic/Token masking
-	case strings.Contains(n, "token") || strings.Contains(n, "secret") ||
-		strings.Contains(n, "api-key") || strings.Contains(n, "apikey") ||
-		strings.Contains(n, "api_key") || strings.Contains(n, "password"):
-		return "[REDACTED]"
-	default:
-		return llm.Redact(value)
-	}
-}
+// Header redaction is shared with the history store as llm.RedactHeaders /
+// llm.RedactHeaderValue so both the cloud-provider evidence path and the
+// durable history rows mask Cookie/Set-Cookie and credential-named headers
+// identically.
 
 // redactSurface returns a copy of the recon surface with frontend secret values
 // masked; a bare secret (AKIA…, a JWT) has no key context for llm.Redact, so

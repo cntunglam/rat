@@ -1191,6 +1191,76 @@ func TestStackCheck_RefusedWithoutApprovedItem(t *testing.T) {
 	})
 }
 
+// I1: in EXECUTE mode the model must be TOLD what was approved, or it can never
+// supply the opaque check_id that run_stack_check requires and approved
+// stack-check items stay inert. The approved plan (class/target/check_id) must
+// appear in the initial messages sent to the provider, and a scripted run must
+// then actually invoke run_stack_check and record the native-verified finding.
+func TestExecute_SurfacesApprovedPlanToModel(t *testing.T) {
+	srv := gitConfigServer(t)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	item := plan.Item{Class: "exposed-vcs", Target: srv.URL, CheckID: "git-exposed", Status: plan.StatusApproved}
+
+	p := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "run_stack_check", map[string]string{"check_id": "git-exposed", "target": srv.URL})}},
+		llm.Response{StopReason: llm.StopEndTurn},
+	)
+	store := finding.NewStore()
+	ag := New(p, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: []plan.Item{item}})
+
+	require.NoError(t, ag.Run(context.Background()))
+
+	// The model's initial messages must carry the approved check_id and target.
+	require.NotEmpty(t, p.Calls)
+	var seen string
+	for _, m := range p.Calls[0].Msgs {
+		seen += m.Text + "\n"
+	}
+	assert.Contains(t, seen, "check_id=git-exposed", "the approved check_id must be surfaced to the model")
+	assert.Contains(t, seen, srv.URL, "the approved target must be surfaced to the model")
+
+	// The scripted run then actually invoked the check and recorded a
+	// native-verified finding — the end-to-end effect of Consumer 2.
+	fs := store.List()
+	require.Len(t, fs, 1, "the approved stack check must record exactly one finding")
+	assert.False(t, fs[0].Unverified, "a stack-check finding must be native-verified")
+	assert.Equal(t, "exposed-vcs", fs[0].Class)
+}
+
+// I1: a nil/empty approved plan adds NO plan message — the execute agent's
+// initial messages stay exactly system + accounts.
+func TestExecute_NoPlanMessageWhenPlanEmpty(t *testing.T) {
+	p := llm.NewFake(llm.Response{StopReason: llm.StopEndTurn})
+	ag := New(p, nil, finding.NewStore(), recon.Surface{}, []config.Account{{ID: "alice"}}, config.Budgets{},
+		nil, nil, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute"})
+	require.NoError(t, ag.Run(context.Background()))
+
+	require.NotEmpty(t, p.Calls)
+	msgs := p.Calls[0].Msgs
+	assert.Len(t, msgs, 2, "nil plan: exactly system + accounts, no plan message")
+	for _, m := range msgs {
+		assert.NotContains(t, m.Text, "Approved plan")
+	}
+}
+
+// I1: discover mode is unchanged — an approved plan set on a discover agent must
+// NOT inject the execute-phase approved-plan message.
+func TestDiscover_NoApprovedPlanMessage(t *testing.T) {
+	p := llm.NewFake(llm.Response{StopReason: llm.StopEndTurn})
+	item := plan.Item{Class: "exposed-vcs", Target: "https://h/", CheckID: "git-exposed", Status: plan.StatusApproved}
+	ag := New(p, nil, finding.NewStore(), recon.Surface{}, []config.Account{{ID: "alice"}}, config.Budgets{},
+		nil, nil, "", nil, NetworkOptions{}, PhaseOptions{Phase: "discover", Plan: []plan.Item{item}})
+	require.NoError(t, ag.Run(context.Background()))
+
+	require.NotEmpty(t, p.Calls)
+	for _, m := range p.Calls[0].Msgs {
+		assert.NotContains(t, m.Text, "Approved plan")
+	}
+}
+
 // A stack-check plan item proposed for approval is non-mutating, so it is
 // accepted by `approve --all-safe` and the default-safe model gate.
 func TestStackCheck_ClassifiedNonMutating(t *testing.T) {

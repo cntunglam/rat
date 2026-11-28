@@ -390,6 +390,41 @@ func techSummaryMessage(profiles map[string]techfp.TechProfile) string {
 	return b.String()
 }
 
+// approvedPlanMessage renders the execute-phase user message that lists the
+// APPROVED plan items the model must run, in plan order. For each item it names
+// the class, target, param (when set) and check_id (when set), and instructs
+// the model to run exactly those via the matching tool (run_stack_check with the
+// check_id for a stack-check item). Only StatusApproved items are listed — a
+// proposed/rejected item would only invite a gate refusal and a stall. The
+// target is emitted verbatim so the string round-trips through the execute gate
+// unchanged. Returns "" when no item is approved, so a nil/empty plan adds no
+// message.
+func approvedPlanMessage(items []plan.Item) string {
+	var b strings.Builder
+	n := 0
+	for _, it := range items {
+		if it.Status != plan.StatusApproved {
+			continue
+		}
+		if n == 0 {
+			b.WriteString("Approved plan to execute. Run EXACTLY these items, each via its matching tool " +
+				"(use run_stack_check with the check_id for a stack-check item); do not run anything else:")
+		}
+		n++
+		b.WriteString("\n- class=" + it.Class + " target=" + it.Target)
+		if it.Param != "" {
+			b.WriteString(" param=" + it.Param)
+		}
+		if it.CheckID != "" {
+			b.WriteString(" check_id=" + it.CheckID)
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return b.String()
+}
+
 // Run executes the loop until the model stops calling tools or a budget is hit.
 // Budget exhaustion (requests, duration, tokens) ends the run cleanly with nil.
 func (a *Agent) Run(ctx context.Context) error {
@@ -421,6 +456,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		if a.phase == "discover" {
 			if sum := techSummaryMessage(a.techProfiles); sum != "" {
 				msgs = append(msgs, llm.Message{Role: "user", Text: sum})
+			}
+		}
+		// Execute: tell the model exactly what was APPROVED. The gate already
+		// holds the approved plan (Consumer 2), but without being told the model
+		// cannot supply the opaque check_id run_stack_check requires, nor know
+		// which targets/params are approved — so approved items would never be
+		// invoked. This is informational only; the fail-closed gate is unchanged.
+		// On a resumed/looped execute run (seed transcript present) this message is
+		// already carried forward in the seed, so it is added only on a fresh start.
+		if a.phase == "execute" {
+			if msg := approvedPlanMessage(a.approvedPlan); msg != "" {
+				msgs = append(msgs, llm.Message{Role: "user", Text: msg})
 			}
 		}
 		for _, m := range msgs {

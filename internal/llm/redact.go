@@ -1,6 +1,9 @@
 package llm
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 const redacted = "[REDACTED]"
 
@@ -26,4 +29,42 @@ func Redact(s string) string {
 	s = assignRe.ReplaceAllString(s, "${1}"+redacted)
 	s = emailRe.ReplaceAllString(s, redacted)
 	return s
+}
+
+// RedactHeaders returns a NEW map with sensitive header values masked by NAME.
+// The value-assignment regexes in Redact alone miss Cookie/Set-Cookie session
+// credentials (e.g. sessionid=...) and raw tokens, so sensitive headers are
+// masked by name here. It is shared by the agent (evidence sent to the cloud
+// provider) and the history store (durable rows) so both apply identical
+// name-aware masking. The input map is never mutated.
+func RedactHeaders(h map[string]string) map[string]string {
+	if h == nil {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		out[k] = RedactHeaderValue(k, v)
+	}
+	return out
+}
+
+// RedactHeaderValue masks a single header value by its NAME: Cookie/Set-Cookie
+// and token/secret/apikey/password-named headers are replaced wholesale (their
+// values are session credentials or secrets that the value regexes do not
+// recognise), an Authorization value keeps its Bearer/Basic/Token masking via
+// Redact, and any other value is passed through Redact unchanged otherwise.
+func RedactHeaderValue(name, value string) string {
+	n := strings.ToLower(name)
+	switch {
+	case n == "cookie" || n == "set-cookie":
+		return redacted
+	case n == "authorization" || n == "proxy-authorization":
+		return Redact(value) // preserves Bearer/Basic/Token masking
+	case strings.Contains(n, "token") || strings.Contains(n, "secret") ||
+		strings.Contains(n, "api-key") || strings.Contains(n, "apikey") ||
+		strings.Contains(n, "api_key") || strings.Contains(n, "password"):
+		return redacted
+	default:
+		return Redact(value)
+	}
 }

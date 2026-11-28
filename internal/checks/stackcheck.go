@@ -2,6 +2,8 @@ package checks
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"net/url"
 	"regexp"
@@ -39,17 +41,17 @@ func (r Registry) Lookup(id string) (StackCheck, bool) {
 var StackRegistry = Registry{
 	"spring-actuator-env": {
 		ID: "spring-actuator-env", Class: "exposed-config", Severity: "high",
-		Run: probeMarker("/actuator/env", springActuatorEnvRe,
+		Run: probeMarker("/actuator/env", springActuatorEnvRe.MatchString,
 			"GET /actuator/env returned 200 exposing the Spring Boot environment (property sources and active profiles)"),
 	},
 	"git-exposed": {
 		ID: "git-exposed", Class: "exposed-vcs", Severity: "high",
-		Run: probeMarker("/.git/config", gitConfigRe,
+		Run: probeMarker("/.git/config", gitConfigMatch,
 			"GET /.git/config returned 200 with git-config contents; the repository metadata (and likely history) is exposed"),
 	},
 	"env-exposed": {
 		ID: "env-exposed", Class: "exposed-secret", Severity: "critical",
-		Run: probeMarker("/.env", envFileRe,
+		Run: probeMarker("/.env", envFileMatch,
 			"GET /.env returned 200 containing KEY=value environment lines; application secrets are likely exposed"),
 	},
 	"django-debug": {
@@ -84,8 +86,15 @@ func ProposedItem(checkID, target string) (plan.Item, bool) {
 }
 
 var (
-	gitConfigRe         = regexp.MustCompile(`(?i)\[core\]|repositoryformatversion`)
-	envFileRe           = regexp.MustCompile(`(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=`)
+	// git-config markers: BOTH the [core] section header AND the
+	// repositoryformatversion key must be present together. Either alone (e.g. a
+	// 200 HTML page that happens to contain "[core]") must NOT satisfy the marker.
+	gitCoreRe    = regexp.MustCompile(`(?i)\[core\]`)
+	gitRepoVerRe = regexp.MustCompile(`(?i)repositoryformatversion`)
+	// env-file markers: a structured secrets file, not a single reflected
+	// `ident=` line. See envFileMatch: ≥2 KEY=value lines, or a known secret key.
+	envAssignRe    = regexp.MustCompile(`(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\S`)
+	envSecretKeyRe = regexp.MustCompile(`(?im)^\s*[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|DATABASE_URL|DB_[A-Za-z0-9_]*|CREDENTIAL|PRIVATE)[A-Za-z0-9_]*\s*=`)
 	springActuatorEnvRe = regexp.MustCompile(`(?i)"?propertySources"?|"?activeProfiles"?`)
 	// Only SOUND markers of the actual Django debug error page: the full
 	// explanatory sentence Django emits, and the debug page's traceback block.
@@ -112,19 +121,82 @@ func rootURL(target string) string {
 	return u.Scheme + "://" + u.Host
 }
 
+// gitConfigMatch reports a .git/config body: the [core] section header AND the
+// repositoryformatversion key must BOTH be present, so a 200 page that merely
+// contains one token (e.g. a soft-404 HTML shell) never satisfies it.
+func gitConfigMatch(body string) bool {
+	return gitCoreRe.MatchString(body) && gitRepoVerRe.MatchString(body)
+}
+
+// envFileMatch reports a real .env secrets file. It requires structure — at
+// least two KEY=value assignment lines, OR a single assignment to a known
+// secret-ish key — so that a lone reflected `ident=value` (e.g. an HTML
+// `content="…"` attribute) never satisfies the marker.
+func envFileMatch(body string) bool {
+	if len(envAssignRe.FindAllString(body, 2)) >= 2 {
+		return true
+	}
+	return envSecretKeyRe.MatchString(body)
+}
+
+// responseIsHTML reports whether the captured response declares an HTML
+// Content-Type (case-insensitive header lookup). A real .env and .git/config
+// are text/plain and /actuator/env is JSON; an HTML response is a SPA/soft-404
+// shell whose reflected content must never back a native-verified finding.
+func responseIsHTML(r finding.CapturedResponse) bool {
+	for k, v := range r.Headers {
+		if strings.EqualFold(k, "Content-Type") {
+			return strings.Contains(strings.ToLower(v), "html")
+		}
+	}
+	return false
+}
+
+// soft404 probes a random nonexistent path under root and reports whether the
+// host answered it 200 (a catch-all / soft-404 host). It mirrors recon's
+// soft-404 canary. The returned error is the engine/transport error, if any.
+func soft404(eng *httpengine.Engine, root string) (bool, error) {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: root + "/" + hex.EncodeToString(rnd[:])})
+	if err != nil {
+		return false, err
+	}
+	return ev.Response.Status == 200, nil
+}
+
 // probeMarker returns a Run that GETs rootURL(target)+path and reports a hit
-// when the response is 200 and its body matches re. A 401/403 (ErrAuthFailed)
-// is treated as "not exposed", not an error.
-func probeMarker(path string, re *regexp.Regexp, note string) func(context.Context, *httpengine.Engine, string) (bool, finding.Evidence, error) {
+// when the response is 200, its Content-Type is NOT HTML, and its body
+// satisfies match. Two guards keep a soft-404/SPA host from fabricating a
+// (often critical) native-verified finding from reflected page content:
+//
+//   - a soft-404 guard — a catch-all host that answers 200 for a random
+//     nonexistent path is treated as no-hit (any marker would reflect, not
+//     prove exposure); and
+//   - a Content-Type guard — a real .env/.git/config is text/plain and
+//     /actuator/env is JSON, so an HTML 200 is rejected outright.
+//
+// A 401/403 (ErrAuthFailed) on the marker probe is "not exposed", not an error.
+// On the canary, ErrAuthFailed means the host requires auth (not a catch-all),
+// so the real probe proceeds; any other canary error is propagated.
+func probeMarker(path string, match func(string) bool, note string) func(context.Context, *httpengine.Engine, string) (bool, finding.Evidence, error) {
 	return func(_ context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: rootURL(target) + path})
+		root := rootURL(target)
+		soft, err := soft404(eng, root)
+		if err != nil && !errors.Is(err, httpengine.ErrAuthFailed) {
+			return false, finding.Evidence{}, err
+		}
+		if soft {
+			return false, finding.Evidence{}, nil
+		}
+		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: root + path})
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return false, ev, nil
 			}
 			return false, ev, err
 		}
-		if ev.Response.Status == 200 && re.MatchString(ev.Response.Body) {
+		if ev.Response.Status == 200 && !responseIsHTML(ev.Response) && match(ev.Response.Body) {
 			ev.Note = appendNote(ev.Note, note)
 			return true, ev, nil
 		}
