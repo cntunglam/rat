@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"strings"
+	"os"
 	"sync"
 	"time"
 
@@ -94,6 +94,15 @@ func dsn(path string, readOnly bool) string {
 
 // Open eagerly opens/creates the audit database at path and its schema.
 func Open(path string) (*Log, error) {
+	// Pre-create the file with 0o600 so the audit trail — redacted, but still
+	// operational data — is never world-readable (the sqlite driver would create
+	// it 0o644). O_RDWR (not O_CREATE alone) makes this fail with EISDIR when the
+	// path is a directory, so an unopenable path still returns an error.
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err != nil {
+		return nil, err
+	} else {
+		f.Close()
+	}
 	db, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {
 		return nil, err
@@ -123,12 +132,11 @@ func (l *Log) Log(e Event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	target := e.Target
-	if strings.Contains(target, "://") {
-		target = llm.RedactURL(target)
-	} else {
-		target = llm.Redact(target)
-	}
+	// Target is always run through RedactURL: a finding event sets Target to a
+	// model-supplied endpoint that may be schemeless (e.g. "reset?token=SECRET"),
+	// and RedactURL strips the ?/# tail (where an unkeyed secret rides) that plain
+	// Redact would leave intact. RedactURL handles the non-URL case itself.
+	target := llm.RedactURL(e.Target)
 	var reqs any
 	if e.ReqsUsed != 0 {
 		reqs = e.ReqsUsed
@@ -138,7 +146,7 @@ func (l *Log) Log(e Event) {
 VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		time.Now().UTC().Format(time.RFC3339), e.Phase, e.Kind, e.SpanID,
 		nullable(e.ParentID), nullable(target), llm.Redact(e.Summary),
-		nullable(llm.Redact(e.Detail)), nullable(e.Outcome), reqs)
+		nullable(llm.Redact(e.Detail)), nullable(llm.Redact(e.Outcome)), reqs)
 	if err != nil {
 		warn(err)
 	}

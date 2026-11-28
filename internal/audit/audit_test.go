@@ -130,6 +130,56 @@ func TestLog_RedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestLog_RedactsSchemelessTarget(t *testing.T) {
+	// A finding event sets Target to a model-supplied endpoint that can be
+	// schemeless. The ?secret tail must be stripped regardless of the key name,
+	// including the keyed "token" case (whose key name must not survive either).
+	l, p := openTemp(t)
+	l.Log(Event{Phase: "exec", Kind: "finding", SpanID: "s", Target: "reset?token=SECRET"})
+	l.Log(Event{Phase: "exec", Kind: "finding", SpanID: "s", Target: "reset?sid=SECRET"})
+	l.Close()
+	got, _ := Query(p, Filter{})
+	if len(got) != 2 {
+		t.Fatalf("rows %d", len(got))
+	}
+	for _, e := range got {
+		if strings.Contains(e.Target, "SECRET") || strings.Contains(e.Target, "token") || strings.Contains(e.Target, "sid") {
+			t.Fatalf("schemeless target not redacted: %q", e.Target)
+		}
+	}
+}
+
+func TestLog_RedactsOutcome(t *testing.T) {
+	// finding events set Outcome to the model's free-text class; a secret there
+	// must be redacted like every other model-supplied string.
+	l, p := openTemp(t)
+	l.Log(Event{Phase: "exec", Kind: "finding", SpanID: "s", Summary: "x", Outcome: "token=SECRET"})
+	l.Close()
+	got, _ := Query(p, Filter{})
+	if len(got) != 1 {
+		t.Fatal("no row")
+	}
+	if strings.Contains(got[0].Outcome, "SECRET") {
+		t.Fatalf("outcome not redacted: %q", got[0].Outcome)
+	}
+}
+
+func TestOpen_CreatesDBWith0600(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.db")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("audit.db mode = %o, want 600", perm)
+	}
+}
+
 func TestLog_PanicInWriteIsSwallowed(t *testing.T) {
 	l, _ := openTemp(t)
 	l.Close()
