@@ -48,7 +48,8 @@ func resolveBin(opts Options) (string, error) {
 }
 
 type rodBrowser struct {
-	browser *rod.Browser
+	browser  *rod.Browser
+	launcher *launcher.Launcher
 }
 
 // NewRodBrowser launches a headless Chrome using an already-installed binary.
@@ -60,20 +61,30 @@ func NewRodBrowser(opts Options) (Browser, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := launcher.New().Bin(bin).Headless(true)
+	// Leakless(true) makes rod's helper kill Chrome if this process dies. It
+	// extracts an embedded helper locally (no network); use Leakless(false) as
+	// the escape hatch for AV-restricted or read-only-FS environments.
+	l := launcher.New().Bin(bin).Headless(true).Leakless(true)
 	u, err := l.Launch()
 	if err != nil {
+		l.Cleanup()
 		return nil, fmt.Errorf("browserrecon: launch: %w", err)
 	}
 	b := rod.New().ControlURL(u)
 	if err := b.Connect(); err != nil {
 		l.Kill()
+		l.Cleanup()
 		return nil, fmt.Errorf("browserrecon: connect: %w", err)
 	}
-	return &rodBrowser{browser: b}, nil
+	return &rodBrowser{browser: b, launcher: l}, nil
 }
 
-func (r *rodBrowser) Close() error { return r.browser.Close() }
+// Close closes the browser and removes the launcher's temp user-data-dir.
+func (r *rodBrowser) Close() error {
+	err := r.browser.Close()
+	r.launcher.Cleanup()
+	return err
+}
 
 type rodPage struct {
 	links   []string
@@ -101,6 +112,7 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	if err := page.WaitLoad(); err != nil {
 		return nil, err
 	}
+	// TODO(Task 2): populate out.reqs (hijack) and out.sess.BearerToken.
 	out := &rodPage{}
 	res, err := page.Eval(`() => ({
 		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
@@ -120,6 +132,7 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	for k, v := range res.Value.Get("ls").Map() {
 		out.sess.LocalStorage[k] = v.Str()
 	}
+	// Cookies are best-effort: a failure here is deliberately ignored.
 	cookies, err := page.Cookies([]string{url})
 	if err == nil {
 		for _, c := range cookies {

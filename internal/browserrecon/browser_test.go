@@ -7,13 +7,14 @@ import (
 )
 
 func TestFakeBrowser_RenderReturnsPage(t *testing.T) {
-	want := fakePage{
+	want := FakePage{
 		Requests:   []Request{{Method: "GET", URL: "https://x.test/api", ResourceType: "XHR"}},
 		LinkList:   []string{"https://x.test/a"},
 		ScriptList: []ScriptBody{{URL: "https://x.test/app.js", Body: "var a=1"}},
 		Sess:       Session{BearerToken: "tok"},
 	}
-	var b Browser = &FakeBrowser{Pages: map[string]fakePage{"https://x.test/": want}}
+	fb := NewFakeBrowser(map[string]FakePage{"https://x.test/": want})
+	var b Browser = fb
 	p, err := b.Render(context.Background(), "https://x.test/")
 	if err != nil {
 		t.Fatal(err)
@@ -33,8 +34,18 @@ func TestFakeBrowser_RenderReturnsPage(t *testing.T) {
 	if _, err := b.Render(context.Background(), "https://missing.test/"); err == nil {
 		t.Fatal("expected error for unknown page")
 	}
+	if len(fb.Rendered) != 2 || fb.Rendered[0] != "https://x.test/" || fb.Rendered[1] != "https://missing.test/" {
+		t.Fatalf("rendered: %v", fb.Rendered)
+	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNewRodBrowser_BadExplicitBinPath(t *testing.T) {
+	b, err := NewRodBrowser(Options{BinPath: "/nonexistent/chrome-binary"})
+	if err == nil || b != nil {
+		t.Fatalf("expected error and nil browser, got %v, %v", b, err)
 	}
 }
 
