@@ -88,12 +88,12 @@ func headerValue(h map[string]string, name string) (string, bool) {
 // landed on a 200 login page (the engine returns usable evidence then). A real
 // auth failure (401/403) or any other non-2xx is N/A (ok=false, err=nil). Only
 // a genuine transport/engine error (scope, budget, network) is returned.
-func postureProbe(eng *httpengine.Engine, target, accountID string, extra map[string]string) (ev finding.Evidence, ok bool, err error) {
+func postureProbe(ctx context.Context, eng *httpengine.Engine, target, accountID string, extra map[string]string) (ev finding.Evidence, ok bool, err error) {
 	req := httpengine.Request{Method: "GET", URL: rootURL(target), Headers: extra}
 	if accountID == "" {
-		ev, err = eng.DoAnonymous(req)
+		ev, err = eng.DoAnonymous(ctx, req)
 	} else {
-		ev, err = eng.Do(accountID, req)
+		ev, err = eng.Do(ctx, accountID, req)
 	}
 	if err != nil && !errors.Is(err, httpengine.ErrAuthFailed) {
 		return ev, false, err
@@ -135,8 +135,8 @@ var securityHeaderGaps = map[string]headerGap{
 
 // runSecurityHeaders GETs the web root and grades the response's security
 // headers. A non-2xx response is not applicable and yields no findings.
-func runSecurityHeaders(_ context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
-	ev, ok, err := postureProbe(eng, target, "", nil)
+func runSecurityHeaders(ctx context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
+	ev, ok, err := postureProbe(ctx, eng, target, "", nil)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -263,7 +263,7 @@ var cookieGaps = map[string]cookieGap{
 // runCookieSecurity grades session-cookie flags on the anonymous root
 // response and, when accountID is set, on an authenticated one (cookies set
 // after login are the ones that matter). Non-2xx / auth-failed probes are N/A.
-func runCookieSecurity(_ context.Context, eng *httpengine.Engine, target, accountID string) ([]finding.Finding, error) {
+func runCookieSecurity(ctx context.Context, eng *httpengine.Engine, target, accountID string) ([]finding.Finding, error) {
 	accounts := []string{""}
 	if accountID != "" {
 		accounts = append(accounts, accountID)
@@ -271,7 +271,7 @@ func runCookieSecurity(_ context.Context, eng *httpengine.Engine, target, accoun
 	var out []finding.Finding
 	seen := map[string]bool{}
 	for _, acct := range accounts {
-		ev, ok, err := postureProbe(eng, target, acct, nil)
+		ev, ok, err := postureProbe(ctx, eng, target, acct, nil)
 		if err != nil {
 			return out, err
 		}
@@ -336,8 +336,8 @@ const corsTestOrigin = "https://aipentest-cors-probe.example"
 
 // runCORS sends one GET to the web root with a foreign Origin header and
 // grades the Access-Control-Allow-* response. Non-2xx / auth-failed is N/A.
-func runCORS(_ context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
-	ev, ok, err := postureProbe(eng, target, "", map[string]string{"Origin": corsTestOrigin})
+func runCORS(ctx context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
+	ev, ok, err := postureProbe(ctx, eng, target, "", map[string]string{"Origin": corsTestOrigin})
 	if err != nil || !ok {
 		return nil, err
 	}

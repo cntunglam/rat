@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -22,7 +23,7 @@ import (
 // (the injected `<marker>` became a real element). Escaped reflection, non-reflection and non-HTML content types yield
 // nil, nil. A baseline fetch of the original value confirms the marker is not
 // already present. Engine errors are returned to the caller.
-func CheckReflectedXSS(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
+func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
 	if param == "" {
 		return nil, errors.New("CheckReflectedXSS requires a non-empty param")
 	}
@@ -42,7 +43,7 @@ func CheckReflectedXSS(eng *httpengine.Engine, rawURL, param string) (*finding.F
 		q.Set(param, value)
 		pu := *u
 		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: pu.String()})
+		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
 		if err != nil {
 			return ev, fmt.Errorf("probe %s on %s: %w", param, rawURL, err)
 		}

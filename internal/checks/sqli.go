@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,7 +66,7 @@ func sqlErrorSignature(body string) string {
 // Engine errors (ErrBlocked, ErrBudget, transport) are returned to the caller.
 // An auth failure (401/403/login redirect) on the baseline is returned wrapped
 // as httpengine.ErrAuthFailed; on a probe it is treated as no signal.
-func CheckSQLi(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
+func CheckSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
 	if param == "" {
 		return nil, errors.New("CheckSQLi requires a non-empty param")
 	}
@@ -82,7 +83,7 @@ func CheckSQLi(eng *httpengine.Engine, rawURL, param string) (*finding.Finding, 
 		q.Set(param, value)
 		pu := *u
 		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: pu.String()})
+		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil

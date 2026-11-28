@@ -3,6 +3,7 @@
 package checks
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +38,7 @@ import (
 //     not data: for the owner it is an auth failure (wrapped error), for the
 //     other account it is a denial (no finding).
 //   - ownerID and otherID must be non-empty and different (else error).
-func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string) (*finding.Finding, error) {
+func CompareAccess(ctx context.Context, eng *httpengine.Engine, ownerID, otherID, resourceURL string) (*finding.Finding, error) {
 	if ownerID == "" || otherID == "" {
 		return nil, errors.New("CompareAccess requires non-empty ownerID and otherID")
 	}
@@ -46,7 +47,7 @@ func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string)
 	}
 	req := httpengine.Request{Method: "GET", URL: resourceURL}
 
-	ownerEv, err := eng.Do(ownerID, req)
+	ownerEv, err := eng.Do(ctx, ownerID, req)
 	if err != nil {
 		if errors.Is(err, httpengine.ErrAuthFailed) {
 			return nil, fmt.Errorf("owner account %q failed authentication fetching %s (token dead or expired?): %w", ownerID, resourceURL, err)
@@ -60,7 +61,7 @@ func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string)
 		return nil, fmt.Errorf("owner account %q got a login/error page (session dead?) for %s: %w", ownerID, resourceURL, httpengine.ErrAuthFailed)
 	}
 
-	otherEv, err := eng.Do(otherID, req)
+	otherEv, err := eng.Do(ctx, otherID, req)
 	if err != nil {
 		if errors.Is(err, httpengine.ErrAuthFailed) {
 			return nil, nil // access denied: properly scoped
@@ -90,8 +91,8 @@ func CompareAccess(eng *httpengine.Engine, ownerID, otherID, resourceURL string)
 // CheckUnauthenticatedAccess GETs resourceURL with no credentials. A 2xx
 // response with a non-empty body that is not a login page yields a
 // missing-authentication finding; 401/403/login redirects yield nil, nil.
-func CheckUnauthenticatedAccess(eng *httpengine.Engine, resourceURL string) (*finding.Finding, error) {
-	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: resourceURL})
+func CheckUnauthenticatedAccess(ctx context.Context, eng *httpengine.Engine, resourceURL string) (*finding.Finding, error) {
+	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: resourceURL})
 	if err != nil {
 		if errors.Is(err, httpengine.ErrAuthFailed) {
 			return nil, nil

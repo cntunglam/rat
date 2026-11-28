@@ -4,15 +4,18 @@
 package httpengine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/lamcao/aipentest/internal/audit"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/policy"
@@ -49,6 +52,7 @@ type Engine struct {
 	blockedScope atomic.Int64 // requests denied for being out of scope
 	blockedOther atomic.Int64 // requests denied by other policy (read-only, blocked path)
 	client       *http.Client
+	audit        audit.Sink // nil = no audit logging
 }
 
 // BlockedOutOfScope reports how many requests the engine refused because the
@@ -84,6 +88,10 @@ func New(accounts []config.Account, pol *policy.Engine, maxRequests int) *Engine
 	}
 	return e
 }
+
+// SetAudit installs the audit sink that receives one "http" event per request.
+// nil (the default) disables logging.
+func (e *Engine) SetAudit(s audit.Sink) { e.audit = s }
 
 // SeedRequests presets the consumed-request counter so the engagement-wide
 // budget carries across phases: a later phase's engine starts where the prior
@@ -131,25 +139,53 @@ func (e *Engine) reserve() bool {
 	}
 }
 
-// Do sends req authenticated as the named account.
-func (e *Engine) Do(accountID string, req Request) (finding.Evidence, error) {
+// Do sends req authenticated as the named account. ctx carries only the audit
+// span for correlation; it does not cancel the request.
+func (e *Engine) Do(ctx context.Context, accountID string, req Request) (finding.Evidence, error) {
 	acct, ok := e.accounts[accountID]
 	if !ok {
 		return finding.Evidence{}, fmt.Errorf("unknown account %q", accountID)
 	}
-	return e.do(&acct, req)
+	return e.do(ctx, &acct, req)
 }
 
 // DoAnonymous sends req with no account auth.
-func (e *Engine) DoAnonymous(req Request) (finding.Evidence, error) {
-	return e.do(nil, req)
+func (e *Engine) DoAnonymous(ctx context.Context, req Request) (finding.Evidence, error) {
+	return e.do(ctx, nil, req)
 }
 
-func (e *Engine) do(acct *config.Account, req Request) (finding.Evidence, error) {
+// logHTTP emits one http audit event. It never records headers or bodies, and
+// the raw URL goes only in Target (audit.Log redacts it).
+func (e *Engine) logHTTP(ctx context.Context, method, rawURL, token, outcome string) {
+	if e.audit == nil {
+		return
+	}
+	sp, ok := audit.SpanFrom(ctx)
+	if !ok {
+		sp = audit.Span{ID: audit.NewSpanID(), Phase: "unknown"}
+	}
+	e.audit.Log(audit.Event{
+		Phase: sp.Phase, Kind: "http", SpanID: sp.ID, ParentID: sp.ParentID,
+		Target: rawURL, Summary: method + " " + token, Outcome: outcome,
+		ReqsUsed: e.RequestsUsed(),
+	})
+}
+
+func (e *Engine) do(ctx context.Context, acct *config.Account, req Request) (ev finding.Evidence, err error) {
 	method := strings.ToUpper(req.Method)
 	if method == "" {
 		method = http.MethodGet
 	}
+	token, outcome := "error", "error"
+	defer func() {
+		switch {
+		case errors.Is(err, ErrBlocked), errors.Is(err, ErrBudget):
+			token, outcome = "blocked", "blocked"
+		case ev.Response.Status != 0:
+			token, outcome = strconv.Itoa(ev.Response.Status), "ok"
+		}
+		e.logHTTP(ctx, method, req.URL, token, outcome)
+	}()
 	if d := e.pol.Check(method, req.URL); !d.Allowed {
 		if strings.Contains(d.Reason, "out of scope") {
 			e.blockedScope.Add(1)
@@ -177,7 +213,7 @@ func (e *Engine) do(acct *config.Account, req Request) (finding.Evidence, error)
 		return finding.Evidence{}, ErrBudget
 	}
 
-	ev := finding.Evidence{Request: finding.CapturedRequest{
+	ev = finding.Evidence{Request: finding.CapturedRequest{
 		Method: method, URL: req.URL, Headers: flatten(hr.Header), Body: req.Body,
 	}}
 	resp, err := e.client.Do(hr)

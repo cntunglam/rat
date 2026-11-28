@@ -1,6 +1,7 @@
 package netscan
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -74,7 +75,7 @@ var takeoverSigs = []takeoverSig{
 //     (httpengine.ErrBlocked / ErrBudget), which are propagated unchanged.
 //   - a high-severity subdomain-takeover finding when both the CNAME and the
 //     body signature match.
-func CheckTakeover(eng *httpengine.Engine, sub Subdomain) (*finding.Finding, error) {
+func CheckTakeover(ctx context.Context, eng *httpengine.Engine, sub Subdomain) (*finding.Finding, error) {
 	if sub.CNAME == "" {
 		return nil, nil
 	}
@@ -89,7 +90,7 @@ func CheckTakeover(eng *httpengine.Engine, sub Subdomain) (*finding.Finding, err
 		return nil, nil // CNAME is not a known provider: do not probe this host.
 	}
 
-	ev, err := fetch(eng, sub.Name)
+	ev, err := fetch(ctx, eng, sub.Name)
 	if err != nil {
 		if errors.Is(err, httpengine.ErrBlocked) || errors.Is(err, httpengine.ErrBudget) {
 			return nil, err // policy/budget: surface to the caller.
@@ -129,13 +130,13 @@ func CheckTakeover(eng *httpengine.Engine, sub Subdomain) (*finding.Finding, err
 //
 // A plain-http-only host therefore costs two budget units (the failed https
 // attempt, then the http fetch).
-func fetch(eng *httpengine.Engine, name string) (finding.Evidence, error) {
-	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: "https://" + name})
+func fetch(ctx context.Context, eng *httpengine.Engine, name string) (finding.Evidence, error) {
+	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: "https://" + name})
 	if err == nil {
 		return ev, nil
 	}
 	if errors.Is(err, httpengine.ErrBlocked) || errors.Is(err, httpengine.ErrBudget) || errors.Is(err, httpengine.ErrAuthFailed) {
 		return finding.Evidence{}, err
 	}
-	return eng.DoAnonymous(httpengine.Request{Method: "GET", URL: "http://" + name})
+	return eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: "http://" + name})
 }

@@ -319,9 +319,9 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		var ev finding.Evidence
 		var err error
 		if args.AccountID == "" {
-			ev, err = a.eng.DoAnonymous(req)
+			ev, err = a.eng.DoAnonymous(ctx, req)
 		} else {
-			ev, err = a.eng.Do(args.AccountID, req)
+			ev, err = a.eng.Do(ctx, args.AccountID, req)
 		}
 		// A request that errored (blocked/auth-failed/budget) must never be
 		// retained as evidence: a 401/403/blocked capture cannot back a finding.
@@ -345,7 +345,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if ref := a.executeGate("broken-access-control", args.URL, ""); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CompareAccess(a.eng, args.OwnerID, args.OtherID, args.URL)
+		f, err := checks.CompareAccess(ctx, a.eng, args.OwnerID, args.OtherID, args.URL)
 		return a.checkResult(f, err)
 	case "test_unauthenticated_access":
 		var args struct {
@@ -357,7 +357,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if ref := a.executeGate("missing-authentication", args.URL, ""); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckUnauthenticatedAccess(a.eng, args.URL)
+		f, err := checks.CheckUnauthenticatedAccess(ctx, a.eng, args.URL)
 		return a.checkResult(f, err)
 	case "test_sqli":
 		var args struct {
@@ -370,7 +370,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if ref := a.executeGate("sql-injection", args.URL, args.Param); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckSQLi(a.eng, args.URL, args.Param)
+		f, err := checks.CheckSQLi(ctx, a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
 	case "test_reflected_xss":
 		var args struct {
@@ -383,7 +383,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		if ref := a.executeGate("reflected-xss", args.URL, args.Param); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckReflectedXSS(a.eng, args.URL, args.Param)
+		f, err := checks.CheckReflectedXSS(ctx, a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
 	case "run_stack_check":
 		var args struct {
@@ -721,7 +721,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 				continue
 			}
 			checkedTakeover[sub.Name] = struct{}{}
-			f, err := netscan.CheckTakeover(a.eng, sub)
+			f, err := netscan.CheckTakeover(ctx, a.eng, sub)
 			if err != nil {
 				// Budget exhaustion must end the run: record what we have, then
 				// propagate so the loop reports the request-budget outcome. A
@@ -746,7 +746,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 			if _, done := checkedTakeover[host]; !done {
 				checkedTakeover[host] = struct{}{}
 				apex := netscan.Subdomain{Name: host, CNAME: cnames[0], IPs: res.Records["A"]}
-				f, err := netscan.CheckTakeover(a.eng, apex)
+				f, err := netscan.CheckTakeover(ctx, a.eng, apex)
 				if err != nil {
 					if errors.Is(err, httpengine.ErrBudget) {
 						if _, rerr := a.recordToolFindings(takeovers, false, true); rerr != nil {

@@ -248,7 +248,7 @@ func TestProbeHost_BudgetExhaustionKeepsPartialSignals(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
 	eng := httpengine.New(nil, pol, 3) // canary, favicon, /wp-login.php, then exhausted
 	c := &collector{}
-	err := c.probeHost(eng, u.Host, srv.URL)
+	err := c.probeHost(context.Background(), eng, u.Host, srv.URL)
 	require.ErrorIs(t, err, httpengine.ErrBudget)
 	sig := c.out.Signals[u.Host]
 	assert.NotEmpty(t, sig.FaviconHash)

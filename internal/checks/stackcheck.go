@@ -155,10 +155,10 @@ func responseIsHTML(r finding.CapturedResponse) bool {
 // soft404 probes a random nonexistent path under root and reports whether the
 // host answered it 200 (a catch-all / soft-404 host). It mirrors recon's
 // soft-404 canary. The returned error is the engine/transport error, if any.
-func soft404(eng *httpengine.Engine, root string) (bool, error) {
+func soft404(ctx context.Context, eng *httpengine.Engine, root string) (bool, error) {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: root + "/" + hex.EncodeToString(rnd[:])})
+	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: root + "/" + hex.EncodeToString(rnd[:])})
 	if err != nil {
 		return false, err
 	}
@@ -180,16 +180,16 @@ func soft404(eng *httpengine.Engine, root string) (bool, error) {
 // On the canary, ErrAuthFailed means the host requires auth (not a catch-all),
 // so the real probe proceeds; any other canary error is propagated.
 func probeMarker(path string, match func(string) bool, note string) func(context.Context, *httpengine.Engine, string) (bool, finding.Evidence, error) {
-	return func(_ context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
+	return func(ctx context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
 		root := rootURL(target)
-		soft, err := soft404(eng, root)
+		soft, err := soft404(ctx, eng, root)
 		if err != nil && !errors.Is(err, httpengine.ErrAuthFailed) {
 			return false, finding.Evidence{}, err
 		}
 		if soft {
 			return false, finding.Evidence{}, nil
 		}
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: root + path})
+		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: root + path})
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return false, ev, nil
@@ -212,9 +212,9 @@ func probeMarker(path string, match func(string) bool, note string) func(context
 // response must be an error-page status (404/500 — Django's debug page appears
 // on an error, never a normal 200), and the body must carry a SOUND debug-page
 // marker (not a mere mention of the "DEBUG=True" string).
-func runDjangoDebug(_ context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
+func runDjangoDebug(ctx context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
 	// A deterministic, unlikely path so the probe is reproducible and harmless.
-	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: rootURL(target) + "/aipentest-stack-probe-nonexistent"})
+	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: rootURL(target) + "/aipentest-stack-probe-nonexistent"})
 	if err != nil {
 		if errors.Is(err, httpengine.ErrAuthFailed) {
 			return false, ev, nil
@@ -238,7 +238,7 @@ func runDjangoDebug(_ context.Context, eng *httpengine.Engine, target string) (b
 // canary (reading /etc/passwd) and reports a hit when the response contains the
 // passwd signature. It injects into each existing query parameter of target, or,
 // when target has none, tries a small set of common LFI parameter names.
-func runPHPLFI(_ context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
+func runPHPLFI(ctx context.Context, eng *httpengine.Engine, target string) (bool, finding.Evidence, error) {
 	u, err := url.Parse(strings.TrimSpace(target))
 	if err != nil || u.Host == "" {
 		return false, finding.Evidence{}, nil
@@ -260,7 +260,7 @@ func runPHPLFI(_ context.Context, eng *httpengine.Engine, target string) (bool, 
 		pq.Set(p, lfiTraversalCanary)
 		probe := base
 		probe.RawQuery = pq.Encode()
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: probe.String()})
+		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: probe.String()})
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				continue

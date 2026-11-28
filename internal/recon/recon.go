@@ -140,7 +140,7 @@ func (c *collector) captureSignals(host string, headers map[string]string, body 
 // was fetched from. All requests go through the engine. Budget policy: a
 // host is probed only if, after paying probeCost, at least half of the total
 // budget would remain for the attack phases.
-func (c *collector) probe(eng *httpengine.Engine, origins map[string]string) {
+func (c *collector) probe(ctx context.Context, eng *httpengine.Engine, origins map[string]string) {
 	hosts := make([]string, 0, len(origins))
 	for h := range origins {
 		hosts = append(hosts, h)
@@ -150,7 +150,7 @@ func (c *collector) probe(eng *httpengine.Engine, origins map[string]string) {
 		if eng.RequestsRemaining()-probeCost < eng.MaxRequests()/2 {
 			return
 		}
-		if errors.Is(c.probeHost(eng, h, origins[h]), httpengine.ErrBudget) {
+		if errors.Is(c.probeHost(ctx, eng, h, origins[h]), httpengine.ErrBudget) {
 			return
 		}
 	}
@@ -158,12 +158,12 @@ func (c *collector) probe(eng *httpengine.Engine, origins map[string]string) {
 
 // probeHost probes one host, persisting whatever was captured even if the
 // budget runs out part-way (ErrBudget is returned after persisting).
-func (c *collector) probeHost(eng *httpengine.Engine, host, origin string) error {
+func (c *collector) probeHost(ctx context.Context, eng *httpengine.Engine, host, origin string) error {
 	hs := c.sig(host)
 	defer func() { c.out.Signals[host] = hs }()
 
 	get := func(p string) (*finding.CapturedResponse, error) {
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: origin + p})
+		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: origin + p})
 		if err != nil {
 			return nil, err
 		}
@@ -310,7 +310,7 @@ crawl:
 		if err != nil {
 			continue
 		}
-		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: it.url})
+		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: it.url})
 		if err != nil {
 			if errors.Is(err, httpengine.ErrBudget) {
 				break crawl
@@ -365,7 +365,7 @@ crawl:
 		c.harvestJS(body, it.url)
 	}
 	if ctx.Err() == nil {
-		c.probe(eng, origins)
+		c.probe(ctx, eng, origins)
 	}
 	if apiSpecPath != "" {
 		paths, err := specPaths(apiSpecPath)

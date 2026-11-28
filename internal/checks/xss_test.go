@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"errors"
 	"html"
 	"net/http"
@@ -18,7 +19,7 @@ func TestCheckReflectedXSS_FlagsUnescapedHTMLReflection(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(`<input value="` + r.URL.Query().Get("q") + `">`))
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "reflected-xss", f.Class)
@@ -35,7 +36,7 @@ func TestCheckReflectedXSS_NoFindingWhenEscaped(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<p>` + html.EscapeString(r.URL.Query().Get("q")) + `</p>`))
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -45,7 +46,7 @@ func TestCheckReflectedXSS_NoFindingForJSONContentType(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(r.URL.Query().Get("q")))
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -55,7 +56,7 @@ func TestCheckReflectedXSS_NoFindingWhenNotReflected(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<p>static</p>`))
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -65,7 +66,7 @@ func TestCheckReflectedXSS_UniqueMarkerNoCollision(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<p>xss guide: "><xss></p>`))
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -80,7 +81,7 @@ func TestCheckReflectedXSS_UsesGetOnly(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(r.URL.Query().Get("q")))
 	})
-	_, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	_, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	mu.Lock()
 	defer mu.Unlock()
@@ -92,7 +93,7 @@ func TestCheckReflectedXSS_UsesGetOnly(t *testing.T) {
 
 func TestCheckReflectedXSS_PropagatesEngineError(t *testing.T) {
 	eng, _ := engineFor(t, func(w http.ResponseWriter, r *http.Request) {})
-	f, err := CheckReflectedXSS(eng, "http://out-of-scope.example/s?q=1", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, "http://out-of-scope.example/s?q=1", "q")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, httpengine.ErrBlocked))
 	assert.Nil(t, f)
@@ -114,7 +115,7 @@ func TestCheckReflectedXSS_FlagsElementContextWithEscapedQuote(t *testing.T) {
 	eng, base := xssApp(t, "text/html", func(q string) string {
 		return "<div>" + strings.ReplaceAll(q, `"`, "&quot;") + "</div>"
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "reflected-xss", f.Class)
@@ -124,7 +125,7 @@ func TestCheckReflectedXSS_NoFindingInQuotedAttributeEscapingOnlyQuote(t *testin
 	eng, base := xssApp(t, "text/html", func(q string) string {
 		return `<input value="` + strings.ReplaceAll(q, `"`, "&quot;") + `">`
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -133,14 +134,14 @@ func TestCheckReflectedXSS_NoFindingInScriptStringContext(t *testing.T) {
 	eng, base := xssApp(t, "text/html", func(q string) string {
 		return `<script>var q = "` + strings.ReplaceAll(q, `"`, `\"`) + `";</script>`
 	})
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
 
 func TestCheckReflectedXSS_FlagsWithEmptyContentType(t *testing.T) {
 	eng, base := xssApp(t, "", func(q string) string { return "<p>" + q + "</p>" })
-	f, err := CheckReflectedXSS(eng, base+"/s?q=hello", "q")
+	f, err := CheckReflectedXSS(context.Background(), eng, base+"/s?q=hello", "q")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 }

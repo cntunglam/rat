@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -74,7 +75,7 @@ func newApp(t *testing.T, leaky bool) (*httpengine.Engine, string) {
 
 func TestCompareAccess_FlagsCrossAccountRead(t *testing.T) {
 	eng, base := newApp(t, true)
-	f, err := CompareAccess(eng, "alice", "bob", base+"/invoices/1")
+	f, err := CompareAccess(context.Background(), eng, "alice", "bob", base+"/invoices/1")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "broken-access-control", f.Class)
@@ -86,21 +87,21 @@ func TestCompareAccess_FlagsCrossAccountRead(t *testing.T) {
 
 func TestCompareAccess_NoFindingWhenProperlyScoped(t *testing.T) {
 	eng, base := newApp(t, false)
-	f, err := CompareAccess(eng, "alice", "bob", base+"/invoices/1")
+	f, err := CompareAccess(context.Background(), eng, "alice", "bob", base+"/invoices/1")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
 
 func TestCompareAccess_NoFindingForSharedPublicResource(t *testing.T) {
 	eng, base := newApp(t, false)
-	f, err := CompareAccess(eng, "alice", "bob", base+"/public/pricing")
+	f, err := CompareAccess(context.Background(), eng, "alice", "bob", base+"/public/pricing")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
 
 func TestCompareAccess_OwnerAuthFailureErrors(t *testing.T) {
 	eng, base := newApp(t, true)
-	f, err := CompareAccess(eng, "dead", "bob", base+"/invoices/1")
+	f, err := CompareAccess(context.Background(), eng, "dead", "bob", base+"/invoices/1")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrAuthFailed)
 	assert.Nil(t, f)
@@ -108,7 +109,7 @@ func TestCompareAccess_OwnerAuthFailureErrors(t *testing.T) {
 
 func TestUnauthenticatedAccess_FlagsOpenEndpoint(t *testing.T) {
 	eng, base := newApp(t, false)
-	f, err := CheckUnauthenticatedAccess(eng, base+"/open")
+	f, err := CheckUnauthenticatedAccess(context.Background(), eng, base+"/open")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "missing-authentication", f.Class)
@@ -119,7 +120,7 @@ func TestUnauthenticatedAccess_FlagsOpenEndpoint(t *testing.T) {
 
 func TestUnauthenticatedAccess_NoFindingWhenAuthRequired(t *testing.T) {
 	eng, base := newApp(t, false)
-	f, err := CheckUnauthenticatedAccess(eng, base+"/closed")
+	f, err := CheckUnauthenticatedAccess(context.Background(), eng, base+"/closed")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -140,7 +141,7 @@ func engineFor(t *testing.T, h http.HandlerFunc) (*httpengine.Engine, string) {
 func TestCompareAccess_RejectsSameOrEmptyAccounts(t *testing.T) {
 	eng, base := newApp(t, true)
 	for _, c := range [][2]string{{"alice", "alice"}, {"", "bob"}, {"alice", ""}} {
-		f, err := CompareAccess(eng, c[0], c[1], base+"/invoices/1")
+		f, err := CompareAccess(context.Background(), eng, c[0], c[1], base+"/invoices/1")
 		require.Error(t, err, c)
 		assert.Nil(t, f)
 	}
@@ -150,7 +151,7 @@ func TestCompareAccess_NoFindingWhenOwnerIDOnlyCollidesWithBodyText(t *testing.T
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"plans":["free","pro"]}`))
 	})
-	f, err := CompareAccess(eng, "pro", "bob", base+"/plans")
+	f, err := CompareAccess(context.Background(), eng, "pro", "bob", base+"/plans")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -159,7 +160,7 @@ func TestCompareAccess_OwnerLoginPage200IsAuthError(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`<html><form action="/session">Sign in <input name="user"></form></html>`))
 	})
-	f, err := CompareAccess(eng, "alice", "bob", base+"/invoices/1")
+	f, err := CompareAccess(context.Background(), eng, "alice", "bob", base+"/invoices/1")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrAuthFailed)
 	assert.Nil(t, f)
@@ -173,7 +174,7 @@ func TestCompareAccess_OtherGetsErrorEnvelopeIsNoFinding(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
 	})
-	f, err := CompareAccess(eng, "alice", "bob", base+"/x")
+	f, err := CompareAccess(context.Background(), eng, "alice", "bob", base+"/x")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -188,7 +189,7 @@ func TestUnauthenticatedAccess_NoFindingOnNonDataResponses(t *testing.T) {
 	for name, body := range bodies {
 		body := body
 		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
-		f, err := CheckUnauthenticatedAccess(eng, base+"/x")
+		f, err := CheckUnauthenticatedAccess(context.Background(), eng, base+"/x")
 		require.NoError(t, err, name)
 		assert.Nil(t, f, name)
 	}

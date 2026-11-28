@@ -1,6 +1,7 @@
 package netscan
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -38,7 +39,7 @@ func TestCheckTakeover_FlagsUnclaimedS3(t *testing.T) {
 	eng, host := takeoverApp(t, "<Error><Code>NoSuchBucket</Code></Error>", &count)
 	sub := Subdomain{Name: host, CNAME: "assets.mybucket.s3.us-east-1.amazonaws.com"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "subdomain-takeover", f.Class)
@@ -60,7 +61,7 @@ func TestCheckTakeover_NoFindingOnClaimedSite(t *testing.T) {
 	eng, host := takeoverApp(t, "<html><body>Welcome to my live site</body></html>", nil)
 	sub := Subdomain{Name: host, CNAME: "assets.mybucket.s3.us-east-1.amazonaws.com"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -70,7 +71,7 @@ func TestCheckTakeover_NoFindingForNonProviderCNAME(t *testing.T) {
 	eng, host := takeoverApp(t, "NoSuchBucket", &count)
 	sub := Subdomain{Name: host, CNAME: "internal.corp.example"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.NoError(t, err)
 	assert.Nil(t, f)
 	assert.Equal(t, int64(0), atomic.LoadInt64(&count), "no fetch must happen for a non-provider CNAME")
@@ -82,7 +83,7 @@ func TestCheckTakeover_PropagatesEngineError(t *testing.T) {
 	// engine blocks the fetch before sending.
 	sub := Subdomain{Name: "assets.victim.example", CNAME: "assets.mybucket.s3.us-east-1.amazonaws.com"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Nil(t, f)
@@ -99,7 +100,7 @@ func TestCheckTakeover_NoFindingWhenHostUnreachable(t *testing.T) {
 	eng := httpengine.New(nil, pol, 100)
 	sub := Subdomain{Name: u.Host, CNAME: "assets.mybucket.s3.us-east-1.amazonaws.com"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -109,7 +110,7 @@ func TestCheckTakeover_EmptyCNAMENoFetch(t *testing.T) {
 	eng, host := takeoverApp(t, "NoSuchBucket", &count)
 	sub := Subdomain{Name: host, CNAME: ""}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.NoError(t, err)
 	assert.Nil(t, f)
 	assert.Equal(t, int64(0), atomic.LoadInt64(&count), "empty CNAME must not trigger a fetch")
@@ -158,7 +159,7 @@ func TestCheckTakeover_FlagsUnclaimedS3On404(t *testing.T) {
 	eng := httpengine.New(nil, pol, 100)
 	sub := Subdomain{Name: u.Host, CNAME: "assets.mybucket.s3.amazonaws.com"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "subdomain-takeover", f.Class)
@@ -182,7 +183,7 @@ func TestCheckTakeover_AllProviders(t *testing.T) {
 		t.Run(c.provider+"/"+c.cname, func(t *testing.T) {
 			// Positive: provider CNAME + matching unclaimed body -> finding.
 			eng, host := takeoverApp(t, c.hitBody, nil)
-			f, err := CheckTakeover(eng, Subdomain{Name: host, CNAME: c.cname})
+			f, err := CheckTakeover(context.Background(), eng, Subdomain{Name: host, CNAME: c.cname})
 			require.NoError(t, err)
 			require.NotNil(t, f, "expected a finding for %s", c.provider)
 			assert.Equal(t, "subdomain-takeover", f.Class)
@@ -190,7 +191,7 @@ func TestCheckTakeover_AllProviders(t *testing.T) {
 
 			// Negative: same CNAME, a normal live-site body -> no finding.
 			eng2, host2 := takeoverApp(t, "<html><body>Welcome, this site is live.</body></html>", nil)
-			f2, err := CheckTakeover(eng2, Subdomain{Name: host2, CNAME: c.cname})
+			f2, err := CheckTakeover(context.Background(), eng2, Subdomain{Name: host2, CNAME: c.cname})
 			require.NoError(t, err)
 			assert.Nil(t, f2, "a live/claimed %s site must not be flagged", c.provider)
 		})
@@ -207,7 +208,7 @@ func TestCheckTakeover_PropagatesBudgetError(t *testing.T) {
 	eng = httpengine.New(nil, pol, 0)
 	sub := Subdomain{Name: host, CNAME: "assets.mybucket.s3.amazonaws.com"}
 
-	f, err := CheckTakeover(eng, sub)
+	f, err := CheckTakeover(context.Background(), eng, sub)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBudget)
 	assert.Nil(t, f)

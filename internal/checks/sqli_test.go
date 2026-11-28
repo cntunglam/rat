@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"fmt"
 	"html"
 	"net/http"
@@ -26,7 +27,7 @@ func TestCheckSQLi_FlagsErrorBasedInjection(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("item " + id))
 	})
-	f, err := CheckSQLi(eng, base+"/item?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/item?id=1", "id")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "sql-injection", f.Class)
@@ -49,7 +50,7 @@ func TestCheckSQLi_FlagsBooleanBasedInjection(t *testing.T) {
 			_, _ = w.Write([]byte("<ul>\n  <li>widget</li>\n  <li>gadget</li>\n</ul>"))
 		}
 	})
-	f, err := CheckSQLi(eng, base+"/search?id=1&x=y", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/search?id=1&x=y", "id")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "sql-injection", f.Class)
@@ -60,7 +61,7 @@ func TestCheckSQLi_NoFindingOnSafeEndpoint(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("static page"))
 	})
-	f, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/p?id=1", "id")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -75,7 +76,7 @@ func TestCheckSQLi_NoFalsePositiveOnNoisyEndpoint(t *testing.T) {
 		mu.Unlock()
 		_, _ = fmt.Fprintf(w, "<p>generated %s #%d</p>", time.Now().Format(time.RFC3339Nano), c)
 	})
-	f, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/p?id=1", "id")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -85,7 +86,7 @@ func TestCheckSQLi_NoFalsePositiveOnReflectedInput(t *testing.T) {
 		id := r.URL.Query().Get("id")
 		_, _ = w.Write([]byte("<p>You searched for: " + html.EscapeString(id) + "</p><pre>" + id + "</pre>"))
 	})
-	f, err := CheckSQLi(eng, base+"/s?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/s?id=1", "id")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -99,7 +100,7 @@ func TestCheckSQLi_UsesGetOnly(t *testing.T) {
 		mu.Unlock()
 		_, _ = w.Write([]byte("ok"))
 	})
-	_, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	_, err := CheckSQLi(context.Background(), eng, base+"/p?id=1", "id")
 	require.NoError(t, err)
 	require.NotEmpty(t, methods)
 	for _, m := range methods {
@@ -110,7 +111,7 @@ func TestCheckSQLi_UsesGetOnly(t *testing.T) {
 func TestCheckSQLi_PropagatesEngineError(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"127.0.0.1"}}, config.PolicyConfig{})
 	eng := httpengine.New(nil, pol, 100)
-	f, err := CheckSQLi(eng, "http://example.com/p?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, "http://example.com/p?id=1", "id")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Nil(t, f)
@@ -120,7 +121,7 @@ func TestCheckSQLi_NoFindingWhenBaselineAlreadyHasErrorText(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("Docs: a typical message is 'You have an error in your SQL syntax'"))
 	})
-	f, err := CheckSQLi(eng, base+"/docs?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/docs?id=1", "id")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -140,7 +141,7 @@ func TestCheckSQLi_NoFalsePositiveOnThrottle(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("static page"))
 	})
-	f, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/p?id=1", "id")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
@@ -160,7 +161,7 @@ func TestCheckSQLi_NoFalsePositiveOnContentShift(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("original page"))
 	})
-	f, err := CheckSQLi(eng, base+"/p?id=1", "id")
+	f, err := CheckSQLi(context.Background(), eng, base+"/p?id=1", "id")
 	require.NoError(t, err)
 	assert.Nil(t, f)
 }
