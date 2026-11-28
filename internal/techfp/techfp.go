@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/lamcao/aipentest/internal/kb"
 	"github.com/lamcao/aipentest/internal/recon"
@@ -45,6 +46,9 @@ func (p TechProfile) Techs() []string {
 
 // Detect builds one TechProfile per host in signals. Empty or unmatched
 // signals yield an empty profile (fail-open).
+//
+// Limitation: recon does not capture page bodies yet, so "body" rules are
+// best-effort and only match against ScriptSrcs and generator Metas.
 func Detect(signals map[string]recon.HostSignals, k *kb.KB) (map[string]TechProfile, error) {
 	out := make(map[string]TechProfile, len(signals))
 	var sigs []kb.Signature
@@ -165,11 +169,27 @@ func matchText(mt, pattern, value string) bool {
 	case "equals", "exact", "exists":
 		return strings.EqualFold(value, pattern)
 	case "word":
-		re, err := regexp.Compile(`(?i)\b` + regexp.QuoteMeta(pattern) + `\b`)
-		return err == nil && re.MatchString(value)
+		re := compiled(`(?i)\b` + regexp.QuoteMeta(pattern) + `\b`)
+		return re != nil && re.MatchString(value)
 	case "regex":
-		re, err := regexp.Compile("(?i)" + pattern)
-		return err == nil && re.MatchString(value)
+		re := compiled("(?i)" + pattern)
+		return re != nil && re.MatchString(value)
 	}
 	return false
+}
+
+var reCache sync.Map // pattern -> *regexp.Regexp (nil for malformed patterns)
+
+// compiled returns the compiled pattern, caching results (including failures)
+// so each pattern is compiled once. Malformed patterns yield nil.
+func compiled(pattern string) *regexp.Regexp {
+	if v, ok := reCache.Load(pattern); ok {
+		return v.(*regexp.Regexp)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		re = nil
+	}
+	reCache.Store(pattern, re)
+	return re
 }

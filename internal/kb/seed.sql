@@ -7,7 +7,9 @@ CREATE TABLE IF NOT EXISTS tech_signatures (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     tech        TEXT NOT NULL,
     category    TEXT NOT NULL,
-    -- source: header | cookie | body | path
+    -- source: header | cookie | meta | body | path | favicon
+    -- NOTE: recon does not capture page bodies; 'body' rules only match script
+    -- srcs and generator metas, so only add body rules that can match those.
     -- For source='header', match_value is "Name: value" (e.g. "Server: nginx"),
     -- matched against that header's value per match_type. For source='cookie',
     -- match_value is the cookie name. For 'body' it is the text/regex searched;
@@ -40,10 +42,9 @@ INSERT INTO tech_signatures (tech, category, source, match_type, match_value, co
     ('wordpress', 'cms',        'meta',   'contains', 'WordPress',              85),
     ('wordpress', 'cms',        'path',   'exists',   '/wp-login.php',          80),
     ('java',      'language',   'cookie', 'equals',   'JSESSIONID',             70),
-    ('spring',    'framework',  'body',   'contains', 'Whitelabel Error Page',  85),
-    ('spring',    'framework',  'path',   'exists',   '/actuator',              75),
+    ('spring',    'framework',  'path',   'exists',   '/actuator/health',       75),
     ('django',    'framework',  'cookie', 'equals',   'csrftoken',              60),
-    ('django',    'framework',  'body',   'contains', 'csrfmiddlewaretoken',    70);
+    ('django',    'framework',  'cookie', 'equals',   'sessionid',              40);
 
 INSERT INTO tech_nuclei_tags (tech, nuclei_tag) VALUES
     ('nginx',     'nginx'),

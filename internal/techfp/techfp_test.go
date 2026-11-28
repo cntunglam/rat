@@ -82,8 +82,32 @@ func TestDetect_EmptySignalsEmptyProfile(t *testing.T) {
 	}
 }
 
+func TestDetect_SpringAndDjangoFromCapturedSignals(t *testing.T) {
+	got, err := Detect(map[string]recon.HostSignals{
+		"s": {ProbePaths: []string{"/actuator/health"}},
+		"d": {Cookies: []string{"csrftoken"}},
+	}, openKB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has(got["s"].Frameworks, "spring") || !has(got["d"].Frameworks, "django") {
+		t.Fatalf("spring/django not detected: %+v", got)
+	}
+}
+
+func TestMatchText_MalformedRegexNoPanic(t *testing.T) {
+	for i := 0; i < 2; i++ { // second pass exercises the cached failure
+		if matchText("regex", "(", "anything") {
+			t.Fatal("malformed regex must not match")
+		}
+	}
+	if !matchText("regex", "ng.nx", "NGINX") {
+		t.Fatal("valid regex should match case-insensitively")
+	}
+}
+
 func TestDetect_Soft404IgnoresPathSignals(t *testing.T) {
-	paths := []string{"/wp-login.php", "/actuator"}
+	paths := []string{"/wp-login.php", "/actuator/health"}
 	got, err := Detect(map[string]recon.HostSignals{
 		"soft":  {ProbePaths: paths, Soft404: true},
 		"clean": {ProbePaths: paths},
