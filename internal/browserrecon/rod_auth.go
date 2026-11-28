@@ -114,6 +114,7 @@ func (p *livePage) Close() error {
 func (p *livePage) InterceptedRequests() []Request { return nil }
 func (p *livePage) Links() []string                { return nil }
 func (p *livePage) Scripts() []ScriptBody          { return nil }
+func (p *livePage) Forms() []Form                  { return nil }
 func (p *livePage) Session() Session               { s, _, _ := p.capture(); return s }
 
 func (p *livePage) FormFields() []FormField {

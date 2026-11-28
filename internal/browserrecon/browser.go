@@ -31,6 +31,7 @@ type Page interface {
 	InterceptedRequests() []Request
 	Links() []string
 	Scripts() []ScriptBody
+	Forms() []Form
 	Session() Session
 }
 

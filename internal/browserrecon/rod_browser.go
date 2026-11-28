@@ -166,6 +166,7 @@ func (r *rodBrowser) Close() error {
 type rodPage struct {
 	links   []string
 	scripts []ScriptBody
+	forms   []Form
 	reqs    []Request
 	sess    Session
 }
@@ -173,6 +174,7 @@ type rodPage struct {
 func (p *rodPage) InterceptedRequests() []Request { return p.reqs }
 func (p *rodPage) Links() []string                { return p.links }
 func (p *rodPage) Scripts() []ScriptBody          { return p.scripts }
+func (p *rodPage) Forms() []Form                  { return p.forms }
 func (p *rodPage) Session() Session               { return p.sess }
 
 // newGatedPage opens a blank page and applies the setup every page must have
@@ -233,7 +235,8 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	res, err := page.Eval(`() => ({
 		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
 		scripts: Array.from(document.scripts).map(s => ({url: s.src, body: s.src ? '' : s.textContent})),
-		ls: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)]))
+		ls: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])),
+		forms: (` + formsJS + `)()
 	})`)
 	if err != nil {
 		return nil, err
@@ -243,6 +246,13 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	}
 	for _, s := range res.Value.Get("scripts").Arr() {
 		out.scripts = append(out.scripts, ScriptBody{URL: s.Get("url").Str(), Body: s.Get("body").Str()})
+	}
+	for _, f := range res.Value.Get("forms").Arr() {
+		form := Form{Action: f.Get("action").Str(), Method: f.Get("method").Str()}
+		for _, n := range f.Get("fields").Arr() {
+			form.Fields = append(form.Fields, n.Str())
+		}
+		out.forms = append(out.forms, form)
 	}
 	out.sess.LocalStorage = map[string]string{}
 	for k, v := range res.Value.Get("ls").Map() {

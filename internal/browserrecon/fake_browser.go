@@ -15,9 +15,14 @@ type FakePage struct {
 
 	// Login-form support (FormPage).
 	Form         []FormField
-	LoginSession Session         // returned by SubmitForm
-	Submitted    *FormSubmission // if non-nil, receives the submission
+	LoginSession Session           // returned by SubmitForm
+	Submitted    *FormSubmission   // if non-nil, receives the submission
+	SubmitLog    *[]FormSubmission // if non-nil, every submission is appended
+
+	FormList []Form // forms on the page (Page.Forms)
 }
+
+func (p FakePage) Forms() []Form { return p.FormList }
 
 func (p FakePage) InterceptedRequests() []Request { return p.Requests }
 func (p FakePage) Links() []string                { return p.LinkList }
@@ -59,6 +64,9 @@ func (p FakePage) FormFields() []FormField { return p.Form }
 func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (Session, error) {
 	if p.Submitted != nil {
 		*p.Submitted = sub
+	}
+	if p.SubmitLog != nil {
+		*p.SubmitLog = append(*p.SubmitLog, sub)
 	}
 	return p.LoginSession, nil
 }
