@@ -72,6 +72,19 @@ type Engagement struct {
 	// behavior (no audit.db). A bool's zero value is false, so the default cannot
 	// live in applyDefaults — it is seeded in Load before the YAML overwrites it.
 	AuditLog bool `yaml:"audit_log"`
+
+	// InjectionConcerns turns on the passive command-injection / XXE "concern"
+	// surfacer in discover: a deterministic signal pass over the recon surface
+	// plus ONE bounded LLM call that writes a rationale + confidence per
+	// candidate. No injection payload is ever sent; survivors are recorded as
+	// Unverified review candidates (Verification="concern"). It DEFAULTS TO TRUE
+	// and is seeded in Load like audit_log (a bool's zero value is false, so the
+	// default cannot live in applyDefaults); `injection_concerns: false` opts out.
+	InjectionConcerns bool `yaml:"injection_concerns"`
+	// InjectionConcernFloor is the minimum model confidence (0..1) a concern
+	// candidate must clear to be recorded. Zero (or unset) resolves to 0.5 in
+	// applyDefaults; the surfacer also treats any value <= 0 as 0.5 defensively.
+	InjectionConcernFloor float64 `yaml:"injection_concern_floor"`
 }
 
 // VerifierHuman and VerifierModel are the accepted values for Engagement.Verifier.
@@ -82,6 +95,11 @@ const (
 
 // DefaultMaxLoopbacks is the loop-back cap applied when max_loopbacks is unset.
 const DefaultMaxLoopbacks = 3
+
+// DefaultInjectionConcernFloor is the model-confidence floor applied when
+// injection_concern_floor is unset (or non-positive): a concern candidate must
+// clear it to be recorded as a review candidate.
+const DefaultInjectionConcernFloor = 0.5
 
 // Scope lists host or host/path* glob patterns.
 type Scope struct {
@@ -158,7 +176,7 @@ func Load(path string) (*Engagement, error) {
 	// Seed the audit-log default (true) BEFORE decoding: a bool's zero value is
 	// false, so an omitted `audit_log` key must leave this pre-set true untouched,
 	// while an explicit `audit_log: false` overwrites it.
-	e := Engagement{AuditLog: true}
+	e := Engagement{AuditLog: true, InjectionConcerns: true}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&e); err != nil {
@@ -184,6 +202,9 @@ func (e *Engagement) applyDefaults() {
 	}
 	if e.MaxLoopbacks == 0 {
 		e.MaxLoopbacks = DefaultMaxLoopbacks
+	}
+	if e.InjectionConcernFloor <= 0 {
+		e.InjectionConcernFloor = DefaultInjectionConcernFloor
 	}
 }
 

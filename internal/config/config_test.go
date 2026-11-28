@@ -115,6 +115,21 @@ func TestConfig_AuditLogDefaultsTrue(t *testing.T) {
 	require.False(t, off.AuditLog, "audit_log: false must disable the audit log")
 }
 
+func TestConfig_InjectionConcernsDefaultsTrue(t *testing.T) {
+	// An omitted injection_concerns key resolves to true (the passive concern
+	// surfacer is on by default): a bool's zero value is false, so this proves the
+	// Load-time seed. The confidence floor defaults to 0.5 when unset.
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.True(t, e.InjectionConcerns, "an omitted injection_concerns key must resolve to true")
+	require.Equal(t, DefaultInjectionConcernFloor, e.InjectionConcernFloor, "an unset floor must default to 0.5")
+
+	// An explicit injection_concerns: false overwrites the seeded default.
+	off, err := Load("testdata/injection_concerns_off.yaml")
+	require.NoError(t, err)
+	require.False(t, off.InjectionConcerns, "injection_concerns: false must disable the surfacer")
+}
+
 func TestConfig_AllowDestructiveDefaultsFalse(t *testing.T) {
 	e, err := Load("testdata/valid.yaml")
 	require.NoError(t, err)
