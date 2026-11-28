@@ -113,6 +113,27 @@ func TestDNSEnumerate_ContextCancelled(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
+func TestDNSEnumerate_ExposesWildcardIPs(t *testing.T) {
+	// A wildcard zone resolves the random probes to a fixed IP; that IP must be
+	// exposed in WildcardIPs so callers can filter externally sourced phantoms.
+	fr := &FakeResolver{
+		Hosts:     map[string][]string{"host": {"9.9.9.9"}},
+		Wildcards: map[string][]string{"host": {"1.2.3.4"}},
+	}
+	res, err := DNSEnumerate(context.Background(), fr, "host", []string{"api"})
+	require.NoError(t, err)
+	assert.True(t, res.WildcardDetected)
+	assert.Equal(t, []string{"1.2.3.4"}, res.WildcardIPs)
+}
+
+func TestIsWildcardPhantom(t *testing.T) {
+	wc := []string{"1.2.3.4", "5.6.7.8"}
+	assert.True(t, IsWildcardPhantom([]string{"1.2.3.4"}, wc), "subset of wildcard set is a phantom")
+	assert.True(t, IsWildcardPhantom([]string{"1.2.3.4", "5.6.7.8"}, wc))
+	assert.False(t, IsWildcardPhantom([]string{"1.2.3.4", "9.9.9.9"}, wc), "a distinct IP makes it real")
+	assert.False(t, IsWildcardPhantom([]string{"1.2.3.4"}, nil), "no wildcard set => never a phantom")
+}
+
 func TestDefaultWordlist_NonEmpty(t *testing.T) {
 	words := DefaultWordlist()
 	assert.Greater(t, len(words), 100)

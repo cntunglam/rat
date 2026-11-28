@@ -6,9 +6,10 @@ package netscan
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	_ "embed"
+	"encoding/hex"
 	"net"
+	"slices"
 	"strings"
 )
 
@@ -92,6 +93,11 @@ type DNSResult struct {
 	Records          map[string][]string
 	Subdomains       []Subdomain
 	WildcardDetected bool
+	// WildcardIPs is the union of IPs the wildcard probes resolved to (sorted),
+	// empty when no wildcard was detected. Callers that add names from other
+	// sources (e.g. certificate transparency) use it with IsWildcardPhantom to
+	// drop names that resolve only into the wildcard set.
+	WildcardIPs []string
 }
 
 // wildcardProbes is how many random labels are resolved to detect a wildcard.
@@ -159,6 +165,13 @@ func DNSEnumerate(ctx context.Context, r Resolver, host string, words []string) 
 		}
 	}
 	res.WildcardDetected = len(wildcardIPs) > 0
+	if res.WildcardDetected {
+		res.WildcardIPs = make([]string, 0, len(wildcardIPs))
+		for ip := range wildcardIPs {
+			res.WildcardIPs = append(res.WildcardIPs, ip)
+		}
+		slices.Sort(res.WildcardIPs)
+	}
 
 	// 3. Brute pass over words plus CNAME-seeded candidates.
 	for _, w := range words {
@@ -213,6 +226,21 @@ func inZoneLabel(target, host string) string {
 		return "" // not a direct child.
 	}
 	return label
+}
+
+// IsWildcardPhantom reports whether ips is explained entirely by a wildcard
+// zone: true iff wildcardIPs is non-empty AND every ip is within wildcardIPs.
+// Callers use it to drop externally sourced names (e.g. CT) that resolve only
+// into the wildcard set, which would otherwise flood a scan of a wildcard zone.
+func IsWildcardPhantom(ips, wildcardIPs []string) bool {
+	if len(wildcardIPs) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(wildcardIPs))
+	for _, ip := range wildcardIPs {
+		set[ip] = struct{}{}
+	}
+	return isSubset(ips, set)
 }
 
 // isSubset reports whether every ip in ips is present in set.

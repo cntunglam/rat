@@ -76,6 +76,21 @@ type Agent struct {
 	candidates   []finding.Finding // raw findings returned by native checks
 	lastEvidence []finding.Evidence
 	outcome      string
+
+	// discoveredHosts accumulates in-scope subdomain names found by enumerate_dns
+	// so a later scan_ports also scans them, not just the configured targets.
+	discoveredHosts []string
+}
+
+// addDiscoveredHost records an in-scope discovered subdomain for later scanning,
+// deduplicating against names already recorded.
+func (a *Agent) addDiscoveredHost(name string) {
+	for _, h := range a.discoveredHosts {
+		if h == name {
+			return
+		}
+	}
+	a.discoveredHosts = append(a.discoveredHosts, name)
 }
 
 // NetworkOptions configures the network-reconnaissance tools (enumerate_dns and

@@ -226,6 +226,10 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 	ctCount := 0
 	oosChecks := 0
 	seenSub := map[string]struct{}{}
+	// checkedTakeover dedups takeover checks across subdomains, CT names and the
+	// apex host, so a host reached by more than one path is probed (and recorded)
+	// only once.
+	checkedTakeover := map[string]struct{}{}
 
 	for _, host := range hosts {
 		res, _ := netscan.DNSEnumerate(ctx, a.resolver, host, netscan.DefaultWordlist())
@@ -258,6 +262,12 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 					if lerr != nil || len(ips) == 0 {
 						continue
 					}
+					// Drop a CT name that resolves only into the wildcard set: it
+					// is a phantom that would flood a scan of a wildcard zone, the
+					// same filter the brute pass already applies.
+					if res.WildcardDetected && netscan.IsWildcardPhantom(ips, res.WildcardIPs) {
+						continue
+					}
 					cname, _ := a.resolver.LookupCNAME(ctx, name)
 					known[name] = struct{}{}
 					subs = append(subs, netscan.Subdomain{Name: name, IPs: ips, CNAME: cname})
@@ -278,6 +288,13 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 				oosChecks++
 				continue
 			}
+			// This subdomain is in scope: record it so a later scan_ports scans it
+			// too, and takeover-check it (once).
+			a.addDiscoveredHost(sub.Name)
+			if _, done := checkedTakeover[sub.Name]; done {
+				continue
+			}
+			checkedTakeover[sub.Name] = struct{}{}
 			f, err := netscan.CheckTakeover(a.eng, sub)
 			if err != nil {
 				// Budget exhaustion must end the run: record what we have, then
@@ -293,6 +310,28 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 			}
 			if f != nil {
 				takeovers = append(takeovers, *f)
+			}
+		}
+
+		// Takeover-check the apex host's own CNAME. The sub loop covers
+		// subdomains and CT names but never the apex itself, so a dangling apex
+		// CNAME would otherwise go unchecked.
+		if cnames := res.Records["CNAME"]; len(cnames) > 0 {
+			if _, done := checkedTakeover[host]; !done {
+				checkedTakeover[host] = struct{}{}
+				apex := netscan.Subdomain{Name: host, CNAME: cnames[0], IPs: res.Records["A"]}
+				f, err := netscan.CheckTakeover(a.eng, apex)
+				if err != nil {
+					if errors.Is(err, httpengine.ErrBudget) {
+						if _, rerr := a.recordToolFindings(takeovers, false, true); rerr != nil {
+							return "", rerr
+						}
+						return "", err
+					}
+					// Non-fatal engine error (e.g. policy block): skip.
+				} else if f != nil {
+					takeovers = append(takeovers, *f)
+				}
 			}
 		}
 	}
@@ -321,7 +360,21 @@ func (a *Agent) scanPorts(ctx context.Context) (string, error) {
 	if a.pol == nil {
 		return a.recordToolFindings(nil, true, true)
 	}
+	// Scan the configured target hostnames AND any in-scope subdomains discovered
+	// by enumerate_dns (deduped). Each is still scope-gated at resolve time, so a
+	// discovered host contributes only IPs that pass CheckIP.
 	hosts := a.targetHostnames()
+	seen := map[string]struct{}{}
+	for _, h := range hosts {
+		seen[h] = struct{}{}
+	}
+	for _, h := range a.discoveredHosts {
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
+	}
 	ips := netscan.ResolveInScopeIPs(ctx, a.resolver, a.pol, hosts)
 	findings, skipped, err := netscan.PortScan(ctx, a.runner, a.pol, ips, netscan.ScanOpts{FullTCP: a.fullPortScan, UDP: a.udpScan})
 	if err != nil {
