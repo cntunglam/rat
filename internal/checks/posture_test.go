@@ -212,7 +212,7 @@ func TestParseSetCookie_FlattenedWithExpires(t *testing.T) {
 	assert.False(t, cs[0].sameSite)
 	assert.Equal(t, "token", cs[1].name)
 	assert.True(t, cs[1].secure)
-	assert.True(t, cs[1].sameSite)
+	assert.False(t, cs[1].sameSite, "SameSite=None disables CSRF protection and is not satisfied")
 	assert.False(t, cs[1].httpOnly)
 }
 
@@ -334,4 +334,50 @@ func TestCORS_Non2xxIsNA(t *testing.T) {
 		w.WriteHeader(404)
 	})
 	assert.Empty(t, fs)
+}
+
+func TestParseSetCookie_SameSiteValues(t *testing.T) {
+	for v, want := range map[string]bool{"Lax": true, "strict": true, "STRICT": true, "None": false, "none": false, "": false, "bogus": false} {
+		cs := parseSetCookie("sid=a; SameSite=" + v)
+		require.Len(t, cs, 1, v)
+		assert.Equal(t, want, cs[0].sameSite, v)
+	}
+}
+
+func TestCookieSecurity_SameSiteNoneFlagged(t *testing.T) {
+	fs, _ := runCookies(t, cookieHandler("sid=x; HttpOnly; SameSite=None"), "")
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cookie-no-samesite", fs[0].Class)
+}
+
+// An app whose root redirects to a 200 /login page makes the engine return
+// ErrAuthFailed alongside usable evidence; the posture checks must still grade
+// that final 2xx response rather than silently yielding nothing.
+func loginRedirectHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/login" {
+		w.Header().Add("Set-Cookie", "sid=pre")
+		w.WriteHeader(200)
+		return
+	}
+	http.Redirect(w, r, "/login", http.StatusFound)
+}
+
+func TestPosture_GradesLoginRedirectLandingPage(t *testing.T) {
+	eng, base := engineFor(t, loginRedirectHandler)
+	fs, err := PostureRegistry["cookie-security"].Run(context.Background(), eng, base, "")
+	require.NoError(t, err)
+	assert.Contains(t, classesOf(fs), "cookie-no-httponly")
+	fs, err = PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+	require.NoError(t, err)
+	assert.Contains(t, classesOf(fs), "missing-csp")
+}
+
+func TestCookieSecurity_AuthFailedIsNA(t *testing.T) {
+	for _, code := range []int{401, 403} {
+		fs, _ := runCookies(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Add("Set-Cookie", "sid=x")
+			w.WriteHeader(code)
+		}, "alice")
+		assert.Empty(t, fs, code)
+	}
 }

@@ -81,6 +81,26 @@ func headerValue(h map[string]string, name string) (string, bool) {
 	return "", false
 }
 
+// postureProbe issues one GET to the web root (anonymous when accountID is
+// "", else as that account via eng.Do) with optional extra request headers and
+// reports whether the response should be graded. A 2xx response is graded,
+// including one the engine flags ErrAuthFailed because a followed redirect
+// landed on a 200 login page (the engine returns usable evidence then). A real
+// auth failure (401/403) or any other non-2xx is N/A (ok=false, err=nil). Only
+// a genuine transport/engine error (scope, budget, network) is returned.
+func postureProbe(eng *httpengine.Engine, target, accountID string, extra map[string]string) (ev finding.Evidence, ok bool, err error) {
+	req := httpengine.Request{Method: "GET", URL: rootURL(target), Headers: extra}
+	if accountID == "" {
+		ev, err = eng.DoAnonymous(req)
+	} else {
+		ev, err = eng.Do(accountID, req)
+	}
+	if err != nil && !errors.Is(err, httpengine.ErrAuthFailed) {
+		return ev, false, err
+	}
+	return ev, ev.Response.Status >= 200 && ev.Response.Status <= 299, nil
+}
+
 type headerGap struct {
 	class, severity, title, consequence, remediation string
 }
@@ -116,16 +136,9 @@ var securityHeaderGaps = map[string]headerGap{
 // runSecurityHeaders GETs the web root and grades the response's security
 // headers. A non-2xx response is not applicable and yields no findings.
 func runSecurityHeaders(_ context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
-	ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: rootURL(target)})
-	if err != nil {
-		// 401/403 is an auth/policy signal, not a transport failure: N/A.
-		if errors.Is(err, httpengine.ErrAuthFailed) {
-			return nil, nil
-		}
+	ev, ok, err := postureProbe(eng, target, "", nil)
+	if err != nil || !ok {
 		return nil, err
-	}
-	if ev.Response.Status < 200 || ev.Response.Status > 299 {
-		return nil, nil
 	}
 	return gradeSecurityHeaders(target, ev), nil
 }
@@ -211,7 +224,8 @@ func parseSetCookie(v string) []setCookie {
 			k := strings.ToLower(strings.TrimSpace(a))
 			if i := strings.Index(k, "="); i >= 0 {
 				name, val := strings.TrimSpace(k[:i]), strings.TrimSpace(k[i+1:])
-				if name == "samesite" && val != "" {
+				// Only Lax/Strict protect against CSRF; None (or junk) does not.
+				if name == "samesite" && (val == "lax" || val == "strict") {
 					c.sameSite = true
 				}
 				continue
@@ -250,24 +264,18 @@ var cookieGaps = map[string]cookieGap{
 // response and, when accountID is set, on an authenticated one (cookies set
 // after login are the ones that matter). Non-2xx / auth-failed probes are N/A.
 func runCookieSecurity(_ context.Context, eng *httpengine.Engine, target, accountID string) ([]finding.Finding, error) {
-	req := httpengine.Request{Method: "GET", URL: rootURL(target)}
-	probes := []func() (finding.Evidence, error){
-		func() (finding.Evidence, error) { return eng.DoAnonymous(req) },
-	}
+	accounts := []string{""}
 	if accountID != "" {
-		probes = append(probes, func() (finding.Evidence, error) { return eng.Do(accountID, req) })
+		accounts = append(accounts, accountID)
 	}
 	var out []finding.Finding
 	seen := map[string]bool{}
-	for _, probe := range probes {
-		ev, err := probe()
+	for _, acct := range accounts {
+		ev, ok, err := postureProbe(eng, target, acct, nil)
 		if err != nil {
-			if errors.Is(err, httpengine.ErrAuthFailed) {
-				continue
-			}
 			return out, err
 		}
-		if ev.Response.Status < 200 || ev.Response.Status > 299 {
+		if !ok {
 			continue
 		}
 		for _, f := range gradeCookies(target, ev) {
@@ -329,19 +337,9 @@ const corsTestOrigin = "https://aipentest-cors-probe.example"
 // runCORS sends one GET to the web root with a foreign Origin header and
 // grades the Access-Control-Allow-* response. Non-2xx / auth-failed is N/A.
 func runCORS(_ context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
-	ev, err := eng.DoAnonymous(httpengine.Request{
-		Method:  "GET",
-		URL:     rootURL(target),
-		Headers: map[string]string{"Origin": corsTestOrigin},
-	})
-	if err != nil {
-		if errors.Is(err, httpengine.ErrAuthFailed) {
-			return nil, nil
-		}
+	ev, ok, err := postureProbe(eng, target, "", map[string]string{"Origin": corsTestOrigin})
+	if err != nil || !ok {
 		return nil, err
-	}
-	if ev.Response.Status < 200 || ev.Response.Status > 299 {
-		return nil, nil
 	}
 	acao, _ := headerValue(ev.Response.Headers, "Access-Control-Allow-Origin")
 	acao = strings.TrimSpace(acao)
