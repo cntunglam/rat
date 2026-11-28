@@ -12,6 +12,7 @@ type Store struct {
 	mu       sync.Mutex
 	findings []Finding
 	byKey    map[string]string // dedupe key -> ID
+	maxID    int               // highest numeric ID issued or loaded
 }
 
 // NewStore returns an empty Store.
@@ -31,7 +32,8 @@ func (s *Store) Add(f Finding) string {
 	if id, ok := s.byKey[key]; ok {
 		return id
 	}
-	f.ID = fmt.Sprintf("F-%03d", len(s.findings)+1)
+	s.maxID++
+	f.ID = fmt.Sprintf("F-%03d", s.maxID)
 	s.findings = append(s.findings, f)
 	s.byKey[key] = f.ID
 	return f.ID
@@ -47,28 +49,42 @@ func (s *Store) List() []Finding {
 }
 
 // Load replaces the store's contents with findings decoded from r, the
-// inverse of ExportJSON. Stored IDs are preserved and the dedupe index is
-// rebuilt, so later Adds keep deduplicating and ID sequencing continues.
-// On a decode error the store is left unchanged.
+// inverse of ExportJSON. Stored IDs are preserved, the dedupe index is
+// rebuilt, and the next-ID counter is set to the highest stored numeric ID
+// (F-<n>) so a later Add never reuses an ID, even if stored IDs have gaps.
+// A duplicate class+endpoint key or duplicate ID is an error. On any error
+// the store is left unchanged.
 func (s *Store) Load(r io.Reader) error {
 	var in []Finding
 	if err := json.NewDecoder(r).Decode(&in); err != nil {
 		return fmt.Errorf("load findings: %w", err)
 	}
 	byKey := make(map[string]string, len(in))
-	kept := make([]Finding, 0, len(in))
+	ids := make(map[string]bool, len(in))
+	maxID := 0
 	for _, f := range in {
 		key := f.Class + "|" + f.Endpoint
 		if _, dup := byKey[key]; dup {
-			continue
+			return fmt.Errorf("load findings: duplicate finding %q", key)
+		}
+		if ids[f.ID] {
+			return fmt.Errorf("load findings: duplicate id %q", f.ID)
 		}
 		byKey[key] = f.ID
-		kept = append(kept, f)
+		ids[f.ID] = true
+		var n int
+		if _, err := fmt.Sscanf(f.ID, "F-%d", &n); err == nil && n > maxID {
+			maxID = n
+		}
+	}
+	if in == nil {
+		in = []Finding{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.findings = kept
+	s.findings = in
 	s.byKey = byKey
+	s.maxID = maxID
 	return nil
 }
 

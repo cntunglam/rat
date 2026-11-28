@@ -3,6 +3,7 @@
 package workspace
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -135,13 +136,12 @@ func (w *Workspace) SavePlan(items []plan.Item) error {
 // LoadResults reads the persisted findings into a new store.
 func (w *Workspace) LoadResults() (*finding.Store, error) {
 	path := filepath.Join(w.Dir, resultsFile)
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", path, err)
+	var raw json.RawMessage
+	if err := readJSON(path, &raw); err != nil {
+		return nil, err
 	}
-	defer f.Close()
 	s := finding.NewStore()
-	if err := s.Load(f); err != nil {
+	if err := s.Load(bytes.NewReader(raw)); err != nil {
 		return nil, fmt.Errorf("parse %q: %w", path, err)
 	}
 	return s, nil

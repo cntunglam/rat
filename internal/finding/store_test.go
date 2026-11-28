@@ -3,6 +3,7 @@ package finding
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -86,6 +87,40 @@ func TestFinding_PassiveKeepsUnverifiedSemantics(t *testing.T) {
 	require.True(t, got.Unverified)
 	require.False(t, got.Active)
 	require.Equal(t, "", got.Verification)
+}
+
+func TestStore_AddAfterLoadContinuesIDs(t *testing.T) {
+	s := NewStore()
+	for _, ep := range []string{"/a", "/b", "/c"} {
+		f := sample()
+		f.Endpoint = ep
+		s.Add(f)
+	}
+	var buf bytes.Buffer
+	require.NoError(t, s.ExportJSON(&buf))
+	s2 := NewStore()
+	require.NoError(t, s2.Load(&buf))
+	n := sample()
+	n.Endpoint = "/d"
+	require.Equal(t, "F-004", s2.Add(n))
+}
+
+func TestStore_LoadWithGapDoesNotReuseID(t *testing.T) {
+	in := `[{"id":"F-001","class":"c","endpoint":"a"},{"id":"F-003","class":"c","endpoint":"b"}]`
+	s := NewStore()
+	require.NoError(t, s.Load(strings.NewReader(in)))
+	n := sample()
+	n.Endpoint = "/new"
+	require.Equal(t, "F-004", s.Add(n))
+}
+
+func TestStore_LoadRejectsDuplicateKeyAndLeavesStoreUnchanged(t *testing.T) {
+	s := NewStore()
+	s.Add(sample())
+	in := `[{"id":"F-001","class":"c","endpoint":"a"},{"id":"F-002","class":"c","endpoint":"a"}]`
+	require.Error(t, s.Load(strings.NewReader(in)))
+	require.Len(t, s.List(), 1)
+	require.Equal(t, "broken-access-control", s.List()[0].Class)
 }
 
 func TestStore_DedupesSameClassEndpointDifferentTitle(t *testing.T) {
