@@ -66,3 +66,15 @@ Missing/weak anti-CSRF tokens on state-changing forms — browser-recon's form d
 - **`llm.Redact` bare `Basic`/`Token` gap (pre-existing):** the agent evidence path masks a bare `Authorization: Basic xxx` value only via the key-aware header masker; a header value with no recognized key could reach the provider. Pre-existing, not widened by this work; relates to the `redactURL` path-token item above. *(Whole-branch review, noted, not widened.)*
 - **`kb.OpenMemory` not on-disk `patterns.db`:** the pipeline builds the knowledge base in-memory from the embedded seed; there is no operator-updatable `patterns.db` file (no config KB-path yet). v1 choice; add a config path + `kb.Open(path)` wiring if operator-tunable patterns become a requirement.
 - **Minor polish (M2–M5 from the whole-branch review):** exclusion model doesn't treat a framework as implying its language (php+spring edge); `profileForTarget` host/port fallback nondeterminism if a profile map held both `h` and `h:port` (recon keying avoids it today); stack-check proposals have no confidence floor (a conf-40 match still proposes, noise not risk); spurious "nuclei enrichment failed" warning on tech-less targets. *(Cosmetic, deferred.)*
+
+## Known residuals (from posture pack — A02/A05/A07 passive checks)
+
+v1 ships security-headers, cookie-security (anon + authenticated), and CORS as deterministic gated native checks. Deferred to v1.1 (whole-branch review D–J, 2026-11-29):
+- **Non-HTML 2xx collects header findings (D):** a JSON API root (`Content-Type: application/json`) still accrues `missing-csp`/`missing-x-frame-options`/`missing-permissions-policy`, which don't apply to a non-document response. Gate the security-header checks on an HTML content-type.
+- **XFO vs CSP frame-ancestors (E):** `missing-x-frame-options` fires even when CSP carries `frame-ancestors` (equivalent clickjacking defense). Suppress XFO when CSP frame-ancestors is present.
+- **HSTS/Secure keyed on target scheme, not final URL (F):** an `http://` target that redirects to `https://` never gets HSTS/cookie-Secure grading. Key on the graded response's scheme.
+- **record_finding has no class enum (G):** a model finding using a posture class at the same root could pre-empt the sweep's native-verified one via Store first-wins dedupe (leaving Active+Unverified). Low probability; add a cheap guard or class-ownership note.
+- **Comma-in-cookie-value mis-split (H):** `parseSetCookie` can mis-split a cookie whose value contains a comma; blast radius is a possible false-positive High (Unverified:false). Use a stricter split.
+- **ctx discarded (I):** posture `Run`/engine ignore ctx, so a cancelled execute still issues sweep GETs (bounded by the engine's client timeout). Add a ctx.Err() guard atop the sweep loop.
+- **Per-target not per-host proposals (J):** two targets on one host probe the same root twice (findings dedupe, but budget is spent twice). Collapse to per-host.
+- **cookie-no-samesite wording:** title/consequence say "missing SameSite"; imprecise for `SameSite=None` (present but unsafe). Cosmetic.
