@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -898,6 +900,70 @@ func TestDispatch_ExecuteRunsApprovedTargetPayloadFree(t *testing.T) {
 	assert.NotContains(t, out, "refused")
 	assert.Greater(t, hits, 0, "the approved check must actually run")
 	require.Len(t, ag.candidates, 1, "the approved check must produce a candidate")
+}
+
+// test_ssti is hard-gated against an approved plan item. With no approved ssti
+// item it is refused fail-closed: NO probe is sent and NO candidate/finding is
+// recorded. The class is tool-derived ("ssti"), never a model argument.
+func TestRunSSTI_RefusedWithoutApproval(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	// Execute phase with an EMPTY approved plan: nothing authorises an ssti check.
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: nil})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_ssti", map[string]string{"url": srv.URL + "/p?id=1", "param": "id"}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Equal(t, 0, hits, "no probe may be sent on a refusal")
+	assert.Empty(t, ag.candidates, "no candidate may be recorded without an approved item")
+	assert.Empty(t, store.List(), "no finding may be recorded without an approved item")
+}
+
+// With an approved ssti plan item, the gate opens and the check runs against an
+// evaluating server, producing a native candidate for the ssti class.
+func TestRunSSTI_RunsWhenApproved(t *testing.T) {
+	expr := regexp.MustCompile(`\$\{(\d+)\*(\d+)\}|\{\{(\d+)\*(\d+)\}\}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if m := expr.FindStringSubmatch(name); m != nil {
+			a := firstInt(m[1], m[3])
+			b := firstInt(m[2], m[4])
+			_, _ = fmt.Fprintf(w, "result %d", a*b)
+			return
+		}
+		_, _ = fmt.Fprintf(w, "hello %s", name)
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	item := plan.Item{Class: "ssti", Target: srv.URL + "/greet", Param: "name", Status: plan.StatusApproved}
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_ssti", map[string]string{"url": srv.URL + "/greet?name=x", "param": "name"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	require.Len(t, ag.candidates, 1, "the approved ssti check must produce a candidate")
+	assert.Equal(t, "ssti", ag.candidates[0].Class)
+}
+
+func firstInt(ss ...string) int {
+	for _, s := range ss {
+		if s != "" {
+			n, _ := strconv.Atoi(s)
+			return n
+		}
+	}
+	return 0
 }
 
 func TestDispatch_ExecuteGateNegatives(t *testing.T) {

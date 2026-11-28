@@ -40,9 +40,14 @@ type Item struct {
 // readClasses are the classes whose checks are read-only when issued with a
 // safe method. Anything outside this set is treated as mutating.
 var readClasses = map[string]bool{
-	"broken-access-control":  true,
-	"sql-injection":          true,
-	"reflected-xss":          true,
+	"broken-access-control": true,
+	"sql-injection":         true,
+	"reflected-xss":         true,
+	// "ssti": the SSTI active check injects two arithmetic canaries into a query
+	// parameter and only READS whether the product was evaluated; it is
+	// non-destructive and GET-only, so an ssti proposal is accepted by
+	// `approve --all-safe` and the default-safe model gate.
+	"ssti":                   true,
 	"missing-authentication": true,
 	"exposed-secret":         true,
 	"exposed-service":        true,
@@ -103,6 +108,8 @@ func CanonClass(s string) string {
 		return "sql-injection"
 	case "xss", "reflected-xss":
 		return "reflected-xss"
+	case "ssti", "template-injection", "server-side-template-injection":
+		return "ssti"
 	default:
 		return n
 	}
