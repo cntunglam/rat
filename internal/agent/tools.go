@@ -118,6 +118,11 @@ func (a *Agent) toolAllowedInPhase(name string) bool {
 	return false
 }
 
+// gateRefusalPrefix begins every execute-gate refusal string. The loop matches
+// it to count a refusal as unproductive for stall detection, so it must stay in
+// sync with executeGate's message.
+const gateRefusalPrefix = "refused: no approved plan item"
+
 // executeGate enforces the execute-phase approval gate for one intrusive check.
 // It returns a non-empty refusal string (and the caller must run no check and
 // record nothing) when the phase is execute and no approved plan item covers
@@ -130,7 +135,7 @@ func (a *Agent) executeGate(class, target, param string) string {
 	if a.approvedFor(class, target, param) {
 		return ""
 	}
-	return fmt.Sprintf("refused: no approved plan item for %s %s", class, target)
+	return fmt.Sprintf("%s for %s %s", gateRefusalPrefix, class, target)
 }
 
 func marshal(v any) (string, error) {

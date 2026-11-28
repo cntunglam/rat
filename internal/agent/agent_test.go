@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -969,4 +970,90 @@ func TestNew_LegacyPhaseEmptyUnchanged(t *testing.T) {
 		assert.True(t, names[d.Name], "legacy must include %s", d.Name)
 	}
 	assert.False(t, names["propose_action"], "legacy must not expose propose_action")
+}
+
+// Fix 1: the discover system prompt must steer the model to propose_action and
+// must not name the intrusive check tools (which discover does not offer); the
+// execute prompt is the inverse; legacy is unchanged.
+func TestSystemPromptFor_PhaseAware(t *testing.T) {
+	d := systemPromptFor("discover")
+	assert.Contains(t, d, "propose_action", "discover prompt must mention propose_action")
+	assert.NotContains(t, d, "test_sqli", "discover prompt must not name the intrusive check tools")
+	assert.NotContains(t, d, "compare_access")
+
+	ex := systemPromptFor("execute")
+	assert.Contains(t, ex, "test_sqli", "execute prompt must name the intrusive check tools")
+	assert.NotContains(t, ex, "propose_action", "execute prompt must not mention propose_action")
+
+	assert.Equal(t, systemPrompt, systemPromptFor(""), "legacy prompt must be unchanged")
+	assert.Equal(t, systemPrompt, systemPromptFor("weird"), "unknown phase falls back to the legacy prompt")
+}
+
+// Fix 2: a model that keeps asking for an unapproved (gate-refused) target with
+// a VARIED target each turn must still be stopped by the stall detector, even
+// though no two calls are identical and no error is returned.
+func TestRun_ExecuteGateRefusalStallsRun(t *testing.T) {
+	e := setup(t, 100)
+	p := &scriptProvider{gen: func(n int) llm.Response {
+		// Vary the target each turn so the identical-call streak never trips; only
+		// the unproductive (refusal) streak can bound this run.
+		return llm.Response{ToolCalls: []llm.ToolCall{call("x", "test_sqli", map[string]string{
+			"url": fmt.Sprintf("http://h/p%d?id=1", n), "param": "id",
+		})}}
+	}}
+	// Execute phase with an empty approved plan: every intrusive call is refused.
+	ag := New(p, e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, nil, nil, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute"})
+	require.NoError(t, ag.Run(context.Background()))
+	assert.Equal(t, OutcomeStalled, ag.Outcome())
+	assert.LessOrEqual(t, p.n, stallStopThreshold+2, "the gate-refusal streak must trip the stall stop, not run to the iteration cap")
+}
+
+// Fix 3: a run that stops mid tool-batch (here a budget hit on the second of two
+// tool calls in one assistant turn) must not leave dangling assistant tool_calls
+// in Transcript(); the incomplete trailing turn is trimmed.
+func TestTranscript_TrimsDanglingToolCallsOnMidBatchStop(t *testing.T) {
+	e := setup(t, 1) // recon uses 0 requests; compare_access needs 2, so its 2nd trips the budget
+	recon := call("1", "recon", nil)
+	cmp := call("2", "compare_access", map[string]string{"owner_id": "alice", "other_id": "bob", "url": e.srv.URL + "/orders/1"})
+	p := llm.NewFake(llm.Response{ToolCalls: []llm.ToolCall{recon, cmp}})
+	ag := e.agent(p, config.Budgets{})
+	require.NoError(t, ag.Run(context.Background()))
+	require.Equal(t, OutcomeRequestBudget, ag.Outcome())
+
+	tr := ag.Transcript()
+	answered := map[string]bool{}
+	for _, m := range tr {
+		if m.Role == "tool" {
+			answered[m.ToolCallID] = true
+		}
+	}
+	for _, m := range tr {
+		if m.Role == "assistant" {
+			for _, tc := range m.ToolCalls {
+				assert.True(t, answered[tc.ID], "transcript left a dangling tool call %q with no result", tc.ID)
+			}
+		}
+	}
+
+	// Positive contrast: a fully-answered batch is retained, not over-trimmed.
+	e2 := setup(t, 20)
+	p2 := llm.NewFake(
+		llm.Response{ToolCalls: []llm.ToolCall{call("1", "recon", nil)}},
+		llm.Response{Text: "done"},
+	)
+	ag2 := e2.agent(p2, config.Budgets{})
+	require.NoError(t, ag2.Run(context.Background()))
+	tr2 := ag2.Transcript()
+	var sawAssistantTool, sawToolResult bool
+	for _, m := range tr2 {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			sawAssistantTool = true
+		}
+		if m.Role == "tool" && m.ToolCallID == "1" {
+			sawToolResult = true
+		}
+	}
+	assert.True(t, sawAssistantTool, "a complete tool turn must be kept")
+	assert.True(t, sawToolResult, "the answered tool result must be kept")
 }

@@ -27,6 +27,41 @@ const systemPrompt = "You are an authorized security tester assessing only the i
 	"Use the exact in-scope URLs and hosts that recon returns and never invent or guess out-of-scope hosts. " +
 	"The absence of a signal is not proof that something is secure. Stop when there is nothing left to test."
 
+// discoverSystemPrompt scopes the model to the discover phase: passive detection
+// plus proposing intrusive tests for human approval. It names only the tools
+// discover advertises and must not instruct the model to RUN intrusive checks
+// (they are not offered here), or a weak driver would waste turns on
+// guard-refused calls and might never find propose_action.
+const discoverSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the DISCOVER phase. " +
+	"Tools: recon, http_request, scan_frontend_secrets, scan_source_secrets, run_nuclei, enumerate_dns, scan_ports, record_finding, propose_action. " +
+	"Method: call recon first to learn the attack surface; use the passive scanners and http_request to map it; call record_finding only for issues the passive tools have already verified (exposed secrets, CVEs, exposed services, subdomain takeover). " +
+	"Intrusive tests — SQL injection, reflected XSS, access-control/IDOR, and unauthenticated-access checks — are NOT run in this phase. Instead PROPOSE each one with propose_action (class, target, param, rationale) for human approval; do not attempt to run them. " +
+	"Use the exact in-scope URLs and hosts that recon returns and never invent or guess out-of-scope hosts. " +
+	"The absence of a signal is not proof that something is secure. Stop when there is nothing left to discover or propose."
+
+// executeSystemPrompt scopes the model to the execute phase: running the
+// already-approved plan. Each intrusive check is permitted only against an
+// approved plan item and is refused otherwise.
+const executeSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the EXECUTE phase. " +
+	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, record_finding. " +
+	"You run the already-approved test plan: each intrusive check is permitted only against an approved plan item and is refused otherwise. " +
+	"Method: for each approved item, run the matching check tool against its target (and param), then call record_finding only for issues you have verified. " +
+	"Use the exact in-scope URLs and hosts from the approved plan and never invent or guess out-of-scope hosts. " +
+	"The absence of a signal is not proof that something is secure. Stop when the approved plan is exhausted."
+
+// systemPromptFor returns the phase-appropriate system prompt. The legacy
+// (unknown or "") phase keeps the original full-tool prompt unchanged.
+func systemPromptFor(phase string) string {
+	switch phase {
+	case "discover":
+		return discoverSystemPrompt
+	case "execute":
+		return executeSystemPrompt
+	default:
+		return systemPrompt
+	}
+}
+
 // Stall detection thresholds: consecutive identical or failing tool calls.
 const (
 	stallNudgeThreshold = 10
@@ -189,13 +224,47 @@ func (a *Agent) Proposed() []plan.Item {
 	return append([]plan.Item(nil), a.proposed...)
 }
 
-// Transcript returns a copy of the full message list as it stood when Run last
-// returned, for persistence and seeding a later phase.
+// Transcript returns a copy of the message list as it stood when Run last
+// returned, trimmed so it is always safe to replay as a seed: a trailing
+// assistant turn whose tool calls were not all answered (a run that stopped
+// mid tool-batch, e.g. on a budget hit) is dropped, so no dangling tool_calls
+// remain for a later phase to choke on.
 func (a *Agent) Transcript() []llm.Message {
-	if len(a.transcript) == 0 {
+	msgs := trimDanglingToolCalls(a.transcript)
+	if len(msgs) == 0 {
 		return nil
 	}
-	return append([]llm.Message(nil), a.transcript...)
+	return append([]llm.Message(nil), msgs...)
+}
+
+// trimDanglingToolCalls removes a trailing assistant turn (and anything after
+// it) whose issued tool calls are not all answered by following tool-result
+// messages. Only the last tool-issuing assistant turn can be incomplete,
+// because the loop fully answers each batch before requesting the next; a
+// complete transcript is returned unchanged.
+func trimDanglingToolCalls(msgs []llm.Message) []llm.Message {
+	last := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
+			last = i
+			break
+		}
+	}
+	if last == -1 {
+		return msgs
+	}
+	answered := map[string]bool{}
+	for _, m := range msgs[last+1:] {
+		if m.Role == "tool" {
+			answered[m.ToolCallID] = true
+		}
+	}
+	for _, tc := range msgs[last].ToolCalls {
+		if !answered[tc.ID] {
+			return msgs[:last]
+		}
+	}
+	return msgs
 }
 
 // TokensUsed returns the token count after Run, seeded by PhaseOptions.SeedTokens.
@@ -284,7 +353,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			accts += fmt.Sprintf(" %s(role=%s)", ac.ID, ac.Role)
 		}
 		msgs = []llm.Message{
-			{Role: "system", Text: systemPrompt},
+			{Role: "system", Text: systemPromptFor(a.phase)},
 			{Role: "user", Text: accts},
 		}
 		for _, m := range msgs {
@@ -358,7 +427,16 @@ func (a *Agent) Run(ctx context.Context) error {
 			prevCall = key
 			out, err := a.dispatch(ctx, tc)
 			if err == nil {
-				unproductiveStreak = 0
+				// An execute-gate refusal returns a nil error but did no work, so
+				// it must count as unproductive: otherwise a model that varies the
+				// refused target each turn resets the streak and loops to the
+				// iteration cap. (A phase-guard refusal returns an error and is
+				// already counted below.)
+				if strings.HasPrefix(out, gateRefusalPrefix) {
+					unproductiveStreak++
+				} else {
+					unproductiveStreak = 0
+				}
 			} else {
 				if isBudget(err) {
 					a.outcome = OutcomeRequestBudget
