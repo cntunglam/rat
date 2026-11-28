@@ -33,6 +33,13 @@ func TestLoad_RejectsNonPositiveMaxRequests(t *testing.T) {
 	require.ErrorContains(t, err, "max_requests")
 }
 
+func TestLoad_RejectsMalformedCIDR(t *testing.T) {
+	// A scope entry that looks like an IP/CIDR (slash, IP-alphabet chars) but
+	// parses as neither an IP nor a CIDR (bits > 32) must be rejected at load.
+	_, err := Load("testdata/malformed_cidr.yaml")
+	require.ErrorContains(t, err, "not a valid IP or CIDR")
+}
+
 func TestLoad_RejectsUnknownKey(t *testing.T) {
 	_, err := Load("testdata/unknown_key.yaml")
 	require.Error(t, err)

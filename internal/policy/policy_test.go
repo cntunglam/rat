@@ -177,6 +177,36 @@ func TestCheckIP_MappedV6DoesNotBypassExclusion(t *testing.T) {
 	require.False(t, e.CheckIP("::ffff:10.0.0.5"))
 }
 
+func TestCheckIP_GlobOutOfScopeExcludes(t *testing.T) {
+	// A valid glob exclusion ("10.0.0.*"), honored by the HTTP Check path, must
+	// also be honored by CheckIP: an in-range IP is excluded even though the
+	// entry is not an IP/CIDR, while an out-of-range IP still passes.
+	e := New(config.Scope{
+		InScope:    []string{"10.0.0.0/8"},
+		OutOfScope: []string{"10.0.0.*"},
+	}, config.PolicyConfig{})
+	require.False(t, e.CheckIP("10.0.0.5"))
+	require.True(t, e.CheckIP("10.0.1.5"))
+
+	// Same under a host-only in-scope: the glob exclusion still fails closed.
+	e2 := New(config.Scope{
+		InScope:    []string{"*.example.com"},
+		OutOfScope: []string{"10.0.0.*"},
+	}, config.PolicyConfig{})
+	require.False(t, e2.CheckIP("10.0.0.5"))
+	require.True(t, e2.CheckIP("10.0.1.5"))
+}
+
+func TestCheckIP_MappedV6PrefixExcludes(t *testing.T) {
+	// An IPv4-mapped IPv6 CIDR exclusion must exclude the equivalent v4 address.
+	e := New(config.Scope{
+		InScope:    []string{"10.0.0.0/8"},
+		OutOfScope: []string{"::ffff:10.0.0.0/120"},
+	}, config.PolicyConfig{})
+	require.False(t, e.CheckIP("10.0.0.5"))
+	require.True(t, e.CheckIP("10.0.1.5"))
+}
+
 func TestCheckIP_CIDREntryWithHostBits(t *testing.T) {
 	// ParsePrefix does not mask host bits, but matching must still use the range.
 	e := New(config.Scope{InScope: []string{"10.0.0.5/24"}}, config.PolicyConfig{})

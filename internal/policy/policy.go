@@ -69,16 +69,18 @@ func (e *Engine) Check(method, rawURL string) Decision {
 	return Decision{Allowed: true, Reason: "in scope and permitted by policy"}
 }
 
-// CheckIP reports whether a bare IP address may be scanned. Unlike Check,
-// which matches host/path globs, CheckIP considers only the IP/CIDR entries in
-// scope; host-pattern entries (e.g. "*.example.com") are ignored here.
-//
-// An entry is an IP/CIDR entry when it parses as a netip prefix (a CIDR) or as
-// a single netip address (treated as a /32 or /128). The rules, in order:
+// CheckIP reports whether a bare IP address may be scanned. For the InScope
+// side it considers only IP/CIDR entries (a netip prefix, or a single address
+// treated as a /32 or /128); host-pattern entries like "*.example.com" never
+// admit an IP here. For the OutOfScope side, exclusion is fail-closed: an
+// IP/CIDR entry excludes by range, and ANY other entry (e.g. the glob
+// "10.0.0.*", or "localhost") is matched against the IP string with the same
+// deny semantics as Check, so a glob exclusion honored by Check cannot be
+// bypassed by handing the resolved IP to CheckIP. The rules, in order:
 //
 //   - The IP must parse, or CheckIP returns false.
-//   - If any OutOfScope IP/CIDR entry contains the address, return false
-//     (exclusion always wins).
+//   - If any OutOfScope entry matches the address, return false (exclusion
+//     always wins): an IP/CIDR entry by range, any other entry by glob.
 //   - If any InScope IP/CIDR entry exists, return true only if one of them
 //     contains the address; otherwise false.
 //   - If no InScope IP/CIDR entry exists (a host-only scope), return true: the
@@ -95,8 +97,20 @@ func (e *Engine) CheckIP(ip string) bool {
 	}
 	addr = addr.Unmap().WithZone("")
 
+	// Exclusion is fail-closed: an OutOfScope entry excludes the address whether
+	// it is an IP/CIDR entry (matched by range) OR a non-IP entry such as a glob
+	// ("10.0.0.*"), matched against the canonical IP string with deny semantics.
+	// A glob exclusion honored by Check must also be honored here, or a resolved
+	// in-scope-host IP in that range would reach nmap.
+	ipStr := addr.String()
 	for _, entry := range e.scope.OutOfScope {
-		if ipEntryContains(entry, addr) {
+		if isIPEntry(entry) {
+			if ipEntryContains(entry, addr) {
+				return false
+			}
+			continue
+		}
+		if matchPattern(entry, canonLoopback(ipStr), "/", true) {
 			return false
 		}
 	}
@@ -135,6 +149,12 @@ func isIPEntry(entry string) bool {
 // entries match nothing. addr is expected already unmapped and de-zoned.
 func ipEntryContains(entry string, addr netip.Addr) bool {
 	if prefix, err := netip.ParsePrefix(entry); err == nil {
+		// An IPv4-mapped IPv6 prefix (e.g. ::ffff:10.0.0.0/120) cannot Contain an
+		// unmapped v4 addr: the families differ. Unmap it to the equivalent v4
+		// prefix so such an entry still excludes v4 addresses.
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
 		return prefix.Contains(addr)
 	}
 	if ea, err := netip.ParseAddr(entry); err == nil {

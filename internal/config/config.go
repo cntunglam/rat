@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -108,6 +109,13 @@ func (e *Engagement) validate() error {
 	if len(e.Scope.InScope) == 0 {
 		return errors.New("scope.in_scope must list at least one in-scope host or pattern")
 	}
+	for _, list := range [][]string{e.Scope.InScope, e.Scope.OutOfScope} {
+		for _, entry := range list {
+			if looksLikeIPEntry(entry) && !isValidIPEntry(entry) {
+				return fmt.Errorf("invalid scope entry %q: not a valid IP or CIDR", entry)
+			}
+		}
+	}
 	if !e.AuthorizationAck {
 		return errors.New("authorization_ack must be true: you must confirm you are authorized to test the targets")
 	}
@@ -115,4 +123,28 @@ func (e *Engagement) validate() error {
 		return fmt.Errorf("budgets.max_requests must be positive (an autonomous run needs a request bound to avoid a silent false-clean with no requests sent), got %d", e.Budgets.MaxRequests)
 	}
 	return nil
+}
+
+// looksLikeIPEntry reports whether a scope entry is intended to be an IP or CIDR
+// (as opposed to a host glob such as "*.example.com"). An entry qualifies only
+// when every character is in the IP/CIDR alphabet AND it contains a "/" or ":",
+// so a plain host glob (letters, dots, no slash/colon) is never flagged while a
+// malformed CIDR like "10.0.0.0/33" is.
+func looksLikeIPEntry(entry string) bool {
+	for _, r := range entry {
+		if !strings.ContainsRune("0123456789abcdefABCDEF:.*/-", r) {
+			return false
+		}
+	}
+	return strings.ContainsAny(entry, "/:")
+}
+
+// isValidIPEntry reports whether an entry parses as either a CIDR prefix or a
+// single IP address.
+func isValidIPEntry(entry string) bool {
+	if _, err := netip.ParsePrefix(entry); err == nil {
+		return true
+	}
+	_, err := netip.ParseAddr(entry)
+	return err == nil
 }

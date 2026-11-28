@@ -1,0 +1,20 @@
+name: malformed-cidr-engagement
+targets:
+  - https://10.0.0.1
+scope:
+  in_scope:
+    - 10.0.0.0/33
+accounts:
+  - id: alice
+    role: user
+    bearer_token: token-alice
+  - id: bob
+    role: user
+    cookies:
+      session: cookie-bob
+budgets:
+  max_requests: 500
+provider:
+  name: anthropic
+  model: claude-sonnet-4-5
+authorization_ack: true
