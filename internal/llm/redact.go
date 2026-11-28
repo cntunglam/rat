@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -29,6 +30,23 @@ func Redact(s string) string {
 	s = assignRe.ReplaceAllString(s, "${1}"+redacted)
 	s = emailRe.ReplaceAllString(s, redacted)
 	return s
+}
+
+// RedactURL returns a URL safe to send to a cloud model: scheme, host and path
+// only, with the query, fragment and userinfo dropped (a leaked token may ride
+// in any of them under an unkeyed name Redact cannot recognise), then run
+// through Redact as a secondary net over the surviving path. A value that does
+// not parse as a URL still has any ?/# tail stripped before redaction.
+func RedactURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		clean := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+		return Redact(clean.String())
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	return Redact(s)
 }
 
 // RedactHeaders returns a NEW map with sensitive header values masked by NAME.

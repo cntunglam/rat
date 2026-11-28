@@ -72,3 +72,18 @@ func TestRedact_MultipleSecretsInOneString(t *testing.T) {
 	}
 	require.Contains(t, got, "end")
 }
+
+func TestRedactURL_StripsQueryAndUserinfo(t *testing.T) {
+	got := RedactURL("https://u:p@h.example/reset/x?token=abc#frag")
+	require.Equal(t, "https://h.example/reset/x", got)
+	require.NotContains(t, got, "token")
+	require.NotContains(t, got, "u:p@")
+	require.NotContains(t, got, "frag")
+}
+
+func TestRedactURL_NonURLStripsTail(t *testing.T) {
+	got := RedactURL("not a url?token=abc")
+	require.NotContains(t, got, "abc")
+	require.NotContains(t, got, "token")
+	require.Equal(t, "not a url", got)
+}
