@@ -16,9 +16,16 @@ import (
 
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
+
+// ErrLoopCap is returned by RecordLoop once the number of loop-backs exceeds the
+// configured maximum. It is a sentinel so a caller can stop the engagement with
+// a terminal outcome instead of looping forever. Safety property: loop-backs are
+// bounded.
+var ErrLoopCap = errors.New("loop-back cap reached")
 
 // Phase values recorded in State.Phase.
 const (
@@ -150,6 +157,45 @@ func (w *Workspace) LoadResults() (*finding.Store, error) {
 // SaveResults persists the findings store (same JSON shape as ExportJSON).
 func (w *Workspace) SaveResults(s *finding.Store) error {
 	return writeJSON(filepath.Join(w.Dir, resultsFile), s.List())
+}
+
+// transcriptFile returns the per-phase transcript filename.
+func transcriptFile(phase string) string { return "phase-" + phase + ".transcript.json" }
+
+// SaveTranscript persists the phase's conversation so a later run of the same
+// phase (e.g. after a loop-back) can continue it instead of starting over.
+func (w *Workspace) SaveTranscript(phase string, msgs []llm.Message) error {
+	return writeJSON(filepath.Join(w.Dir, transcriptFile(phase)), msgs)
+}
+
+// LoadTranscript reads the phase's saved conversation. A phase with no saved
+// transcript yet is not an error: it returns a nil slice so the first run of a
+// phase starts fresh.
+func (w *Workspace) LoadTranscript(phase string) ([]llm.Message, error) {
+	path := filepath.Join(w.Dir, transcriptFile(phase))
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var msgs []llm.Message
+	if err := readJSON(path, &msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+// RecordLoop appends a LoopEvent, increments the loop-back counter, and returns
+// ErrLoopCap once the counter exceeds maxLoopbacks. The event and increment are
+// recorded even on the capping call, so the history reflects the attempt; the
+// caller is responsible for persisting the state with Save.
+func (w *Workspace) RecordLoop(gate, from, to, notes string, maxLoopbacks int) error {
+	w.State.LoopHistory = append(w.State.LoopHistory, LoopEvent{
+		Gate: gate, From: from, To: to, Notes: notes, At: time.Now().UTC(),
+	})
+	w.State.Loopbacks++
+	if w.State.Loopbacks > maxLoopbacks {
+		return ErrLoopCap
+	}
+	return nil
 }
 
 // ConfigDigest is a stable SHA-256 hex over the config's identity fields

@@ -149,6 +149,21 @@ func TestDo_FlagsAuthFailure(t *testing.T) {
 	}
 }
 
+func TestSeedRequests_CountsAgainstMax(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	e := New([]config.Account{{ID: "a"}}, polFor(t, hostOf(t, srv.URL)), 5)
+	// Pretend 4 requests were already consumed in an earlier phase.
+	e.SeedRequests(4)
+	// The 5th request (one past the seed) is still within the cap.
+	_, err := e.DoAnonymous(Request{Method: "GET", URL: srv.URL})
+	require.NoError(t, err)
+	// The 6th exceeds the engagement-wide cap of 5.
+	_, err = e.DoAnonymous(Request{Method: "GET", URL: srv.URL})
+	assert.ErrorIs(t, err, ErrBudget)
+	assert.Equal(t, 5, e.RequestsUsed())
+}
+
 func TestDo_CountsOutOfScopeBlocks(t *testing.T) {
 	e := New(nil, polFor(t, "127.0.0.1"), 10)
 	_, err := e.DoAnonymous(Request{Method: "GET", URL: "http://evil.example.com/x"})

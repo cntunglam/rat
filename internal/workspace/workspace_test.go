@@ -10,9 +10,45 @@ import (
 
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
+
+func TestSaveLoadTranscript_RoundTrips(t *testing.T) {
+	w, err := Create(t.TempDir(), "d")
+	require.NoError(t, err)
+	msgs := []llm.Message{
+		{Role: "system", Text: "sys"},
+		{Role: "assistant", Text: "hi", ToolCalls: []llm.ToolCall{{ID: "1", Name: "recon", Args: []byte(`{}`)}}},
+		{Role: "tool", Text: "out", ToolCallID: "1"},
+	}
+	require.NoError(t, w.SaveTranscript("discover", msgs))
+	got, err := w.LoadTranscript("discover")
+	require.NoError(t, err)
+	assert.Equal(t, msgs, got)
+
+	// A phase with no saved transcript loads as empty, not an error.
+	none, err := w.LoadTranscript("execute")
+	require.NoError(t, err)
+	assert.Empty(t, none)
+}
+
+func TestRecordLoop_IncrementsAndCapsAfterMax(t *testing.T) {
+	w, err := Create(t.TempDir(), "d")
+	require.NoError(t, err)
+	const maxLoopbacks = 3
+	// The first maxLoopbacks calls succeed and accumulate history.
+	for i := 1; i <= maxLoopbacks; i++ {
+		require.NoError(t, w.RecordLoop("verify", PhaseExecuted, PhaseDiscovered, "note", maxLoopbacks))
+		assert.Equal(t, i, w.State.Loopbacks)
+	}
+	// The next loop-back exceeds the cap.
+	err = w.RecordLoop("verify", PhaseExecuted, PhaseDiscovered, "note", maxLoopbacks)
+	assert.ErrorIs(t, err, ErrLoopCap)
+	assert.Equal(t, maxLoopbacks+1, w.State.Loopbacks)
+	assert.Len(t, w.State.LoopHistory, maxLoopbacks+1)
+}
 
 func TestCreateThenOpen_RoundTripsState(t *testing.T) {
 	dir := t.TempDir()

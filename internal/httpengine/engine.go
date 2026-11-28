@@ -85,6 +85,21 @@ func New(accounts []config.Account, pol *policy.Engine, maxRequests int) *Engine
 	return e
 }
 
+// SeedRequests presets the consumed-request counter so the engagement-wide
+// budget carries across phases: a later phase's engine starts where the prior
+// phase left off instead of getting a fresh per-process allowance. It is set
+// once at engine construction, before any request is sent.
+func (e *Engine) SeedRequests(n int) {
+	if n < 0 {
+		n = 0
+	}
+	e.used.Store(int64(n))
+}
+
+// RequestsUsed reports the total requests reserved so far (including the seed),
+// written back into the engagement's Consumed budget after a phase.
+func (e *Engine) RequestsUsed() int { return int(e.used.Load()) }
+
 // reserve atomically claims one unit of budget.
 func (e *Engine) reserve() bool {
 	for {
