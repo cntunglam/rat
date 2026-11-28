@@ -1,0 +1,25 @@
+name: staging-engagement
+targets:
+  - https://staging.example.com
+scope:
+  in_scope:
+    - staging.example.com
+accounts:
+  - id: alice
+    role: user
+    bearer_token: token-alice
+  - id: bob
+    role: user
+    cookies:
+      session: cookie-bob
+budgets:
+  max_requests: 500
+  max_duration: 30m
+  max_tokens: 200000
+provider:
+  name: anthropic
+  model: claude-sonnet-4-5
+authorization_ack: true
+is_production: true
+allow_destructive: true
+output_dir: ./out

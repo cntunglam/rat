@@ -28,7 +28,10 @@ type Engagement struct {
 	AuthorizationAck   bool           `yaml:"authorization_ack"`
 	IsProduction       bool           `yaml:"is_production"`
 	RefuseOnProduction bool           `yaml:"refuse_on_production"`
-	OutputDir          string         `yaml:"output_dir"`
+	// AllowDestructive is the master kill-switch for destructive injection
+	// payloads. Default false; it can never be enabled against production.
+	AllowDestructive bool   `yaml:"allow_destructive"`
+	OutputDir        string `yaml:"output_dir"`
 
 	// BrowserLogin optionally drives a login form in the recon browser to
 	// capture an authenticated session. Credentials are never logged.
@@ -203,6 +206,9 @@ func (e *Engagement) validate() error {
 	}
 	if !e.AuthorizationAck {
 		return errors.New("authorization_ack must be true: you must confirm you are authorized to test the targets")
+	}
+	if e.AllowDestructive && e.IsProduction {
+		return errors.New("allow_destructive cannot be true when is_production is true: destructive payloads are never permitted against production")
 	}
 	if e.Budgets.MaxRequests <= 0 {
 		return fmt.Errorf("budgets.max_requests must be positive (an autonomous run needs a request bound to avoid a silent false-clean with no requests sent), got %d", e.Budgets.MaxRequests)

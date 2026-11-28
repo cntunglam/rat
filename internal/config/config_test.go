@@ -115,6 +115,25 @@ func TestConfig_AuditLogDefaultsTrue(t *testing.T) {
 	require.False(t, off.AuditLog, "audit_log: false must disable the audit log")
 }
 
+func TestConfig_AllowDestructiveDefaultsFalse(t *testing.T) {
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.False(t, e.AllowDestructive, "an omitted allow_destructive key must resolve to false")
+}
+
+func TestConfig_DestructiveRejectedOnProduction(t *testing.T) {
+	_, err := Load("testdata/destructive_prod.yaml")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "allow_destructive")
+	require.Contains(t, err.Error(), "is_production")
+}
+
+func TestConfig_DestructiveOkNonProduction(t *testing.T) {
+	e, err := Load("testdata/destructive_nonprod.yaml")
+	require.NoError(t, err)
+	require.True(t, e.AllowDestructive)
+}
+
 func TestLoad_MaxLoopbacksDefaultsTo3(t *testing.T) {
 	// A config that does not set max_loopbacks defaults to 3.
 	e, err := Load("testdata/valid.yaml")
