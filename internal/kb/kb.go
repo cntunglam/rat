@@ -4,8 +4,10 @@
 package kb
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -61,21 +63,33 @@ func finish(db *sql.DB) (*KB, error) {
 }
 
 func seed(db *sql.DB) error {
-	var n int
-	err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='tech_signatures'`).Scan(&n)
-	if err != nil {
-		return fmt.Errorf("kb: inspect: %w", err)
+	sum := sha256.Sum256([]byte(seedSQL))
+	want := hex.EncodeToString(sum[:])
+
+	var have string
+	// Error (e.g. no kb_meta table on a fresh DB) means "not built".
+	if err := db.QueryRow(`SELECT value FROM kb_meta WHERE key='seed_sha256'`).Scan(&have); err == nil && have == want {
+		return nil // already built from this exact seed
 	}
-	if n > 0 {
-		return nil // already built
-	}
+
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	for _, t := range []string{"tech_signatures", "tech_nuclei_tags", "tech_checks", "kb_meta"} {
+		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
+			return fmt.Errorf("kb: reset: %w", err)
+		}
+	}
 	if _, err := tx.Exec(seedSQL); err != nil {
-		tx.Rollback()
 		return fmt.Errorf("kb: seed: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE kb_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO kb_meta (key, value) VALUES ('seed_sha256', ?)`, want); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

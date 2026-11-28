@@ -90,3 +90,76 @@ func TestOpen_BuildsFileAndReopens(t *testing.T) {
 		t.Fatalf("reopen differs: %d vs %d rows", len(first), len(second))
 	}
 }
+
+func TestChecks_IncludesGenericAndExcludesUnrelated(t *testing.T) {
+	k, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	cs, err := k.Checks([]string{"spring"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, c := range cs {
+		ids[c.CheckID] = true
+	}
+	for _, want := range []string{"spring-actuator-env", "git-exposed", "env-exposed"} {
+		if !ids[want] {
+			t.Errorf("missing %s: %+v", want, cs)
+		}
+	}
+	for _, bad := range []string{"django-debug", "php-lfi"} {
+		if ids[bad] {
+			t.Errorf("unrelated check %s returned", bad)
+		}
+	}
+}
+
+func TestNucleiTags_EmptyAndUnknown(t *testing.T) {
+	k, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	for _, in := range [][]string{nil, {"no-such-tech"}} {
+		tags, err := k.NucleiTags(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tags) != 0 {
+			t.Errorf("NucleiTags(%v) = %v, want empty", in, tags)
+		}
+	}
+}
+
+func TestOpen_RebuildsWhenSeedHashChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "patterns.db")
+	k, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a stale DB built from an older seed, with a junk row.
+	if _, err := k.db.Exec(`UPDATE kb_meta SET value='stale' WHERE key='seed_sha256'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.db.Exec(`INSERT INTO tech_signatures (tech,category,source,match_type,match_value) VALUES ('junk','x','body','contains','x')`); err != nil {
+		t.Fatal(err)
+	}
+	k.Close()
+	k2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Close()
+	sigs, _ := k2.Signatures()
+	for _, s := range sigs {
+		if s.Tech == "junk" {
+			t.Fatal("stale DB was not rebuilt")
+		}
+	}
+	if len(sigs) == 0 {
+		t.Fatal("rebuilt DB empty")
+	}
+}

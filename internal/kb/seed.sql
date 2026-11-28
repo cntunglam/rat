@@ -1,11 +1,18 @@
 -- Tech-stack fingerprint knowledge base. Source of truth for patterns.db.
--- Extend by adding INSERT rows; patterns.db is rebuilt from this file.
+-- Extend by adding INSERT rows. patterns.db is derived from this file: on Open,
+-- a hash of this file is compared with the one stored in the DB (kb_meta) and
+-- the DB is dropped and rebuilt whenever they differ.
 
 CREATE TABLE IF NOT EXISTS tech_signatures (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     tech        TEXT NOT NULL,
     category    TEXT NOT NULL,
-    source      TEXT NOT NULL,   -- header | cookie | body | path
+    -- source: header | cookie | body | path
+    -- For source='header', match_value is "Name: value" (e.g. "Server: nginx"),
+    -- matched against that header's value per match_type. For source='cookie',
+    -- match_value is the cookie name. For 'body' it is the text/regex searched;
+    -- for 'path' it is the URL path probed.
+    source      TEXT NOT NULL,
     match_type  TEXT NOT NULL,   -- equals | contains | regex | exists
     match_value TEXT NOT NULL,
     confidence  INTEGER NOT NULL DEFAULT 50
