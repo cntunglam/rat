@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/config"
@@ -13,11 +15,12 @@ import (
 
 // FormField describes one input/button on a rendered page.
 type FormField struct {
-	Selector    string // CSS selector that uniquely addresses the element
-	Name        string
-	ID          string
-	Type        string // input type: text, email, password, submit, hidden, ...
-	Placeholder string
+	Selector     string // CSS selector that uniquely addresses the element
+	Name         string
+	ID           string
+	Type         string // input type: text, email, password, submit, hidden, ...
+	Placeholder  string
+	Autocomplete string // autocomplete attribute (username, current-password, ...)
 }
 
 // FormSubmission is what Login asks a FormPage to fill and submit. An empty
@@ -39,6 +42,20 @@ type FormPage interface {
 	SubmitForm(ctx context.Context, sub FormSubmission) (Session, error)
 }
 
+// LiveFormPage is a FormPage that stays open (and holds the browser's render
+// lock) until Close.
+type LiveFormPage interface {
+	FormPage
+	Close() error
+}
+
+// LiveRenderer is implemented by browsers that can keep a rendered page open
+// for driving (the real rod browser). Browsers without it are driven through
+// Render + FormPage (the fake).
+type LiveRenderer interface {
+	RenderLive(ctx context.Context, url string) (LiveFormPage, error)
+}
+
 // SessionInjector is an optional extension of Browser that can pre-load
 // session state (cookies/bearer) so later renders are authenticated.
 type SessionInjector interface {
@@ -51,10 +68,27 @@ var ErrUnsupported = errors.New("browserrecon: browser does not support this ope
 // Login navigates to spec.URL, locates the username/password/submit elements
 // (explicit selectors win; otherwise a name/type/placeholder heuristic), fills
 // and submits the form and returns the resulting session. Credentials are
-// never included in returned errors.
+// never included in returned errors. Username and Password may reference
+// environment variables as ${VAR}; an unset variable is an error. A login that
+// yields no session (or that the page reports as failed) is an ERROR, never an
+// empty Session, so callers cannot mistake failure for authentication.
 func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, error) {
-	page, err := b.Render(ctx, spec.URL)
-	if err != nil {
+	var err error
+	if spec.Username, err = expandEnv(spec.Username); err != nil {
+		return Session{}, fmt.Errorf("browserrecon: login username: %w", err)
+	}
+	if spec.Password, err = expandEnv(spec.Password); err != nil {
+		return Session{}, fmt.Errorf("browserrecon: login password: %w", err)
+	}
+	var page Page
+	if lr, ok := b.(LiveRenderer); ok {
+		lp, err := lr.RenderLive(ctx, spec.URL)
+		if err != nil {
+			return Session{}, fmt.Errorf("browserrecon: load login page: %w", err)
+		}
+		defer lp.Close()
+		page = lp
+	} else if page, err = b.Render(ctx, spec.URL); err != nil {
 		return Session{}, fmt.Errorf("browserrecon: load login page: %w", err)
 	}
 	fp, ok := page.(FormPage)
@@ -92,7 +126,32 @@ func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, erro
 	if err != nil {
 		return Session{}, fmt.Errorf("browserrecon: submit login form: %w", err)
 	}
+	if len(sess.Cookies) == 0 && len(sess.LocalStorage) == 0 && sess.BearerToken == "" {
+		return Session{}, errors.New("browserrecon: login produced no session (cookies, storage or token); treating as failed")
+	}
 	return sess, nil
+}
+
+var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnv replaces ${VAR} references with the environment value. Only the
+// braced form is expanded (a bare $ in a password is left alone); an unset
+// variable is an error rather than a silent empty credential. The variable
+// NAME (never a value) appears in the error.
+func expandEnv(s string) (string, error) {
+	var missing string
+	out := envRefRe.ReplaceAllStringFunc(s, func(m string) string {
+		name := envRefRe.FindStringSubmatch(m)[1]
+		v, ok := os.LookupEnv(name)
+		if !ok && missing == "" {
+			missing = name
+		}
+		return v
+	})
+	if missing != "" {
+		return "", fmt.Errorf("environment variable %s is not set", missing)
+	}
+	return out, nil
 }
 
 func findPasswordField(fields []FormField) *FormField {
@@ -104,16 +163,41 @@ func findPasswordField(fields []FormField) *FormField {
 	return nil
 }
 
+// findUserField prefers, in order: autocomplete=username, an exact
+// name/id match (username, user, email, login, ...), then a substring match on
+// name/id, and only last the placeholder (so "Search users" cannot win over a
+// real username input). Only text-like inputs are considered.
 func findUserField(fields []FormField) *FormField {
+	var cands []*FormField
 	for i := range fields {
-		f := &fields[i]
-		switch strings.ToLower(f.Type) {
+		switch strings.ToLower(fields[i].Type) {
 		case "", "text", "email", "tel":
-		default:
-			continue
+			cands = append(cands, &fields[i])
 		}
-		hay := strings.ToLower(f.Name + " " + f.ID + " " + f.Placeholder + " " + f.Type)
-		for _, kw := range []string{"user", "email", "login"} {
+	}
+	exact := map[string]bool{"username": true, "user": true, "email": true, "login": true, "userid": true, "user_id": true, "user-name": true, "e-mail": true}
+	kws := []string{"user", "email", "login"}
+	for _, f := range cands {
+		if strings.EqualFold(f.Autocomplete, "username") {
+			return f
+		}
+	}
+	for _, f := range cands {
+		if exact[strings.ToLower(f.Name)] || exact[strings.ToLower(f.ID)] {
+			return f
+		}
+	}
+	for _, f := range cands {
+		hay := strings.ToLower(f.Name + " " + f.ID)
+		for _, kw := range kws {
+			if strings.Contains(hay, kw) {
+				return f
+			}
+		}
+	}
+	for _, f := range cands {
+		hay := strings.ToLower(f.Placeholder)
+		for _, kw := range kws {
 			if strings.Contains(hay, kw) {
 				return f
 			}
@@ -122,9 +206,16 @@ func findUserField(fields []FormField) *FormField {
 	return nil
 }
 
+// findSubmit prefers type=submit; a plain type=button is used only when no
+// submit exists (avoids "Sign in with Google" / "Show password" widgets).
 func findSubmit(fields []FormField) *FormField {
 	for i := range fields {
-		if t := strings.ToLower(fields[i].Type); t == "submit" || t == "button" {
+		if strings.EqualFold(fields[i].Type, "submit") {
+			return &fields[i]
+		}
+	}
+	for i := range fields {
+		if strings.EqualFold(fields[i].Type, "button") {
 			return &fields[i]
 		}
 	}
@@ -150,15 +241,23 @@ func (s Session) ToAccount(base config.Account) config.Account {
 }
 
 // InjectAccount loads acct's cookies/bearer into the browser so recon runs
-// authenticated without a login flow.
-func InjectAccount(b Browser, acct config.Account) error {
+// authenticated without a login flow. config.Account cookies carry no host, so
+// the cookie domain is taken from targetHost, which the CALLER must derive from
+// an in-scope engagement target (never from the account); an empty host is
+// refused, and the browser re-validates it against scope. The bearer token is
+// attached by the browser only to allowed, in-scope requests.
+func InjectAccount(b Browser, acct config.Account, targetHost string) error {
+	targetHost = strings.TrimSpace(targetHost)
+	if targetHost == "" {
+		return errors.New("browserrecon: inject account: no in-scope target host to scope cookies to")
+	}
 	inj, ok := b.(SessionInjector)
 	if !ok {
 		return fmt.Errorf("browserrecon: inject account %q: %w", acct.ID, ErrUnsupported)
 	}
 	s := Session{BearerToken: acct.BearerToken}
 	for name, v := range acct.Cookies {
-		s.Cookies = append(s.Cookies, &http.Cookie{Name: name, Value: v})
+		s.Cookies = append(s.Cookies, &http.Cookie{Name: name, Value: v, Domain: targetHost, Path: "/"})
 	}
 	return inj.SetSession(s)
 }
@@ -178,6 +277,10 @@ func (s Session) Masked() Session {
 		}
 		cc := *c
 		cc.Value = llm.RedactHeaderValue("set-cookie", c.Value)
+		// A cookie parsed from Set-Cookie keeps the raw header (with the
+		// secret) in Raw/Unparsed; drop them unconditionally.
+		cc.Raw = ""
+		cc.Unparsed = nil
 		out.Cookies = append(out.Cookies, &cc)
 	}
 	if s.LocalStorage != nil {

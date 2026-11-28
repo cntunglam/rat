@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -11,6 +12,14 @@ func TestLoginSpec_YAML(t *testing.T) {
 	var e Engagement
 	require.NoError(t, yaml.Unmarshal([]byte("browser_login:\n  url: https://x.test/login\n  username: u\n  password: p\n  user_field: '#u'\n"), &e))
 	require.Equal(t, LoginSpec{URL: "https://x.test/login", Username: "u", Password: "p", UserField: "#u"}, e.BrowserLogin)
+}
+
+func TestLoginSpec_NeverPrintsCredentials(t *testing.T) {
+	e := Engagement{BrowserLogin: LoginSpec{URL: "https://x.test/login", Username: "alice-user", Password: "hunter2-pw"}}
+	for _, s := range []string{fmt.Sprintf("%v", e), fmt.Sprintf("%+v", e), fmt.Sprintf("%#v", e), fmt.Sprint(e.BrowserLogin)} {
+		require.NotContains(t, s, "hunter2-pw")
+		require.NotContains(t, s, "alice-user")
+	}
 }
 
 func TestLoad_Valid(t *testing.T) {

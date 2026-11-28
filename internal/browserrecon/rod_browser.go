@@ -77,6 +77,9 @@ type rodBrowser struct {
 	// mu guards collector (read by interceptor goroutines, swapped by Render).
 	mu        sync.Mutex
 	collector *[]Request
+	// bearer, when set via SetSession, is attached to allowed requests only
+	// (see continueWithAuth); guarded by mu.
+	bearer string
 
 	abortedScope   atomic.Int64
 	abortedBlocked atomic.Int64
@@ -172,6 +175,29 @@ func (p *rodPage) Links() []string                { return p.links }
 func (p *rodPage) Scripts() []ScriptBody          { return p.scripts }
 func (p *rodPage) Session() Session               { return p.sess }
 
+// newGatedPage opens a blank page and applies the setup every page must have
+// before it navigates: the Network domain enabled and service workers bypassed
+// so the interceptor sees all traffic. It is the ONE setup path shared by Render
+// and the live login page; it fails closed (closing the page) on any error.
+func (r *rodBrowser) newGatedPage(ctx context.Context) (*rod.Page, error) {
+	page, err := r.browser.Context(ctx).Page(proto.TargetCreateTarget{URL: "about:blank"})
+	if err != nil {
+		return nil, err
+	}
+	// Route service-worker fetches to the network so the interceptor sees them;
+	// otherwise a worker could serve or originate traffic outside the hijacked
+	// path. Fail closed if this cannot be set.
+	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		_ = page.Close()
+		return nil, fmt.Errorf("browserrecon: enable network domain: %w", err)
+	}
+	if err := (proto.NetworkSetBypassServiceWorker{Bypass: true}).Call(page); err != nil {
+		_ = page.Close()
+		return nil, fmt.Errorf("browserrecon: bypass service worker: %w", err)
+	}
+	return page, nil
+}
+
 // Render navigates to url and extracts links, inline scripts and session state.
 // Every network request the page makes is gated by the installed interceptor;
 // allowed requests are recorded and exposed via InterceptedRequests.
@@ -191,21 +217,11 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 		r.mu.Unlock()
 	}()
 
-	page, err := r.browser.Context(ctx).Page(proto.TargetCreateTarget{URL: "about:blank"})
+	page, err := r.newGatedPage(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer page.Close()
-
-	// Route service-worker fetches to the network so the interceptor sees them;
-	// otherwise a worker could serve or originate traffic outside the hijacked
-	// path. Fail closed if this cannot be set.
-	if err := (proto.NetworkEnable{}).Call(page); err != nil {
-		return nil, fmt.Errorf("browserrecon: enable network domain: %w", err)
-	}
-	if err := (proto.NetworkSetBypassServiceWorker{Bypass: true}).Call(page); err != nil {
-		return nil, fmt.Errorf("browserrecon: bypass service worker: %w", err)
-	}
 
 	if err := page.Navigate(url); err != nil {
 		return nil, err

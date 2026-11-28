@@ -124,7 +124,34 @@ func (r *rodBrowser) handleHijack(h *rod.Hijack) {
 		return
 	}
 	r.record(req)
-	h.ContinueRequest(&proto.FetchContinueRequest{})
+	h.ContinueRequest(r.continueWithAuth(h))
+}
+
+// continueWithAuth builds the continue params for an ALLOWED (in-scope,
+// in-budget) request. When an injected bearer token is configured it is added
+// as Authorization here, in the gate's allow path, and never as a page-global
+// extra header, which would also ride the WebSocket/preconnect connections the
+// gate cannot pause. A request that already carries Authorization is left
+// alone. CDP replaces the whole header set when Headers is given, so the
+// original headers are carried over.
+func (r *rodBrowser) continueWithAuth(h *rod.Hijack) *proto.FetchContinueRequest {
+	cq := &proto.FetchContinueRequest{}
+	r.mu.Lock()
+	tok := r.bearer
+	r.mu.Unlock()
+	if tok == "" {
+		return cq
+	}
+	// Do not use HijackRequest.Header(): a missing key yields a zero gson value
+	// whose String() is not "".
+	for name, v := range h.Request.Headers() {
+		if strings.EqualFold(name, "Authorization") {
+			return cq
+		}
+		cq.Headers = append(cq.Headers, &proto.FetchHeaderEntry{Name: name, Value: v.String()})
+	}
+	cq.Headers = append(cq.Headers, &proto.FetchHeaderEntry{Name: "Authorization", Value: "Bearer " + tok})
+	return cq
 }
 
 // tallyAbort classifies an abort by reason. Budget/misconfig reasons are matched

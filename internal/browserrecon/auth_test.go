@@ -113,19 +113,79 @@ func TestSession_ToAccountBindsNotNewIdentity(t *testing.T) {
 
 func TestInjectAccount_SetsSession(t *testing.T) {
 	fb := NewFakeBrowser(nil)
-	err := InjectAccount(fb, config.Account{ID: "a", BearerToken: "tok", Cookies: map[string]string{"sid": "v"}})
+	err := InjectAccount(fb, config.Account{ID: "a", BearerToken: "tok", Cookies: map[string]string{"sid": "v"}}, "app.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fb.Injected.BearerToken != "tok" || len(fb.Injected.Cookies) != 1 || fb.Injected.Cookies[0].Name != "sid" || fb.Injected.Cookies[0].Value != "v" {
+	if fb.Injected.BearerToken != "tok" || len(fb.Injected.Cookies) != 1 || fb.Injected.Cookies[0].Name != "sid" || fb.Injected.Cookies[0].Value != "v" || fb.Injected.Cookies[0].Domain != "app.test" {
 		t.Fatalf("injected: %+v", fb.Injected)
+	}
+	if err := InjectAccount(fb, config.Account{Cookies: map[string]string{"sid": "v"}}, ""); err == nil {
+		t.Fatal("expected refusal without an in-scope host")
+	}
+}
+
+func TestMasked_DropsRawAndUnparsed(t *testing.T) {
+	s := Session{Cookies: []*http.Cookie{{Name: "sid", Value: "SECRETV", Raw: "sid=SECRETV; HttpOnly", Unparsed: []string{"x=SECRETV"}}}}
+	m := s.Masked()
+	if m.Cookies[0].Raw != "" || m.Cookies[0].Unparsed != nil || strings.Contains(m.Cookies[0].String(), "SECRETV") {
+		t.Fatalf("leak: %+v", m.Cookies[0])
+	}
+}
+
+func TestLogin_HeuristicPrefersExactAndSubmit(t *testing.T) {
+	var rec FormSubmission
+	fb := loginBrowser([]FormField{
+		{Selector: "#search", Name: "q", Type: "text", Placeholder: "Search users"},
+		{Selector: "#u", Name: "username", Type: "text"},
+		{Selector: "#pw", Type: "password"},
+		{Selector: "#show", Type: "button"},
+		{Selector: "#go", Type: "submit"},
+	}, &rec)
+	if _, err := Login(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec.UserSelector != "#u" || rec.SubmitSelector != "#go" {
+		t.Fatalf("submission: %+v", rec)
+	}
+	// plain button used only when no submit exists
+	rec = FormSubmission{}
+	fb = loginBrowser([]FormField{{Selector: "#u", Name: "email", Type: "email"}, {Selector: "#pw", Type: "password"}, {Selector: "#b", Type: "button"}}, &rec)
+	if _, err := Login(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec.SubmitSelector != "#b" {
+		t.Fatalf("submission: %+v", rec)
+	}
+}
+
+func TestLogin_ExpandsEnvCredentials(t *testing.T) {
+	t.Setenv("BR_TEST_PW", "s3cret")
+	var rec FormSubmission
+	fb := loginBrowser([]FormField{{Selector: "#u", Name: "user"}, {Selector: "#pw", Type: "password"}}, &rec)
+	if _, err := Login(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "${BR_TEST_PW}"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec.PassValue != "s3cret" {
+		t.Fatalf("env not expanded: %+v", rec)
+	}
+	_, err := Login(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "${BR_TEST_UNSET_X}"})
+	if err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("expected unset-var error, got %v", err)
+	}
+}
+
+func TestLogin_EmptySessionIsError(t *testing.T) {
+	fb := NewFakeBrowser(map[string]FakePage{loginURL: {Form: []FormField{{Selector: "#u", Name: "user"}, {Selector: "#pw", Type: "password"}}}})
+	if _, err := Login(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "b"}); err == nil {
+		t.Fatal("expected error for empty session")
 	}
 }
 
 type plainBrowser struct{ Browser }
 
 func TestInjectAccount_UnsupportedBrowserErrors(t *testing.T) {
-	if err := InjectAccount(plainBrowser{}, config.Account{}); err == nil {
+	if err := InjectAccount(plainBrowser{}, config.Account{}, "app.test"); err == nil {
 		t.Fatal("expected error for browser without session injection")
 	}
 }

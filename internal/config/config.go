@@ -72,7 +72,9 @@ type Scope struct {
 }
 
 // LoginSpec describes a browser login form. The selector fields are optional;
-// when empty the form fields are located heuristically.
+// when empty the form fields are located heuristically. Username and Password
+// may reference environment variables as ${VAR} (expanded at login time; an
+// unset variable is an error) so plaintext passwords need not live in YAML.
 type LoginSpec struct {
 	URL         string `yaml:"url"`
 	Username    string `yaml:"username"`
@@ -81,6 +83,15 @@ type LoginSpec struct {
 	PassField   string `yaml:"pass_field,omitempty"`
 	SubmitField string `yaml:"submit_field,omitempty"`
 }
+
+// String and GoString mask the credentials so an accidental %v/%+v/%#v of an
+// Engagement (or a LoginSpec) never prints the username or password.
+func (l LoginSpec) String() string {
+	return fmt.Sprintf("LoginSpec{URL:%q Username:[REDACTED] Password:[REDACTED] UserField:%q PassField:%q SubmitField:%q}", l.URL, l.UserField, l.PassField, l.SubmitField)
+}
+
+// GoString implements fmt.GoStringer; see String.
+func (l LoginSpec) GoString() string { return l.String() }
 
 // Account is a test identity used during the engagement.
 type Account struct {
