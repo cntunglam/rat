@@ -1,0 +1,154 @@
+// Package history is the operator-local, cross-run engagement history
+// (history.db). It is appended at the report step. Secret VALUES are masked
+// with llm.Redact before any row is written, so a raw secret is never stored.
+// Operator-owned data (target hosts, endpoint paths) is stored as-is.
+package history
+
+import (
+	"database/sql"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/techfp"
+
+	_ "modernc.org/sqlite"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS engagements(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, target TEXT NOT NULL,
+  started_at TEXT NOT NULL, outcome TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tech_profiles(
+  engagement_id INTEGER NOT NULL REFERENCES engagements(id),
+  host TEXT NOT NULL DEFAULT '',
+  server TEXT, backend_langs TEXT, frameworks TEXT, cms TEXT, js_libs TEXT,
+  confidence TEXT);
+CREATE TABLE IF NOT EXISTS findings(
+  engagement_id INTEGER NOT NULL REFERENCES engagements(id),
+  class TEXT, severity TEXT, endpoint TEXT, verification TEXT,
+  active INTEGER, title TEXT, consequence TEXT, evidence TEXT);
+`
+
+// Engagement is the per-run metadata recorded in the history.
+type Engagement struct {
+	Name    string
+	Target  string
+	Started time.Time
+	Outcome string
+}
+
+// History wraps the SQLite history database.
+type History struct{ db *sql.DB }
+
+// Open opens (creating if needed) the history database at path.
+func Open(path string) (*History, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1) // each :memory: connection is a separate database
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("history: init schema at %q: %w", path, err)
+	}
+	return &History{db: db}, nil
+}
+
+// Close releases the database.
+func (h *History) Close() error { return h.db.Close() }
+
+func mask(s string) string { return llm.Redact(s) }
+
+// evidenceText renders evidence as masked text. Headers are redacted as
+// "key: value" lines so Authorization-style secrets are caught.
+func evidenceText(evs []finding.Evidence) string {
+	var b strings.Builder
+	hdrs := func(m map[string]string) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b.WriteString(mask(k+": "+m[k]) + "\n")
+		}
+	}
+	for _, e := range evs {
+		fmt.Fprintf(&b, "%s %s\n", e.Request.Method, mask(e.Request.URL))
+		hdrs(e.Request.Headers)
+		if e.Request.Body != "" {
+			b.WriteString(mask(e.Request.Body) + "\n")
+		}
+		fmt.Fprintf(&b, "-> %d\n", e.Response.Status)
+		hdrs(e.Response.Headers)
+		if e.Response.Body != "" {
+			b.WriteString(mask(e.Response.Body) + "\n")
+		}
+		if e.Note != "" {
+			b.WriteString("note: " + mask(e.Note) + "\n")
+		}
+	}
+	return b.String()
+}
+
+// Append records one completed engagement with its per-host tech profiles and
+// findings in a single transaction. All free-text fields are masked first.
+func (h *History) Append(eng Engagement, profiles map[string]techfp.TechProfile, findings []finding.Finding) error {
+	tx, err := h.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	started := eng.Started
+	if started.IsZero() {
+		started = time.Now()
+	}
+	res, err := tx.Exec(`INSERT INTO engagements(name,target,started_at,outcome) VALUES(?,?,?,?)`,
+		mask(eng.Name), mask(eng.Target), started.UTC().Format(time.RFC3339), mask(eng.Outcome))
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+
+	hosts := make([]string, 0, len(profiles))
+	for k := range profiles {
+		hosts = append(hosts, k)
+	}
+	sort.Strings(hosts)
+	for _, host := range hosts {
+		p := profiles[host]
+		conf := make([]string, 0, len(p.Confidence))
+		for t, c := range p.Confidence {
+			conf = append(conf, fmt.Sprintf("%s=%d", t, c))
+		}
+		sort.Strings(conf)
+		if _, err := tx.Exec(`INSERT INTO tech_profiles(engagement_id,host,server,backend_langs,frameworks,cms,js_libs,confidence) VALUES(?,?,?,?,?,?,?,?)`,
+			id, host, p.Server, strings.Join(p.BackendLangs, ","), strings.Join(p.Frameworks, ","),
+			strings.Join(p.CMS, ","), strings.Join(p.JSLibs, ","), strings.Join(conf, ",")); err != nil {
+			return err
+		}
+	}
+	for _, f := range findings {
+		active := 0
+		if f.Active {
+			active = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO findings(engagement_id,class,severity,endpoint,verification,active,title,consequence,evidence) VALUES(?,?,?,?,?,?,?,?,?)`,
+			id, f.Class, f.Severity, mask(f.Endpoint), f.Verification, active,
+			mask(f.Title), mask(f.Consequence), evidenceText(f.Evidence)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
