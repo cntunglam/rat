@@ -18,6 +18,12 @@ User idea: a lightweight crawler that walks all *pages* (HTML content, not API e
 ### Rate-limit / missing-throttling check (A07 — auth / resource consumption)
 Test for the ABSENCE of rate limiting on sensitive endpoints (login, password reset, OTP/MFA verify, registration, expensive/unauth APIs) — NOT brute force. Implement as a **gated execute-phase native check** (same pattern as the stack checks): send a small bounded burst (configurable N≈15–20) of *benign/invalid* attempts and watch for a throttling signal (`429`/`Retry-After`/block/captcha/lockout); if N sail through with no throttling ⇒ finding ("N requests in T s, zero throttling"). Native-verifiable. Safety rails (keep non-destructive): **approval-required** (not `--all-safe`), benign inputs only, never hammer a real account's login (lockout of the test account), bounded + budget-aware, stop immediately on any throttling/lockout signal. Never: real brute force, flooding/DoS, locking out real users. *(Raised 2026-11-28.)*
 
+### Browser-recon egress hardening (close the WebSocket/preconnect scope hole)
+Browser-recon (Project 2) scope-gates HTTP/fetch/XHR via the CDP Fetch hijack, but **CDP Fetch cannot pause WebSocket (ws/wss) handshakes or `<link rel=preconnect>`**, and no Chrome flag disables them — so a rendered in-scope page could open one to an out-of-scope host (carrying cookies/origin). Shipped v1 as **opt-in with a runtime scope-leak warning** (operator decision), accepting the narrow residual. Proper fixes, in order of robustness:
+- **Pinned scope-gating proxy (recommended):** launch Chrome through a small local forward proxy that allow/denies by host for ALL traffic (HTTP, HTTPS CONNECT, ws/wss, preconnect) — host-level gating, no TLS MITM needed; also the authoritative budget counter. This is how Burp/ZAP truly scope-gate a browser.
+- **`--host-resolver-rules` DNS allowlist:** lighter launch-flag mitigation (off-scope hosts fail to resolve); blunt for CIDR/wildcard scope, doesn't help budget counting.
+*(Raised 2026-11-28; Task 2 of browser-recon.)*
+
 ## OWASP coverage gaps (vuln classes not yet covered)
 
 Mapped against OWASP Top 10 vs. what exists today (A01 access-control via compare_access/missing-auth; A03 basic SQLi + reflected XSS; A05/A06 via nuclei + stack checks + netscan; secrets via frontend/source scans). Prioritised by value-per-effort.

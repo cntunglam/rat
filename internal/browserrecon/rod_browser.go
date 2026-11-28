@@ -6,25 +6,41 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
+
+	"github.com/lamcao/aipentest/internal/policy"
 )
 
 // lookPath locates a pre-installed Chrome/Chromium. It is a variable so tests
 // can stub it. It never downloads anything.
 var lookPath = launcher.LookPath
 
+// launcherHook, when non-nil, is invoked on the configured launcher just before
+// launch. Production leaves it nil; integration tests use it to add flags such
+// as host-resolver-rules. It runs AFTER the lockdown flags so a test cannot
+// accidentally weaken them without being explicit.
+var launcherHook func(*launcher.Launcher)
+
 // ErrNoChrome is returned when no Chrome/Chromium binary can be found.
 var ErrNoChrome = errors.New("browserrecon: no Chrome/Chromium binary found (auto-download is disabled; install Chrome or set the binary path)")
 
-// Options configures NewRodBrowser. Task 2 extends this with scope-gate and
-// budget hooks.
+// Options configures NewRodBrowser.
 type Options struct {
-	// BinPath is an explicit Chrome/Chromium path. When empty, the binary is
+	// ChromePath is an explicit Chrome/Chromium path. When empty, the binary is
 	// discovered on the local machine.
-	BinPath string
+	ChromePath string
+	// Pol is the policy engine every intercepted request is gated against. It is
+	// required: a nil policy fails closed and NewRodBrowser returns an error.
+	Pol *policy.Engine
+	// Budget is the per-engagement request budget every allowed request is
+	// charged against. It is required: a nil budget fails closed.
+	Budget BudgetCounter
 }
 
 // ChromeAvailable reports whether a local Chrome/Chromium binary exists.
@@ -34,11 +50,11 @@ func ChromeAvailable() bool {
 }
 
 func resolveBin(opts Options) (string, error) {
-	if opts.BinPath != "" {
-		if _, err := os.Stat(opts.BinPath); err != nil {
+	if opts.ChromePath != "" {
+		if _, err := os.Stat(opts.ChromePath); err != nil {
 			return "", fmt.Errorf("browserrecon: configured browser binary: %w", err)
 		}
-		return opts.BinPath, nil
+		return opts.ChromePath, nil
 	}
 	p, ok := lookPath()
 	if !ok || p == "" {
@@ -50,21 +66,62 @@ func resolveBin(opts Options) (string, error) {
 type rodBrowser struct {
 	browser  *rod.Browser
 	launcher *launcher.Launcher
+	router   *rod.HijackRouter
+
+	pol    *policy.Engine
+	budget BudgetCounter
+
+	// renderMu serializes Render calls so the single browser-level interceptor
+	// attributes allowed requests to exactly one active collector.
+	renderMu sync.Mutex
+	// mu guards collector (read by interceptor goroutines, swapped by Render).
+	mu        sync.Mutex
+	collector *[]Request
+
+	abortedScope   atomic.Int64
+	abortedBlocked atomic.Int64
+	abortedBudget  atomic.Int64
 }
 
-// NewRodBrowser launches a headless Chrome using an already-installed binary.
-// The launcher is always given an explicit Bin path, so go-rod's
-// download-on-missing fallback is never reached; when no binary exists an
-// error is returned instead.
+// lockdownLauncher applies defense-in-depth flags so traffic the CDP Fetch
+// interceptor cannot pause (popups / window.open targets) cannot escape the
+// gate. rod's defaults already disable background/telemetry networking
+// (disable-background-networking, disable-sync, metrics-recording-only,
+// disable-breakpad, disable-client-side-phishing-detection); this adds
+// popup/new-target blocking and removes rod's popup-blocker-off default. It is
+// a pure function on the launcher so it can be unit-tested with Has/GetFlags.
+func lockdownLauncher(l *launcher.Launcher) *launcher.Launcher {
+	// "If true, then all pop-ups and calls to window.open will fail."
+	l.Set(flags.Flag("block-new-web-contents"))
+	// rod's defaults turn the popup blocker OFF; drop that so it stays on.
+	l.Delete(flags.Flag("disable-popup-blocking"))
+	return l
+}
+
+// NewRodBrowser launches a headless Chrome using an already-installed binary,
+// locked down and with a browser-level scope+budget interceptor installed
+// BEFORE any navigation. The launcher is always given an explicit Bin path, so
+// go-rod's download-on-missing fallback is never reached; when no binary exists
+// an error is returned instead. A nil Pol or Budget fails closed.
 func NewRodBrowser(opts Options) (Browser, error) {
 	bin, err := resolveBin(opts)
 	if err != nil {
 		return nil, err
 	}
+	if opts.Pol == nil {
+		return nil, errors.New("browserrecon: Options.Pol is required (every browser request must be scope-gated)")
+	}
+	if opts.Budget == nil {
+		return nil, errors.New("browserrecon: Options.Budget is required (every browser request must be budgeted)")
+	}
 	// Leakless(true) makes rod's helper kill Chrome if this process dies. It
 	// extracts an embedded helper locally (no network); use Leakless(false) as
 	// the escape hatch for AV-restricted or read-only-FS environments.
 	l := launcher.New().Bin(bin).Headless(true).Leakless(true)
+	lockdownLauncher(l)
+	if launcherHook != nil {
+		launcherHook(l)
+	}
 	u, err := l.Launch()
 	if err != nil {
 		l.Cleanup()
@@ -76,12 +133,29 @@ func NewRodBrowser(opts Options) (Browser, error) {
 		l.Cleanup()
 		return nil, fmt.Errorf("browserrecon: connect: %w", err)
 	}
-	return &rodBrowser{browser: b, launcher: l}, nil
+	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget}
+	// Fail closed: if the interceptor cannot be installed, nothing renders
+	// ungated.
+	if err := r.installHijack(); err != nil {
+		_ = b.Close()
+		l.Kill()
+		l.Cleanup()
+		return nil, err
+	}
+	return r, nil
 }
 
-// Close closes the browser and removes the launcher's temp user-data-dir.
+// Close shuts the browser down, then stops the interceptor and removes the
+// launcher's temp user-data-dir. The browser is closed FIRST: router.Stop sends
+// Fetch.disable, and doing that while Chrome is still alive would leave any
+// still-open tab (e.g. one from a render whose context was cancelled) loading
+// ungated. Closing the browser first tears every tab down; Stop then only ends
+// the event goroutine, and its error (connection already gone) is ignored.
 func (r *rodBrowser) Close() error {
 	err := r.browser.Close()
+	if r.router != nil {
+		_ = r.router.Stop()
+	}
 	r.launcher.Cleanup()
 	return err
 }
@@ -98,21 +172,47 @@ func (p *rodPage) Links() []string                { return p.links }
 func (p *rodPage) Scripts() []ScriptBody          { return p.scripts }
 func (p *rodPage) Session() Session               { return p.sess }
 
-// Render navigates to url and extracts links, inline scripts and session
-// state. Request interception (scope-gated hijack) is added in Task 2.
+// Render navigates to url and extracts links, inline scripts and session state.
+// Every network request the page makes is gated by the installed interceptor;
+// allowed requests are recorded and exposed via InterceptedRequests.
 func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
+	// Serialize renders so the browser-level interceptor attributes requests to
+	// this render's collector.
+	r.renderMu.Lock()
+	defer r.renderMu.Unlock()
+
+	var reqs []Request
+	r.mu.Lock()
+	r.collector = &reqs
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.collector = nil
+		r.mu.Unlock()
+	}()
+
 	page, err := r.browser.Context(ctx).Page(proto.TargetCreateTarget{URL: "about:blank"})
 	if err != nil {
 		return nil, err
 	}
 	defer page.Close()
+
+	// Route service-worker fetches to the network so the interceptor sees them;
+	// otherwise a worker could serve or originate traffic outside the hijacked
+	// path. Fail closed if this cannot be set.
+	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		return nil, fmt.Errorf("browserrecon: enable network domain: %w", err)
+	}
+	if err := (proto.NetworkSetBypassServiceWorker{Bypass: true}).Call(page); err != nil {
+		return nil, fmt.Errorf("browserrecon: bypass service worker: %w", err)
+	}
+
 	if err := page.Navigate(url); err != nil {
 		return nil, err
 	}
 	if err := page.WaitLoad(); err != nil {
 		return nil, err
 	}
-	// TODO(Task 2): populate out.reqs (hijack) and out.sess.BearerToken.
 	out := &rodPage{}
 	res, err := page.Eval(`() => ({
 		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
@@ -139,5 +239,9 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 			out.sess.Cookies = append(out.sess.Cookies, &http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
 		}
 	}
+	// Snapshot the requests the interceptor allowed during this render.
+	r.mu.Lock()
+	out.reqs = append([]Request(nil), reqs...)
+	r.mu.Unlock()
 	return out, nil
 }

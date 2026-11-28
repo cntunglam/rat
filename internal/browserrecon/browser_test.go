@@ -43,7 +43,7 @@ func TestFakeBrowser_RenderReturnsPage(t *testing.T) {
 }
 
 func TestNewRodBrowser_BadExplicitBinPath(t *testing.T) {
-	b, err := NewRodBrowser(Options{BinPath: "/nonexistent/chrome-binary"})
+	b, err := NewRodBrowser(Options{ChromePath: "/nonexistent/chrome-binary"})
 	if err == nil || b != nil {
 		t.Fatalf("expected error and nil browser, got %v, %v", b, err)
 	}

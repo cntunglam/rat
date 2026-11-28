@@ -111,6 +111,13 @@ func (e *Engine) RequestsRemaining() int {
 	return 0
 }
 
+// TakeRequest atomically claims one unit of the shared per-engagement request
+// budget and reports whether the cap still allowed it. It lets the headless
+// browser interceptor (browserrecon.BudgetCounter) count rendered-page requests
+// against the SAME budget as HTTP requests; false means the budget is exhausted
+// and the caller must abort the request. It is safe for concurrent use.
+func (e *Engine) TakeRequest() bool { return e.reserve() }
+
 // reserve atomically claims one unit of budget.
 func (e *Engine) reserve() bool {
 	for {

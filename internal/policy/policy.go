@@ -32,8 +32,15 @@ func deny(format string, a ...any) Decision {
 	return Decision{Allowed: false, Reason: fmt.Sprintf(format, a...)}
 }
 
-// Check decides whether the request may proceed. Out-of-scope always wins.
-func (e *Engine) Check(method, rawURL string) Decision {
+// CheckScope decides whether rawURL is within engagement scope. It applies the
+// out-of-scope list, the in-scope list and blocked_paths, but NOT the
+// read-only/method rule. Out-of-scope always wins.
+//
+// This is the gate the headless-browser interceptor uses: page-initiated
+// requests (including the app's own POSTs) are observed, not attacked, so they
+// must not be denied merely for being a mutating method. Check layers the
+// method rule on top of this for the HTTP engine.
+func (e *Engine) CheckScope(rawURL string) Decision {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return deny("invalid or hostless URL %q: out of scope", rawURL)
@@ -62,7 +69,15 @@ func (e *Engine) Check(method, rawURL string) Decision {
 			return deny("%s is a blocked path (matches %q)", p, bp)
 		}
 	}
+	return Decision{Allowed: true, Reason: "in scope and permitted by policy"}
+}
 
+// Check decides whether the request may proceed. Out-of-scope always wins, then
+// blocked_paths, then (for the HTTP engine) the read-only/method rule.
+func (e *Engine) Check(method, rawURL string) Decision {
+	if d := e.CheckScope(rawURL); !d.Allowed {
+		return d
+	}
 	if !isIdempotent(method) && e.pc.ReadOnly && !e.pc.AllowMutations {
 		return deny("%s is a mutating method and policy is read-only", strings.ToUpper(method))
 	}

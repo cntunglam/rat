@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -170,4 +171,33 @@ func TestDo_CountsOutOfScopeBlocks(t *testing.T) {
 	require.ErrorIs(t, err, ErrBlocked)
 	require.Equal(t, 1, e.BlockedOutOfScope())
 	require.Equal(t, 0, e.BlockedByOtherPolicy())
+}
+
+func TestEngine_TakeRequestCountsAndCaps(t *testing.T) {
+	// TakeRequest increments the shared counter and reports whether the cap
+	// still allowed it. It is the BudgetCounter the browser interceptor charges.
+	e := New(nil, polFor(t, "app.example.com"), 3)
+	require.True(t, e.TakeRequest())
+	require.True(t, e.TakeRequest())
+	require.True(t, e.TakeRequest())
+	require.Equal(t, 3, e.RequestsUsed())
+	require.False(t, e.TakeRequest(), "the 4th must be denied at the cap")
+	require.Equal(t, 3, e.RequestsUsed(), "a denied take must not increment used")
+
+	// Thread-safe: concurrent takes never exceed the cap.
+	e2 := New(nil, polFor(t, "app.example.com"), 100)
+	var wg sync.WaitGroup
+	var granted atomic.Int64
+	for i := 0; i < 250; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if e2.TakeRequest() {
+				granted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int64(100), granted.Load())
+	require.Equal(t, 100, e2.RequestsUsed())
 }
