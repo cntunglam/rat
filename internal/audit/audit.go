@@ -53,9 +53,14 @@ func NewSpanID() string {
 }
 
 // Event is one audit record. ReqsUsed 0 is stored as NULL.
+//
+// Seq and Ts are populated by Query only: Seq is the autoincrement key and Ts
+// the RFC3339 UTC write time. Log ignores both (the write path owns them).
 type Event struct {
 	Phase, Kind, SpanID, ParentID, Target, Summary, Detail, Outcome string
 	ReqsUsed                                                        int
+	Seq                                                             int
+	Ts                                                              string
 }
 
 // Sink receives audit events. A nil *Log is a valid, no-op Sink.
@@ -150,7 +155,7 @@ func Query(path string, f Filter) ([]Event, error) {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
-	q := `SELECT phase, kind, span_id, COALESCE(parent_id,''), COALESCE(target,''),
+	q := `SELECT seq, ts, phase, kind, span_id, COALESCE(parent_id,''), COALESCE(target,''),
 summary, COALESCE(detail,''), COALESCE(outcome,''), COALESCE(reqs_used,0)
 FROM events WHERE 1=1`
 	var args []any
@@ -179,7 +184,7 @@ FROM events WHERE 1=1`
 	var out []Event
 	for rows.Next() {
 		var e Event
-		if err := rows.Scan(&e.Phase, &e.Kind, &e.SpanID, &e.ParentID, &e.Target,
+		if err := rows.Scan(&e.Seq, &e.Ts, &e.Phase, &e.Kind, &e.SpanID, &e.ParentID, &e.Target,
 			&e.Summary, &e.Detail, &e.Outcome, &e.ReqsUsed); err != nil {
 			return nil, err
 		}

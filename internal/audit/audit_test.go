@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func openTemp(t *testing.T) (*Log, string) {
@@ -27,8 +28,37 @@ func TestLog_RoundTripEvent(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("got %v err %v", got, err)
 	}
-	if got[0] != want {
+	g := got[0]
+	g.Seq, g.Ts = 0, ""
+	if g != want {
 		t.Fatalf("got %+v want %+v", got[0], want)
+	}
+}
+
+func TestQuery_ReturnsSeqAndTs(t *testing.T) {
+	l, p := openTemp(t)
+	l.Log(Event{Phase: "p", Kind: "k", SpanID: "s", Summary: "a", Ts: "1999-01-01T00:00:00Z", Seq: 99})
+	l.Log(Event{Phase: "p", Kind: "k", SpanID: "s", Summary: "b"})
+	l.Close()
+	got, err := Query(p, Filter{})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %v err %v", got, err)
+	}
+	prev := 0
+	for _, e := range got {
+		if e.Seq <= prev {
+			t.Fatalf("seq not ascending/non-zero: %+v", got)
+		}
+		prev = e.Seq
+		if _, err := time.Parse(time.RFC3339, e.Ts); err != nil {
+			t.Fatalf("bad ts %q: %v", e.Ts, err)
+		}
+		if strings.HasPrefix(e.Ts, "1999") {
+			t.Fatalf("caller ts must be ignored: %q", e.Ts)
+		}
+	}
+	if got[0].Seq == 99 {
+		t.Fatal("caller seq must be ignored")
 	}
 }
 
