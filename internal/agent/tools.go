@@ -57,6 +57,19 @@ func proposeActionDef() llm.ToolDef {
 		Schema:      json.RawMessage(`{"type":"object","properties":{"class":{"type":"string"},"target":{"type":"string"},"param":{"type":"string"},"rationale":{"type":"string"}},"required":["class","target","rationale"]}`)}
 }
 
+// runStackCheckDef is the execute-phase tool the model uses to RUN an approved
+// native stack check (keyed by check_id). Like the other intrusive tools it is
+// hard-gated in dispatch: the check's class is taken from the registry by
+// check_id (never from model args) and the run is refused unless an approved
+// plan item matches (class, target, check_id). A hit records a native-verified
+// finding. It is execute-only, so it is appended in the execute branch of
+// toolDefsFor rather than living in the always-on toolDefs set.
+func runStackCheckDef() llm.ToolDef {
+	return llm.ToolDef{Name: "run_stack_check",
+		Description: "Run an approved native stack-fingerprint check against its target (execute phase). Permitted only for an approved plan item whose check_id matches; refused otherwise. A detection records a native-verified finding.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"check_id":{"type":"string"},"target":{"type":"string"}},"required":["check_id","target"]}`)}
+}
+
 // discoverTools and executeTools name the tools each phase exposes. discover is
 // propose-only plus passive detection; execute offers the intrusive checks (each
 // still hard-gated in dispatch against the approved plan) plus the plumbing they
@@ -84,7 +97,7 @@ func toolDefsFor(phase string) []llm.ToolDef {
 		out := filterToolDefs(discoverTools)
 		return append(out, proposeActionDef())
 	case "execute":
-		return filterToolDefs(executeTools)
+		return append(filterToolDefs(executeTools), runStackCheckDef())
 	default:
 		return nil
 	}
@@ -157,7 +170,7 @@ func isIdempotentMethod(method string) bool {
 // item's own class/param are passed so only the target has to match.
 func (a *Agent) approvedMutatingForTarget(target string) bool {
 	for _, it := range a.approvedPlan {
-		if it.Status == plan.StatusApproved && it.Mutating && plan.Matches(it, it.Class, target, it.Param) {
+		if it.Status == plan.StatusApproved && it.Mutating && plan.Matches(it, it.Class, target, it.Param, it.CheckID) {
 			return true
 		}
 	}
@@ -201,6 +214,34 @@ func (a *Agent) executeGate(class, target, param string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s for %s %s", gateRefusalPrefix, class, target)
+}
+
+// stackGate enforces the execute-phase approval gate for one native stack
+// check. It mirrors executeGate but keys on the check's registry CheckID as
+// well as its class and target, so an approval for one stack check never gates
+// another sharing the same class+target. The class is taken from the registry
+// (by CheckID), never from model arguments. A non-empty return is a refusal:
+// the caller must run no check and record nothing.
+func (a *Agent) stackGate(check checks.StackCheck, target string) string {
+	if a.phase != "execute" {
+		return ""
+	}
+	if a.approvedStackFor(check, target) {
+		return ""
+	}
+	return fmt.Sprintf("%s for %s %s", gateRefusalPrefix, check.Class, target)
+}
+
+// approvedStackFor reports whether an approved plan item authorises running
+// check against target. Only a StatusApproved item that Matches on
+// (class, target, CheckID) can gate the check open.
+func (a *Agent) approvedStackFor(check checks.StackCheck, target string) bool {
+	for _, it := range a.approvedPlan {
+		if it.Status == plan.StatusApproved && plan.Matches(it, check.Class, target, "", check.ID) {
+			return true
+		}
+	}
+	return false
 }
 
 func marshal(v any) (string, error) {
@@ -310,6 +351,37 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		}
 		f, err := checks.CheckReflectedXSS(a.eng, args.URL, args.Param)
 		return a.checkResult(f, err)
+	case "run_stack_check":
+		var args struct {
+			CheckID string `json:"check_id"`
+			Target  string `json:"target"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// The check (and its class) is resolved from the registry by CheckID,
+		// NEVER from model arguments, so the gate and the recorded class cannot be
+		// steered by the model.
+		check, ok := checks.StackRegistry.Lookup(args.CheckID)
+		if !ok {
+			return "", fmt.Errorf("unknown stack check %q", args.CheckID)
+		}
+		// Hard gate: refuse unless an approved plan item matches (class, target,
+		// CheckID). Fail-closed — no request is sent and nothing is recorded.
+		if ref := a.stackGate(check, args.Target); ref != "" {
+			return ref, nil
+		}
+		hit, ev, err := check.Run(ctx, a.eng, args.Target)
+		if err != nil {
+			return "", err
+		}
+		if !hit {
+			return `{"result":"no exposure detected by this stack check; absence of a signal is not proof the stack is secure"}`, nil
+		}
+		// A hit is backed by a successful native check, so the finding is recorded
+		// native-verified (Unverified=false) — never a model-asserted GET.
+		id := a.recordStackFinding(check, args.Target, ev)
+		return marshal(map[string]any{"recorded": id, "check_id": check.ID, "class": check.Class})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
 		for _, f := range sensitive {
@@ -387,6 +459,63 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 		return marshal(map[string]any{"proposed": item.ID, "class": item.Class, "target": item.Target, "mutating": item.Mutating})
 	default:
 		return "", fmt.Errorf("unknown tool %q", tc.Name)
+	}
+}
+
+// recordStackFinding stores a native stack-check detection as a native-verified
+// (Unverified=false), active finding. The class and severity come from the
+// registry entry (never from model args) and the raw probe evidence is attached.
+// The endpoint is the exact URL the probe hit (from the evidence) so the finding
+// points at the actually-exposed resource.
+func (a *Agent) recordStackFinding(check checks.StackCheck, target string, ev finding.Evidence) string {
+	endpoint := target
+	if ev.Request.URL != "" {
+		endpoint = ev.Request.URL
+	}
+	title, consequence, remediation := stackFindingMeta(check)
+	f := finding.Finding{
+		Title:       title,
+		Class:       check.Class,
+		Severity:    check.Severity,
+		Endpoint:    endpoint,
+		Consequence: consequence,
+		Remediation: remediation,
+		Evidence:    []finding.Evidence{ev},
+		Unverified:  false, // backed by a successful native check
+		Active:      true,  // produced by executing an approved plan item
+	}
+	return a.store.Add(f)
+}
+
+// stackFindingMeta returns human-readable title/consequence/remediation text for
+// a stack-check finding. The StackCheck registry carries only ID/Class/Severity,
+// so the prose is synthesised here per check, with a generic fallback.
+func stackFindingMeta(check checks.StackCheck) (title, consequence, remediation string) {
+	switch check.ID {
+	case "spring-actuator-env":
+		return "Exposed Spring Boot actuator (/actuator/env)",
+			"The Spring Boot environment endpoint is reachable unauthenticated, leaking configuration, property sources and often credentials, which aids further compromise.",
+			"Secure the actuator endpoints: require authentication, restrict them to a management port/network, and disable the env endpoint in production."
+	case "git-exposed":
+		return "Exposed .git repository (/.git/config)",
+			"The .git directory is served to the public, so an attacker can reconstruct the full source tree and history, often recovering secrets committed to the repo.",
+			"Stop serving the .git directory: block /.git on the web server/CDN and deploy from a build artifact rather than a working git clone."
+	case "env-exposed":
+		return "Exposed .env file",
+			"The application's .env file is served to the public, exposing environment secrets such as API keys, database credentials and signing keys.",
+			"Remove .env from the web root, block requests to dotfiles at the server/CDN, and rotate every secret that was exposed."
+	case "django-debug":
+		return "Django DEBUG=True enabled in production",
+			"The site runs with DEBUG=True, so error pages leak tracebacks, settings, installed apps and source context that significantly aid an attacker.",
+			"Set DEBUG=False in production and configure ALLOWED_HOSTS and a proper error handler so detailed tracebacks are never returned to clients."
+	case "php-lfi":
+		return "Local file inclusion",
+			"A request parameter is used to include local files, so an attacker can read arbitrary files (and in some configurations execute code) on the server.",
+			"Never build file paths from user input: use a fixed allow-list of includable resources, canonicalise and validate any path, and run with least privilege."
+	default:
+		return "Exposed tech-stack component (" + check.ID + ")",
+			"A native stack check detected an exposed or misconfigured component that discloses sensitive information to unauthenticated clients.",
+			"Restrict access to the affected component and remove the exposed resource from public reach."
 	}
 }
 

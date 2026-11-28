@@ -30,6 +30,11 @@ type Item struct {
 	Mutating  bool   `json:"mutating"`
 	Status    Status `json:"status"`
 	ResultID  string `json:"result_id,omitempty"`
+	// CheckID names the native stack check this item authorises (Consumer 2).
+	// Empty for every ordinary (non-stack) item, which therefore behaves exactly
+	// as before. Two stack checks that share class+target but differ by CheckID
+	// are distinct items: one's approval never gates the other.
+	CheckID string `json:"check_id,omitempty"`
 }
 
 // readClasses are the classes whose checks are read-only when issued with a
@@ -95,20 +100,24 @@ func CanonClass(s string) string {
 	}
 }
 
-// Matches reports whether a requested (class, target, param) is covered by the
-// plan item. Payloads in the query string are ignored; a param-bound item only
-// matches its own param.
-func Matches(item Item, class, target, param string) bool {
+// Matches reports whether a requested (class, target, param, checkID) is
+// covered by the plan item. Payloads in the query string are ignored; a
+// param-bound item only matches its own param. The requested checkID must equal
+// the item's CheckID: an ordinary intrusive check requests checkID=="" and so
+// matches only the ordinary (CheckID=="") items, while a stack check requests
+// its registry CheckID and matches only the item that authorises exactly it.
+func Matches(item Item, class, target, param, checkID string) bool {
 	return CanonClass(class) == CanonClass(item.Class) &&
 		CanonTarget(target) == CanonTarget(item.Target) &&
-		(item.Param == "" || item.Param == param)
+		(item.Param == "" || item.Param == param) &&
+		item.CheckID == checkID
 }
 
 // Merge appends proposed items whose (Class,Target,Param) is not already
 // present, preserving existing items and their Status.
 func Merge(existing, proposed []Item) []Item {
 	key := func(i Item) string {
-		return CanonClass(i.Class) + "\x00" + CanonTarget(i.Target) + "\x00" + i.Param
+		return CanonClass(i.Class) + "\x00" + CanonTarget(i.Target) + "\x00" + i.Param + "\x00" + i.CheckID
 	}
 	seen := make(map[string]bool, len(existing)+len(proposed))
 	out := make([]Item, 0, len(existing)+len(proposed))

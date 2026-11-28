@@ -31,14 +31,32 @@ func TestCanonTarget_StripsQueryAndTrailingSlash(t *testing.T) {
 
 func TestMatches_ParamBoundPayloadFree(t *testing.T) {
 	item := Item{Class: "sql-injection", Target: "http://h/s", Param: "q"}
-	assert.True(t, Matches(item, "sqli", "http://h/s?q=X'", "q"))
-	assert.False(t, Matches(item, "sqli", "http://h/s?q=X'", "other"))
-	assert.True(t, Matches(Item{Class: "xss", Target: "http://h/s"}, "reflected_xss", "http://h/s", "any"))
+	assert.True(t, Matches(item, "sqli", "http://h/s?q=X'", "q", ""))
+	assert.False(t, Matches(item, "sqli", "http://h/s?q=X'", "other", ""))
+	assert.True(t, Matches(Item{Class: "xss", Target: "http://h/s"}, "reflected_xss", "http://h/s", "any", ""))
 }
 
 func TestMatches_DifferentTargetRefused(t *testing.T) {
 	item := Item{Class: "sql-injection", Target: "http://h/s", Param: "q"}
-	assert.False(t, Matches(item, "sql-injection", "http://h/other", "q"))
+	assert.False(t, Matches(item, "sql-injection", "http://h/other", "q", ""))
+}
+
+func TestMatches_DistinguishesByCheckID(t *testing.T) {
+	// Two stack checks share class+target but differ by CheckID; an approved
+	// item for one must not gate the other open.
+	item := Item{Class: "exposed-vcs", Target: "http://h/", CheckID: "git-exposed"}
+	assert.True(t, Matches(item, "exposed-vcs", "http://h/", "", "git-exposed"),
+		"same class+target+CheckID must match")
+	assert.False(t, Matches(item, "exposed-vcs", "http://h/", "", "env-exposed"),
+		"same class+target but different CheckID must NOT match")
+	assert.False(t, Matches(item, "exposed-vcs", "http://h/", "", ""),
+		"an empty requested CheckID must not match a stack-check item")
+
+	// Existing non-stack items have CheckID=="" and behave exactly as before:
+	// an empty requested CheckID matches them.
+	legacy := Item{Class: "sql-injection", Target: "http://h/s", Param: "q"}
+	assert.True(t, Matches(legacy, "sqli", "http://h/s?q=X'", "q", ""),
+		"a legacy item must still match with an empty CheckID")
 }
 
 func TestMerge_DedupsOnClassTargetParam(t *testing.T) {

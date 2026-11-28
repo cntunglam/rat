@@ -43,9 +43,9 @@ const discoverSystemPrompt = "You are an authorized security tester assessing on
 // already-approved plan. Each intrusive check is permitted only against an
 // approved plan item and is refused otherwise.
 const executeSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the EXECUTE phase. " +
-	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, record_finding. " +
+	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, run_stack_check, record_finding. " +
 	"You run the already-approved test plan: each intrusive check is permitted only against an approved plan item and is refused otherwise. " +
-	"Method: for each approved item, run the matching check tool against its target (and param), then call record_finding only for issues you have verified. " +
+	"Method: for each approved item, run the matching check tool against its target (and param) — use run_stack_check for an approved native stack check (by its check_id) — then call record_finding only for issues you have verified. " +
 	"Use the exact in-scope URLs and hosts from the approved plan and never invent or guess out-of-scope hosts. " +
 	"The absence of a signal is not proof that something is secure. Stop when the approved plan is exhausted."
 
@@ -275,7 +275,7 @@ func (a *Agent) TokensUsed() int { return a.tokensUsed }
 // item with Status == StatusApproved that Matches can authorise a check.
 func (a *Agent) approvedFor(class, target, param string) bool {
 	for _, it := range a.approvedPlan {
-		if it.Status == plan.StatusApproved && plan.Matches(it, class, target, param) {
+		if it.Status == plan.StatusApproved && plan.Matches(it, class, target, param, "") {
 			return true
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lamcao/aipentest/internal/checks"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
@@ -1120,4 +1121,83 @@ func TestDispatch_HTTPRequestMutationGate(t *testing.T) {
 		assert.NotContains(t, out, "refused")
 		assert.Equal(t, 1, ag.eng.RequestsUsed(), "the approved mutating request must actually be sent")
 	})
+}
+
+// gitConfigServer serves a realistic exposed /.git/config (200) and 404s
+// everything else, for the native stack-check tests.
+func gitConfigServer(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.git/config" {
+			_, _ = w.Write([]byte("[core]\n\trepositoryformatversion = 0\n\tbare = false\n"))
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newStackAgent(t *testing.T, srv *httptest.Server, phase string, items []plan.Item) *Agent {
+	t.Helper()
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil,
+		config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: phase, Plan: items})
+}
+
+// A stack-check run against an approved plan item records a NATIVE-VERIFIED
+// finding (Unverified==false), the same credibility status an external-tool
+// finding earns — never a model-asserted GET.
+func TestStackCheck_FindingIsNativeVerified(t *testing.T) {
+	srv := gitConfigServer(t)
+	item := plan.Item{Class: "exposed-vcs", Target: srv.URL, CheckID: "git-exposed", Status: plan.StatusApproved}
+	ag := newStackAgent(t, srv, "execute", []plan.Item{item})
+
+	out, err := ag.dispatch(context.Background(), call("1", "run_stack_check", map[string]string{"check_id": "git-exposed", "target": srv.URL}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+
+	fs := ag.store.List()
+	require.Len(t, fs, 1, "a hit must record exactly one finding")
+	assert.False(t, fs[0].Unverified, "a stack-check finding must be native-verified (Unverified==false)")
+	assert.Equal(t, "exposed-vcs", fs[0].Class)
+	assert.NotEmpty(t, fs[0].Evidence, "the check's raw evidence must be attached")
+}
+
+// With no approved plan item (or one for a different CheckID), run_stack_check
+// is refused fail-closed: no request is sent and no finding is recorded.
+func TestStackCheck_RefusedWithoutApprovedItem(t *testing.T) {
+	t.Run("no approved item at all", func(t *testing.T) {
+		srv := gitConfigServer(t)
+		ag := newStackAgent(t, srv, "execute", nil)
+		out, err := ag.dispatch(context.Background(), call("1", "run_stack_check", map[string]string{"check_id": "git-exposed", "target": srv.URL}))
+		require.NoError(t, err)
+		assert.Contains(t, out, gateRefusalPrefix)
+		assert.Empty(t, ag.store.List(), "no finding may be recorded without an approved item")
+		assert.Zero(t, ag.eng.RequestsUsed(), "fail-closed: no request may be sent")
+	})
+
+	t.Run("approved item for a DIFFERENT CheckID does not gate this check open", func(t *testing.T) {
+		srv := gitConfigServer(t)
+		// Same class+target but a different CheckID must not authorise git-exposed.
+		other := plan.Item{Class: "exposed-vcs", Target: srv.URL, CheckID: "env-exposed", Status: plan.StatusApproved}
+		ag := newStackAgent(t, srv, "execute", []plan.Item{other})
+		out, err := ag.dispatch(context.Background(), call("1", "run_stack_check", map[string]string{"check_id": "git-exposed", "target": srv.URL}))
+		require.NoError(t, err)
+		assert.Contains(t, out, gateRefusalPrefix)
+		assert.Empty(t, ag.store.List())
+		assert.Zero(t, ag.eng.RequestsUsed())
+	})
+}
+
+// A stack-check plan item proposed for approval is non-mutating, so it is
+// accepted by `approve --all-safe` and the default-safe model gate.
+func TestStackCheck_ClassifiedNonMutating(t *testing.T) {
+	item, ok := checks.ProposedItem("git-exposed", "http://h/")
+	require.True(t, ok, "git-exposed must be a known stack check")
+	assert.False(t, item.Mutating, "a proposed stack-check item must be non-mutating")
+	assert.Equal(t, plan.StatusProposed, item.Status)
+	assert.Equal(t, "git-exposed", item.CheckID)
+	assert.Equal(t, "exposed-vcs", item.Class)
 }
