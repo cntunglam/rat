@@ -78,3 +78,15 @@ v1 ships security-headers, cookie-security (anon + authenticated), and CORS as d
 - **ctx discarded (I):** posture `Run`/engine ignore ctx, so a cancelled execute still issues sweep GETs (bounded by the engine's client timeout). Add a ctx.Err() guard atop the sweep loop.
 - **Per-target not per-host proposals (J):** two targets on one host probe the same root twice (findings dedupe, but budget is spent twice). Collapse to per-host.
 - **cookie-no-samesite wording:** title/consequence say "missing SameSite"; imprecise for `SameSite=None` (present but unsafe). Cosmetic.
+
+## Known residuals (from the SQLite audit log — v1)
+
+v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span tree) with an `aipentest log` viewer, default-on (`audit_log` opt-out). Deferred to v1.1 (whole-branch review, 2026-11-29):
+- **Results-gate decision not logged in `run` mode:** `runPipeline` handles ReviewResults inline (never calls `runVerify`), so an autonomous `run` records no `verify` phase event or results-gate event (the plan-approve gate IS logged). Emit a results-gate event there.
+- **Deterministic posture sweep has no per-check child span (RA6 deviation):** `runPostureChecks` passes the phase ctx straight through, so posture findings/http sit flat under the phase instead of a per-check span (stack/DOM checks via `dispatch` do get child spans). Open a child span per posture check.
+- **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`.
+- **`recover()` in `audit.Log` not exercised by a real panic:** both failure tests force a `sql` error (modernc returns an error, not a panic); add a test that forces an actual panic in the write path.
+- **Viewer prints stored text raw:** control characters in a stored summary reach the terminal; sanitize in the viewer.
+- **Existing `audit.db` not re-chmod'd:** only newly created files get `0o600`; an older `0o644` db keeps its mode.
+- **Test gaps:** finding dedupe-no-event, `SpanFrom` `!ok` fallback, viewer parent-cycle drop.
+- **Honoring ctx cancellation in the engine** (RA-cancellation) remains the separate deferred item — would close the pre-existing "ctx discarded" residual.

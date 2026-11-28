@@ -196,8 +196,9 @@ A builder reviewed this doc; these resolve its questions (one — ctx cancellati
   `audit.db` + schema at run start); on open failure the run continues with a
   **nil Sink** and a warning. (Drop the "created on first event" phrasing.)
 - **RA5 — findings via one Store hook; v1 warning/error coverage is bounded.**
-  `finding.Store` gains an optional Sink hook (interface declared in `finding`, a
-  leaf; `audit` imports `finding`) so all 6 `store.Add` callers log uniformly from
+  `finding.Store` gains an optional Sink hook (the `audit.Sink` interface, declared
+  in the leaf `audit` package; `finding` imports `audit`, never the reverse) so all
+  6 `store.Add` callers log uniformly from
   one place. `gate` events come from the approve phase + `verifier.ReviewPlan`.
   `warning`/`error` in v1 cover the phase-runner-level `WARNING:` sites only; a
   full sweep of every `log.Printf` is deferred to v1.1.
