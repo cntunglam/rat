@@ -126,9 +126,10 @@ func Merge(existing, proposed []Item) []Item {
 	return out
 }
 
-// NewID returns a short random id (8 hex chars) usable as an approval reference.
+// NewID returns a random id (16 hex chars, 64 bits) usable as an approval
+// reference; collisions within a plan are negligible.
 func NewID() string {
-	b := make([]byte, 4)
+	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		panic("plan: crypto/rand unavailable: " + err.Error())
 	}

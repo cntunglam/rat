@@ -57,7 +57,7 @@ func TestNewID_UniqueAndShort(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 1000; i++ {
 		id := NewID()
-		assert.Len(t, id, 8)
+		assert.Len(t, id, 16)
 		assert.False(t, seen[id])
 		seen[id] = true
 	}
