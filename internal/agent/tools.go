@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/lamcao/aipentest/internal/audit"
 	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/checks"
 	"github.com/lamcao/aipentest/internal/finding"
@@ -283,9 +284,116 @@ func marshal(v any) (string, error) {
 	return string(b), err
 }
 
-// dispatch runs one tool call and returns the raw (unredacted) result text.
-// httpengine.ErrBudget is returned wrapped so the loop can stop cleanly.
+// dispatch runs one tool call, opening a child audit span per call so the
+// tool's own HTTP requests and findings (which read the span from ctx) nest
+// under it. It emits a tool_call event before running and a tool_result event
+// after, then returns dispatchTool's raw result and error unchanged.
+//
+// It is nil-safe: with no audit sink it is exactly dispatchTool(ctx, tc) — ctx
+// is not wrapped, so the tool runs under the span it was handed.
 func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
+	if a.audit == nil {
+		return a.dispatchTool(ctx, tc)
+	}
+	// The parent is the current phase span; fall back to phase "unknown" (and an
+	// empty parent id) when ctx carries none, mirroring the engine and store.
+	parent, ok := audit.SpanFrom(ctx)
+	if !ok {
+		parent.Phase = "unknown"
+	}
+	child := audit.Span{ID: audit.NewSpanID(), ParentID: parent.ID, Phase: parent.Phase}
+
+	// tool_call: allowlisted summary/target/detail only — NEVER the raw args map,
+	// headers or body (see toolCallAudit).
+	target, summary, detail := toolCallAudit(tc)
+	a.audit.Log(audit.Event{
+		Phase: child.Phase, Kind: "tool_call", SpanID: child.ID, ParentID: parent.ID,
+		Target: target, Summary: summary, Detail: detail,
+	})
+
+	// Run the tool under the child span so its eng.Do/store.Add nest beneath it.
+	out, err := a.dispatchTool(audit.WithSpan(ctx, child), tc)
+
+	// tool_result: outcome plus a short, output-free summary. The raw tool output
+	// and error text are never logged (an error string can embed a URL with its
+	// query that Redact may not strip).
+	outcome := "ok"
+	switch {
+	case err != nil:
+		outcome = "error"
+	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix):
+		outcome = "refused"
+	}
+	a.audit.Log(audit.Event{
+		Phase: child.Phase, Kind: "tool_result", SpanID: child.ID, ParentID: parent.ID,
+		Summary: tc.Name + " " + outcome, Outcome: outcome,
+	})
+	return out, err
+}
+
+// toolCallAudit returns the allowlisted (target, summary, detail) for a tool
+// call's tool_call audit event. It parses ONLY the specific scalar fields each
+// tool is allowed to log into a fixed struct, so headers, bodies and any other
+// args can never reach the audit log even if present. Every URL placed in the
+// Summary is run through llm.RedactURL (the Target is redacted by audit.Log on
+// write). An unlisted tool logs its name only.
+func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
+	var p struct {
+		Method  string `json:"method"`
+		URL     string `json:"url"`
+		Target  string `json:"target"`
+		Param   string `json:"param"`
+		CheckID string `json:"check_id"`
+		OwnerID string `json:"owner_id"`
+		OtherID string `json:"other_id"`
+	}
+	_ = json.Unmarshal(tc.Args, &p) // best-effort: missing/invalid args => empty fields
+	switch tc.Name {
+	case "http_request":
+		return p.URL, tc.Name + " " + safeMethod(p.Method) + " " + llm.RedactURL(p.URL), ""
+	case "test_sqli", "test_reflected_xss":
+		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
+	case "run_dom_xss":
+		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
+	case "run_stack_check":
+		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), checkIDDetail(p.CheckID)
+	case "compare_access":
+		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), accountDetail(p.OwnerID, p.OtherID)
+	case "test_unauthenticated_access":
+		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), ""
+	default:
+		return "", tc.Name, ""
+	}
+}
+
+func paramDetail(param string) string {
+	if param == "" {
+		return ""
+	}
+	return "param=" + param
+}
+
+func checkIDDetail(id string) string {
+	if id == "" {
+		return ""
+	}
+	return "check_id=" + id
+}
+
+func accountDetail(owner, other string) string {
+	var parts []string
+	if owner != "" {
+		parts = append(parts, "owner="+owner)
+	}
+	if other != "" {
+		parts = append(parts, "other="+other)
+	}
+	return strings.Join(parts, " ")
+}
+
+// dispatchTool runs one tool call and returns the raw (unredacted) result text.
+// httpengine.ErrBudget is returned wrapped so the loop can stop cleanly.
+func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, error) {
 	// Phase-level hard guard: a model may only emit a tool its phase advertises.
 	// This is the second line (after toolDefsFor) that stops an execute-phase
 	// intrusive tool from being run in discover, or anything running under an

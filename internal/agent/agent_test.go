@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/lamcao/aipentest/internal/audit"
 	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/checks"
 	"github.com/lamcao/aipentest/internal/config"
@@ -1340,4 +1343,199 @@ func TestStackCheck_ClassifiedNonMutating(t *testing.T) {
 	assert.Equal(t, plan.StatusProposed, item.Status)
 	assert.Equal(t, "git-exposed", item.CheckID)
 	assert.Equal(t, "exposed-vcs", item.Class)
+}
+
+// fakeAuditSink records every audit event it receives, unredacted, for
+// inspection. The real *audit.Log redacts on write; this fake does not, so
+// tests that assert on redaction must use a real audit.Log instead.
+type fakeAuditSink struct {
+	mu sync.Mutex
+	ev []audit.Event
+}
+
+func (f *fakeAuditSink) Log(e audit.Event) { f.mu.Lock(); defer f.mu.Unlock(); f.ev = append(f.ev, e) }
+
+// TestDispatch_EmitsToolCallAndResult: a dispatched tool emits a tool_call then
+// a tool_result on the same freshly-minted child span, whose ParentID is the
+// phase span carried on ctx. Wiring the SAME sink into the engine proves the
+// tool ran under the child span: its http event nests under the child, not the
+// phase span.
+func TestDispatch_EmitsToolCallAndResult(t *testing.T) {
+	e := setup(t, 20)
+	a := e.agent(llm.NewFake(), config.Budgets{})
+	s := &fakeAuditSink{}
+	a.SetAudit(s)
+	e.eng.SetAudit(s) // same sink: the tool's http request must nest under the child span
+	ctx := audit.WithSpan(context.Background(), audit.Span{ID: "phase1", Phase: "execute"})
+	out, err := a.dispatch(ctx, call("1", "http_request", map[string]string{"method": "GET", "url": e.srv.URL + "/x"}))
+	require.NoError(t, err)
+	assert.NotEmpty(t, out)
+
+	require.Len(t, s.ev, 3, "expected tool_call, http (engine), tool_result")
+	tc, httpEv, tr := s.ev[0], s.ev[1], s.ev[2]
+	assert.Equal(t, "tool_call", tc.Kind)
+	assert.Equal(t, "http", httpEv.Kind)
+	assert.Equal(t, "tool_result", tr.Kind)
+
+	// A fresh child span, distinct from the phase span, shared by both agent events.
+	assert.NotEmpty(t, tc.SpanID)
+	assert.NotEqual(t, "phase1", tc.SpanID, "child span must be freshly minted, not the phase span")
+	assert.Equal(t, tc.SpanID, tr.SpanID, "tool_call and tool_result share the child span")
+	assert.Equal(t, "phase1", tc.ParentID, "child's parent is the phase span")
+	assert.Equal(t, "phase1", tr.ParentID)
+	assert.Equal(t, "execute", tc.Phase)
+	assert.Equal(t, "execute", tr.Phase)
+	assert.Equal(t, "ok", tr.Outcome)
+
+	// The tool ran under the child span: its http event shares the child's span
+	// ID, and its parent is the phase span (the engine logs sp.ID/sp.ParentID).
+	assert.Equal(t, tc.SpanID, httpEv.SpanID, "the tool's http event runs on the child span")
+	assert.Equal(t, "phase1", httpEv.ParentID, "the http event keeps the phase span as its parent")
+}
+
+// TestDispatch_ToolCallArgsAllowlisted: an http_request with a Bearer header, a
+// ?token= query and a body yields a tool_call row carrying only the method and
+// the redacted URL. Uses a real audit.Log (which redacts on write) and asserts
+// over the persisted rows, so neither the token, the header nor the body leaks.
+func TestDispatch_ToolCallArgsAllowlisted(t *testing.T) {
+	e := setup(t, 20)
+	a := e.agent(llm.NewFake(), config.Budgets{})
+	path := filepath.Join(t.TempDir(), "audit.db")
+	l, err := audit.Open(path)
+	require.NoError(t, err)
+	a.SetAudit(l)
+	ctx := audit.WithSpan(context.Background(), audit.Span{ID: "p", Phase: "execute"})
+	args := map[string]any{
+		"method":  "GET",
+		"url":     e.srv.URL + "/reset?token=SECRETTOKEN",
+		"headers": map[string]string{"Authorization": "Bearer SECRETBEARER"},
+		"body":    "SECRETBODY",
+	}
+	_, err = a.dispatch(ctx, call("1", "http_request", args))
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+
+	evs, err := audit.Query(path, audit.Filter{})
+	require.NoError(t, err)
+	require.Len(t, evs, 2, "expected a tool_call and a tool_result row")
+	var tc, tr audit.Event
+	for _, ev := range evs {
+		switch ev.Kind {
+		case "tool_call":
+			tc = ev
+		case "tool_result":
+			tr = ev
+		}
+	}
+	// method + redacted URL only; no query, no detail.
+	assert.Equal(t, "http_request GET "+e.srv.URL+"/reset", tc.Summary)
+	assert.Empty(t, tc.Detail)
+
+	// No secret survives into any persisted row (Target is redacted on write).
+	for _, ev := range evs {
+		row := fmt.Sprintf("%+v", ev)
+		for _, bad := range []string{"SECRETTOKEN", "SECRETBEARER", "SECRETBODY", "Authorization", "Bearer", "token="} {
+			assert.NotContainsf(t, row, bad, "%s row must not carry %q", ev.Kind, bad)
+		}
+	}
+	// The result row carries no raw tool output (the server returns both secrets).
+	trRow := fmt.Sprintf("%+v", tr)
+	assert.NotContains(t, trRow, bodySecret)
+	assert.NotContains(t, trRow, cookieSecret)
+	assert.Equal(t, "ok", tr.Outcome)
+}
+
+// TestDispatch_NilAuditNoOp: with no sink on the agent, dispatch does not wrap
+// the context, so a tool runs under the exact span it was handed. The engine's
+// own sink proves it: its http event carries the untouched phase span "p".
+func TestDispatch_NilAuditNoOp(t *testing.T) {
+	e := setup(t, 20)
+	a := e.agent(llm.NewFake(), config.Budgets{})
+	// No a.SetAudit: the agent sink stays nil.
+	s := &fakeAuditSink{}
+	e.eng.SetAudit(s)
+	ctx := audit.WithSpan(context.Background(), audit.Span{ID: "p", Phase: "execute"})
+	out, err := a.dispatch(ctx, call("1", "http_request", map[string]string{"method": "GET", "url": e.srv.URL + "/x"}))
+	require.NoError(t, err)
+	assert.NotEmpty(t, out)
+
+	require.Len(t, s.ev, 1, "a nil agent sink emits no agent events, only the engine's http event")
+	assert.Equal(t, "http", s.ev[0].Kind)
+	assert.Equal(t, "p", s.ev[0].SpanID, "dispatch did not wrap ctx: the tool ran on the handed span")
+}
+
+// TestToolCallAudit_AllowlistPerTool pins the per-tool allowlist on the pure
+// toolCallAudit function: each tool fed headers, a body and a ?token= URL must
+// produce a Summary/Detail that leak none of it, with the documented Detail
+// shape, and an unlisted tool logs its name only.
+func TestToolCallAudit_AllowlistPerTool(t *testing.T) {
+	const secretURL = "https://h.example/path?token=SECRETTOKEN#frag"
+	secretExtra := map[string]any{"headers": map[string]string{"Authorization": "Bearer SECRETBEARER"}, "body": "SECRETBODY"}
+	with := func(m map[string]any) map[string]any {
+		for k, v := range secretExtra {
+			m[k] = v
+		}
+		return m
+	}
+	cases := []struct {
+		name        string
+		args        map[string]any
+		wantSummary string
+		wantDetail  string
+	}{
+		{"http_request", with(map[string]any{"method": "post", "url": secretURL}), "http_request POST https://h.example/path", ""},
+		{"test_sqli", with(map[string]any{"url": secretURL, "param": "id"}), "test_sqli https://h.example/path", "param=id"},
+		{"test_reflected_xss", with(map[string]any{"url": secretURL, "param": "q"}), "test_reflected_xss https://h.example/path", "param=q"},
+		{"run_dom_xss", with(map[string]any{"target": secretURL, "param": "q"}), "run_dom_xss https://h.example/path", "param=q"},
+		{"run_stack_check", with(map[string]any{"target": secretURL, "check_id": "git-exposed"}), "run_stack_check https://h.example/path", "check_id=git-exposed"},
+		{"compare_access", with(map[string]any{"url": secretURL, "owner_id": "alice", "other_id": "bob"}), "compare_access https://h.example/path", "owner=alice other=bob"},
+		{"test_unauthenticated_access", with(map[string]any{"url": secretURL}), "test_unauthenticated_access https://h.example/path", ""},
+		{"record_finding", with(map[string]any{"title": "x"}), "record_finding", ""}, // unlisted: name only
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, summary, detail := toolCallAudit(call("1", c.name, c.args))
+			assert.Equal(t, c.wantSummary, summary)
+			assert.Equal(t, c.wantDetail, detail)
+			// Summary and Detail are the model-visible, pre-redaction fields; they
+			// must leak nothing. (Target intentionally carries the raw URL — the
+			// sink redacts it on write — so it is not checked here.)
+			for _, field := range []string{summary, detail} {
+				for _, bad := range []string{"SECRETTOKEN", "SECRETBEARER", "SECRETBODY", "Authorization", "Bearer", "token="} {
+					assert.NotContainsf(t, field, bad, "%s leaked %q", c.name, bad)
+				}
+			}
+		})
+	}
+}
+
+// TestDispatch_ResultOutcomes covers the refused and error tool_result outcomes
+// (ok is covered by TestDispatch_EmitsToolCallAndResult): a discover-phase
+// mutating http_request is refused, and an unknown tool errors.
+func TestDispatch_ResultOutcomes(t *testing.T) {
+	refusedAgent := func(e env) *Agent {
+		return New(llm.NewFake(), e.eng, e.store, recon.Surface{}, nil, config.Budgets{}, nil, nil, "", nil, NetworkOptions{}, PhaseOptions{Phase: "discover"})
+	}
+	t.Run("refused", func(t *testing.T) {
+		e := setup(t, 20)
+		a := refusedAgent(e)
+		s := &fakeAuditSink{}
+		a.SetAudit(s)
+		ctx := audit.WithSpan(context.Background(), audit.Span{ID: "p", Phase: "discover"})
+		_, err := a.dispatch(ctx, call("1", "http_request", map[string]string{"method": "POST", "url": e.srv.URL + "/x"}))
+		require.NoError(t, err) // a gate refusal returns a nil error
+		require.Len(t, s.ev, 2)
+		assert.Equal(t, "refused", s.ev[1].Outcome)
+	})
+	t.Run("error", func(t *testing.T) {
+		e := setup(t, 20)
+		a := e.agent(llm.NewFake(), config.Budgets{})
+		s := &fakeAuditSink{}
+		a.SetAudit(s)
+		ctx := audit.WithSpan(context.Background(), audit.Span{ID: "p", Phase: "execute"})
+		_, err := a.dispatch(ctx, call("1", "no_such_tool", map[string]string{}))
+		require.Error(t, err)
+		require.Len(t, s.ev, 2)
+		assert.Equal(t, "error", s.ev[1].Outcome)
+	})
 }

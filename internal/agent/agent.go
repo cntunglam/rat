@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lamcao/aipentest/internal/audit"
 	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
@@ -152,7 +153,17 @@ type Agent struct {
 	// Captured at the end of Run for persistence by the pipeline.
 	transcript []llm.Message
 	tokensUsed int
+
+	// audit receives tool_call/tool_result events from dispatch. nil disables
+	// auditing (dispatch then runs unchanged); a nil *audit.Log is itself a
+	// valid no-op Sink.
+	audit audit.Sink
 }
+
+// SetAudit sets the audit sink dispatch emits tool_call/tool_result events to.
+// It is nil-safe: with no sink set (the default) dispatch runs exactly as
+// before, and a nil *audit.Log is a valid no-op Sink.
+func (a *Agent) SetAudit(s audit.Sink) { a.audit = s }
 
 // PhaseOptions scopes the agent to a single engagement phase. The zero value
 // (Phase == "") preserves the legacy single-phase behaviour: the full tool set
