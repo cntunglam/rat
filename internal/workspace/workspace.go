@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/lamcao/aipentest/internal/browserrecon"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/llm"
@@ -49,6 +50,7 @@ const (
 	planFile         = "plan.json"
 	resultsFile      = "results.json"
 	techProfilesFile = "techprofiles.json"
+	sessionFile      = "session.json"
 )
 
 func validPhase(p string) bool {
@@ -193,6 +195,22 @@ func (w *Workspace) LoadTechProfiles() (map[string]techfp.TechProfile, error) {
 		return nil, err
 	}
 	return profiles, nil
+}
+
+// SaveSession persists the browser-captured session (cookies, bearer token and
+// localStorage) to session.json. This is LOCAL-ONLY state: it holds live
+// credentials and is NEVER sent to the provider — mask with Session.Masked()
+// for any provider-bound summary. The file is written 0600 like every other
+// workspace artifact.
+func (w *Workspace) SaveSession(s browserrecon.Session) error {
+	return writeJSON(filepath.Join(w.Dir, sessionFile), s)
+}
+
+// LoadSession reads the persisted browser session.
+func (w *Workspace) LoadSession() (browserrecon.Session, error) {
+	var s browserrecon.Session
+	err := readJSON(filepath.Join(w.Dir, sessionFile), &s)
+	return s, err
 }
 
 // transcriptFile returns the per-phase transcript filename.

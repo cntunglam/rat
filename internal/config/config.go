@@ -34,6 +34,14 @@ type Engagement struct {
 	// capture an authenticated session. Credentials are never logged.
 	BrowserLogin LoginSpec `yaml:"browser_login,omitempty"`
 
+	// BrowserRecon turns on the opt-in headless-browser recon pass in discover
+	// (default false). It is off by default because it accepts a known scope
+	// residual (WebSocket/preconnect cannot be interceptor-gated). ChromePath is
+	// an explicit Chrome/Chromium binary path; when empty the binary is
+	// discovered on the local machine.
+	BrowserRecon bool   `yaml:"browser_recon"`
+	ChromePath   string `yaml:"chrome_path,omitempty"`
+
 	// Network reconnaissance options (Task 6). EnableCT additionally queries
 	// certificate transparency for subdomains; FullPortScan sweeps all TCP
 	// ports instead of the top-1000 set; UDPScan adds a (privileged) UDP scan.
