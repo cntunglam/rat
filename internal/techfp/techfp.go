@@ -1,0 +1,175 @@
+// Package techfp turns recon fingerprint signals into per-host TechProfiles by
+// matching them against the knowledge base (Detection A).
+package techfp
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/lamcao/aipentest/internal/kb"
+	"github.com/lamcao/aipentest/internal/recon"
+)
+
+// TechProfile is the detected technology stack of one host.
+type TechProfile struct {
+	Host         string
+	Server       string
+	BackendLangs []string
+	Frameworks   []string
+	CMS          []string
+	JSLibs       []string
+	Confidence   map[string]int
+}
+
+// Techs returns every detected technology, sorted and de-duplicated.
+func (p TechProfile) Techs() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(ss ...string) {
+		for _, s := range ss {
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	add(p.Server)
+	add(p.BackendLangs...)
+	add(p.Frameworks...)
+	add(p.CMS...)
+	add(p.JSLibs...)
+	sort.Strings(out)
+	return out
+}
+
+// Detect builds one TechProfile per host in signals. Empty or unmatched
+// signals yield an empty profile (fail-open).
+func Detect(signals map[string]recon.HostSignals, k *kb.KB) (map[string]TechProfile, error) {
+	out := make(map[string]TechProfile, len(signals))
+	var sigs []kb.Signature
+	if k != nil {
+		var err error
+		if sigs, err = k.Signatures(); err != nil {
+			return nil, err
+		}
+	}
+	for host, hs := range signals {
+		out[host] = detectHost(host, hs, sigs)
+	}
+	return out, nil
+}
+
+type techKey struct{ tech, category string }
+
+func detectHost(host string, hs recon.HostSignals, sigs []kb.Signature) TechProfile {
+	p := TechProfile{Host: host, Confidence: map[string]int{}}
+	conf := map[techKey]int{}
+	for _, s := range sigs {
+		if !matches(s, hs) {
+			continue
+		}
+		k := techKey{s.Tech, strings.ToLower(s.Category)}
+		c := clamp(s.Confidence)
+		// Noisy-or: independent signals reinforce each other, capped at 100.
+		conf[k] = 100 - (100-conf[k])*(100-c)/100
+	}
+	bestServer := -1
+	for k, c := range conf {
+		switch k.category {
+		case "web-server", "server", "webserver":
+			// Server is single-valued: keep the most confident (ties by name).
+			if c > bestServer || (c == bestServer && k.tech < p.Server) {
+				bestServer, p.Server = c, k.tech
+			}
+			continue
+		case "language", "backend", "lang":
+			p.BackendLangs = append(p.BackendLangs, k.tech)
+		case "framework":
+			p.Frameworks = append(p.Frameworks, k.tech)
+		case "cms":
+			p.CMS = append(p.CMS, k.tech)
+		case "js-library", "jslib", "js":
+			p.JSLibs = append(p.JSLibs, k.tech)
+		default:
+			continue // unknown category: not bucketed
+		}
+		p.Confidence[k.tech] = max(p.Confidence[k.tech], c)
+	}
+	if p.Server != "" {
+		p.Confidence[p.Server] = bestServer
+	}
+	for _, s := range []*[]string{&p.BackendLangs, &p.Frameworks, &p.CMS, &p.JSLibs} {
+		sort.Strings(*s)
+	}
+	return p
+}
+
+func clamp(c int) int {
+	return min(max(c, 0), 100)
+}
+
+// matches reports whether signature s is satisfied by the host's signals.
+func matches(s kb.Signature, hs recon.HostSignals) bool {
+	switch strings.ToLower(s.Source) {
+	case "header":
+		name, val, ok := strings.Cut(s.MatchValue, ":")
+		if !ok {
+			return false
+		}
+		name, val = strings.TrimSpace(name), strings.TrimSpace(val)
+		for h, v := range hs.Headers {
+			if strings.EqualFold(h, name) && matchText(s.MatchType, val, v) {
+				return true
+			}
+		}
+		return false
+	case "cookie":
+		return anyMatch(s, hs.Cookies)
+	case "meta":
+		return anyMatch(s, hs.Metas)
+	case "body":
+		// Only script srcs and generator metas are captured; not the full body.
+		return anyMatch(s, hs.ScriptSrcs) || anyMatch(s, hs.Metas)
+	case "path":
+		// A soft-404 host answers 200 for everything: probes are meaningless.
+		if hs.Soft404 {
+			return false
+		}
+		return anyMatch(s, hs.ProbePaths)
+	case "favicon":
+		// Soft-404 hosts serve the same page for /favicon.ico: unreliable.
+		if hs.Soft404 || hs.FaviconHash == "" {
+			return false
+		}
+		return matchText(s.MatchType, s.MatchValue, hs.FaviconHash)
+	}
+	return false
+}
+
+func anyMatch(s kb.Signature, vals []string) bool {
+	for _, v := range vals {
+		if matchText(s.MatchType, s.MatchValue, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchText applies a match type of pattern against value, case-insensitively.
+// "equals"/"exact"/"exists" compare the whole value.
+func matchText(mt, pattern, value string) bool {
+	switch strings.ToLower(mt) {
+	case "contains":
+		return strings.Contains(strings.ToLower(value), strings.ToLower(pattern))
+	case "equals", "exact", "exists":
+		return strings.EqualFold(value, pattern)
+	case "word":
+		re, err := regexp.Compile(`(?i)\b` + regexp.QuoteMeta(pattern) + `\b`)
+		return err == nil && re.MatchString(value)
+	case "regex":
+		re, err := regexp.Compile("(?i)" + pattern)
+		return err == nil && re.MatchString(value)
+	}
+	return false
+}

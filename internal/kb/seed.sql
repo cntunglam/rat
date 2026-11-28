@@ -37,6 +37,7 @@ INSERT INTO tech_signatures (tech, category, source, match_type, match_value, co
     ('php',       'language',   'cookie', 'equals',   'PHPSESSID',              80),
     ('php',       'language',   'header', 'contains', 'X-Powered-By: PHP',      90),
     ('wordpress', 'cms',        'body',   'contains', '/wp-content/',           85),
+    ('wordpress', 'cms',        'meta',   'contains', 'WordPress',              85),
     ('wordpress', 'cms',        'path',   'exists',   '/wp-login.php',          80),
     ('java',      'language',   'cookie', 'equals',   'JSESSIONID',             70),
     ('spring',    'framework',  'body',   'contains', 'Whitelabel Error Page',  85),
