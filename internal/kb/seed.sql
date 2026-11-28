@@ -1,0 +1,56 @@
+-- Tech-stack fingerprint knowledge base. Source of truth for patterns.db.
+-- Extend by adding INSERT rows; patterns.db is rebuilt from this file.
+
+CREATE TABLE IF NOT EXISTS tech_signatures (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    tech        TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    source      TEXT NOT NULL,   -- header | cookie | body | path
+    match_type  TEXT NOT NULL,   -- equals | contains | regex | exists
+    match_value TEXT NOT NULL,
+    confidence  INTEGER NOT NULL DEFAULT 50
+);
+
+CREATE TABLE IF NOT EXISTS tech_nuclei_tags (
+    tech       TEXT NOT NULL,
+    nuclei_tag TEXT NOT NULL,
+    PRIMARY KEY (tech, nuclei_tag)
+);
+
+CREATE TABLE IF NOT EXISTS tech_checks (
+    tech        TEXT NOT NULL,   -- "*" applies to every target
+    check_id    TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (tech, check_id)
+);
+
+INSERT INTO tech_signatures (tech, category, source, match_type, match_value, confidence) VALUES
+    ('nginx',     'web-server', 'header', 'contains', 'Server: nginx',          90),
+    ('apache',    'web-server', 'header', 'contains', 'Server: Apache',         90),
+    ('php',       'language',   'cookie', 'equals',   'PHPSESSID',              80),
+    ('php',       'language',   'header', 'contains', 'X-Powered-By: PHP',      90),
+    ('wordpress', 'cms',        'body',   'contains', '/wp-content/',           85),
+    ('wordpress', 'cms',        'path',   'exists',   '/wp-login.php',          80),
+    ('java',      'language',   'cookie', 'equals',   'JSESSIONID',             70),
+    ('spring',    'framework',  'body',   'contains', 'Whitelabel Error Page',  85),
+    ('spring',    'framework',  'path',   'exists',   '/actuator',              75),
+    ('django',    'framework',  'cookie', 'equals',   'csrftoken',              60),
+    ('django',    'framework',  'body',   'contains', 'csrfmiddlewaretoken',    70);
+
+INSERT INTO tech_nuclei_tags (tech, nuclei_tag) VALUES
+    ('nginx',     'nginx'),
+    ('apache',    'apache'),
+    ('php',       'php'),
+    ('wordpress', 'wordpress'),
+    ('wordpress', 'wp-plugin'),
+    ('java',      'java'),
+    ('spring',    'springboot'),
+    ('spring',    'spring'),
+    ('django',    'django');
+
+INSERT INTO tech_checks (tech, check_id, description) VALUES
+    ('spring', 'spring-actuator-env', 'Exposed Spring Boot actuator /env endpoint'),
+    ('django', 'django-debug',        'Django DEBUG=True error page exposure'),
+    ('php',    'php-lfi',             'PHP local file inclusion via file/page parameters'),
+    ('*',      'git-exposed',         'Exposed .git directory'),
+    ('*',      'env-exposed',         'Exposed .env file');
