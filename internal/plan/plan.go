@@ -47,7 +47,13 @@ var readClasses = map[string]bool{
 	// parameter and only READS whether the product was evaluated; it is
 	// non-destructive and GET-only, so an ssti proposal is accepted by
 	// `approve --all-safe` and the default-safe model gate.
-	"ssti":                   true,
+	"ssti": true,
+	// "open-redirect": the open-redirect active check injects an off-scope marker
+	// URL into a query parameter and only READS whether the 3xx Location points at
+	// it (the engine never follows the off-scope target); it is non-destructive and
+	// GET-only, so an open-redirect proposal is accepted by `approve --all-safe`
+	// and the default-safe model gate.
+	"open-redirect":          true,
 	"missing-authentication": true,
 	"exposed-secret":         true,
 	"exposed-service":        true,
@@ -110,6 +116,8 @@ func CanonClass(s string) string {
 		return "reflected-xss"
 	case "ssti", "template-injection", "server-side-template-injection":
 		return "ssti"
+	case "open-redirect", "open-redirection", "open-url-redirect", "unvalidated-redirect":
+		return "open-redirect"
 	default:
 		return n
 	}

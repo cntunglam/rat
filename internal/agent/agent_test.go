@@ -966,6 +966,56 @@ func firstInt(ss ...string) int {
 	return 0
 }
 
+// test_open_redirect is hard-gated against an approved plan item. With no
+// approved open-redirect item it is refused fail-closed: NO probe is sent and NO
+// candidate/finding is recorded. The class is tool-derived ("open-redirect"),
+// never a model argument.
+func TestRunOpenRedirect_RefusedWithoutApproval(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		// An actual open redirect, so a leaked probe would produce a finding.
+		w.Header().Set("Location", r.URL.Query().Get("url"))
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	// Execute phase with an EMPTY approved plan: nothing authorises the check.
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: nil})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_open_redirect", map[string]string{"url": srv.URL + "/go?url=x", "param": "url"}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Equal(t, 0, hits, "no probe may be sent on a refusal")
+	assert.Empty(t, ag.candidates, "no candidate may be recorded without an approved item")
+	assert.Empty(t, store.List(), "no finding may be recorded without an approved item")
+}
+
+// With an approved open-redirect plan item, the gate opens and the check runs
+// against a reflecting redirector, producing a native candidate for the class.
+func TestRunOpenRedirect_RunsWhenApproved(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.Query().Get("url"))
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	store := finding.NewStore()
+	item := plan.Item{Class: "open-redirect", Target: srv.URL + "/go", Param: "url", Status: plan.StatusApproved}
+	ag := New(nil, httpengine.New(nil, pol, 20), store, recon.Surface{}, nil, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_open_redirect", map[string]string{"url": srv.URL + "/go?url=x", "param": "url"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	require.Len(t, ag.candidates, 1, "the approved open-redirect check must produce a candidate")
+	assert.Equal(t, "open-redirect", ag.candidates[0].Class)
+}
+
 func TestDispatch_ExecuteGateNegatives(t *testing.T) {
 	hits := 0
 	srv := sqliHitServer(t, &hits)
