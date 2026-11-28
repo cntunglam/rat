@@ -134,7 +134,7 @@ func (h *History) Append(eng Engagement, profiles map[string]techfp.TechProfile,
 		}
 		sort.Strings(conf)
 		if _, err := tx.Exec(`INSERT INTO tech_profiles(engagement_id,host,server,backend_langs,frameworks,cms,js_libs,confidence) VALUES(?,?,?,?,?,?,?,?)`,
-			id, host, p.Server, strings.Join(p.BackendLangs, ","), strings.Join(p.Frameworks, ","),
+			id, host, mask(p.Server), strings.Join(p.BackendLangs, ","), strings.Join(p.Frameworks, ","),
 			strings.Join(p.CMS, ","), strings.Join(p.JSLibs, ","), strings.Join(conf, ",")); err != nil {
 			return err
 		}
