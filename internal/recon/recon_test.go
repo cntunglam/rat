@@ -113,3 +113,79 @@ func TestDiscover_StaysInScope(t *testing.T) {
 	assert.Positive(t, eng.BlockedOutOfScope(),
 		"the off-scope link must be blocked by the engine, not silently skipped")
 }
+
+func hostOf(t *testing.T, srvURL string) string {
+	t.Helper()
+	u, err := url.Parse(srvURL)
+	require.NoError(t, err)
+	return u.Host
+}
+
+func TestDiscover_CapturesHostSignals(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Server", "nginx")
+		w.Header().Set("X-Powered-By", "PHP/8.1")
+		http.SetCookie(w, &http.Cookie{Name: "PHPSESSID", Value: "x"})
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta name="generator" content="WordPress 6.4">
+<meta content="Other" name="generator"><script src="/wp-includes/js/jquery.js"></script></head></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	sig := s.Signals[hostOf(t, srv.URL)]
+	assert.Equal(t, "nginx", sig.Headers["Server"])
+	assert.Equal(t, "PHP/8.1", sig.Headers["X-Powered-By"])
+	assert.Contains(t, sig.Cookies, "PHPSESSID")
+	assert.Contains(t, sig.Metas, "WordPress 6.4")
+	assert.Contains(t, sig.Metas, "Other")
+	assert.Contains(t, sig.ScriptSrcs, "/wp-includes/js/jquery.js")
+}
+
+func TestDiscover_FaviconProbeHashed(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ICONBYTES")) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`<html></html>`))
+	})
+	with := httptest.NewServer(mux)
+	t.Cleanup(with.Close)
+	s, err := Discover(context.Background(), newEngine(t, with.URL), []string{with.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.NotEmpty(t, s.Signals[hostOf(t, with.URL)].FaviconHash)
+
+	none := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`<html></html>`))
+	}))
+	t.Cleanup(none.Close)
+	s, err = Discover(context.Background(), newEngine(t, none.URL), []string{none.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Empty(t, s.Signals[hostOf(t, none.URL)].FaviconHash)
+}
+
+func TestDiscover_ProbesStayInScope(t *testing.T) {
+	// A link to an out-of-scope host is blocked by the engine; no signals (and
+	// hence no probes) may exist for that host.
+	srv := site(t, `<html><a href="http://offscope.example.com/x">x</a></html>`, ``)
+	eng := newEngine(t, srv.URL)
+	s, err := Discover(context.Background(), eng, []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Positive(t, eng.BlockedOutOfScope())
+	require.Len(t, s.Signals, 1)
+	assert.Contains(t, s.Signals, hostOf(t, srv.URL))
+	assert.NotContains(t, s.Signals, "offscope.example.com")
+}

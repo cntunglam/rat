@@ -5,6 +5,8 @@ package recon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -29,6 +31,116 @@ type SecretCandidate struct{ Value, Kind, SourceURL string }
 type Surface struct {
 	Endpoints       []string
 	FrontendSecrets []SecretCandidate
+	// Signals holds per-host fingerprint signals, keyed by host (host[:port]).
+	Signals map[string]HostSignals
+}
+
+// HostSignals are the raw tech-fingerprint signals observed for one host.
+// Headers keeps raw name->value (Set-Cookie excluded; cookie names live in
+// Cookies). Task-3 matching joins them as "Name: value".
+type HostSignals struct {
+	Headers     map[string]string
+	Cookies     []string
+	Metas       []string
+	ScriptSrcs  []string
+	FaviconHash string
+	// ProbePaths lists framework-telltale paths that answered 200.
+	ProbePaths []string
+}
+
+// probePaths is a short curated list of framework-telltale paths.
+var probePaths = []string{"/wp-login.php", "/wp-json/", "/actuator/health"}
+
+var (
+	metaTagRe    = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	metaNameRe   = regexp.MustCompile(`(?is)\bname\s*=\s*["']generator["']`)
+	metaContent  = regexp.MustCompile(`(?is)\bcontent\s*=\s*["']([^"']*)["']`)
+	scriptSrcRe  = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
+	cookieNameRe = regexp.MustCompile(`(?:^|, )([A-Za-z0-9_.\-]+)=`)
+)
+
+func addUnique(list []string, v string) []string {
+	if v == "" {
+		return list
+	}
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+func (c *collector) sig(host string) HostSignals {
+	if c.out.Signals == nil {
+		c.out.Signals = map[string]HostSignals{}
+	}
+	return c.out.Signals[host]
+}
+
+// captureSignals records header/cookie/meta/script signals from a fetched page.
+func (c *collector) captureSignals(host string, headers map[string]string, body string, html bool) {
+	hs := c.sig(host)
+	if hs.Headers == nil {
+		hs.Headers = map[string]string{}
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, "Set-Cookie") {
+			for _, m := range cookieNameRe.FindAllStringSubmatch(v, -1) {
+				hs.Cookies = addUnique(hs.Cookies, m[1])
+			}
+			continue
+		}
+		if _, ok := hs.Headers[k]; !ok {
+			hs.Headers[k] = v
+		}
+	}
+	if html {
+		for _, tag := range metaTagRe.FindAllString(body, -1) {
+			if !metaNameRe.MatchString(tag) {
+				continue
+			}
+			if m := metaContent.FindStringSubmatch(tag); m != nil {
+				hs.Metas = addUnique(hs.Metas, strings.TrimSpace(m[1]))
+			}
+		}
+		for _, m := range scriptSrcRe.FindAllStringSubmatch(body, -1) {
+			hs.ScriptSrcs = addUnique(hs.ScriptSrcs, m[1])
+		}
+	}
+	c.out.Signals[host] = hs
+}
+
+// probe issues the bounded, scope-gated active probes for each host a page
+// was fetched from. All requests go through the engine.
+func (c *collector) probe(eng *httpengine.Engine, origins map[string]string) {
+	hosts := make([]string, 0, len(origins))
+	for h := range origins {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	for _, h := range hosts {
+		hs := c.sig(h)
+		ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: origins[h] + "/favicon.ico"})
+		if errors.Is(err, httpengine.ErrBudget) {
+			return
+		}
+		if err == nil && ev.Response.Status == 200 && ev.Response.Body != "" {
+			sum := sha256.Sum256([]byte(ev.Response.Body))
+			hs.FaviconHash = hex.EncodeToString(sum[:])
+		}
+		for _, p := range probePaths {
+			ev, err := eng.DoAnonymous(httpengine.Request{Method: "GET", URL: origins[h] + p})
+			if errors.Is(err, httpengine.ErrBudget) {
+				c.out.Signals[h] = hs
+				return
+			}
+			if err == nil && ev.Response.Status == 200 {
+				hs.ProbePaths = append(hs.ProbePaths, p)
+			}
+		}
+		c.out.Signals[h] = hs
+	}
 }
 
 var (
@@ -115,6 +227,7 @@ type item struct {
 func Discover(ctx context.Context, eng *httpengine.Engine, startURLs []string, apiSpecPath string) (Surface, error) {
 	c := &collector{endpoints: map[string]bool{}, secrets: map[string]bool{}}
 	seen := map[string]bool{}
+	origins := map[string]string{} // host -> scheme://host of successfully fetched pages
 	var queue []item
 	for _, s := range startURLs {
 		if !seen[s] {
@@ -144,6 +257,8 @@ crawl:
 			continue
 		}
 		body := ev.Response.Body
+		origins[base.Host] = base.Scheme + "://" + base.Host
+		c.captureSignals(base.Host, ev.Response.Headers, body, !isJS(base))
 		if isJS(base) {
 			c.harvestJS(body, it.url)
 			continue
@@ -184,6 +299,9 @@ crawl:
 		}
 		// Inline scripts carry endpoints/secrets too.
 		c.harvestJS(body, it.url)
+	}
+	if ctx.Err() == nil {
+		c.probe(eng, origins)
 	}
 	if apiSpecPath != "" {
 		paths, err := specPaths(apiSpecPath)
