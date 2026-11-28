@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
 
@@ -30,6 +31,7 @@ const (
 const (
 	stateFile   = "state.json"
 	surfaceFile = "surface.json"
+	planFile    = "plan.json"
 )
 
 func validPhase(p string) bool {
@@ -114,6 +116,18 @@ func (w *Workspace) LoadSurface() (recon.Surface, error) {
 // SaveSurface persists the recon surface.
 func (w *Workspace) SaveSurface(s recon.Surface) error {
 	return writeJSON(filepath.Join(w.Dir, surfaceFile), s)
+}
+
+// LoadPlan reads the proposed/approved plan items.
+func (w *Workspace) LoadPlan() ([]plan.Item, error) {
+	var items []plan.Item
+	err := readJSON(filepath.Join(w.Dir, planFile), &items)
+	return items, err
+}
+
+// SavePlan persists the plan items.
+func (w *Workspace) SavePlan(items []plan.Item) error {
+	return writeJSON(filepath.Join(w.Dir, planFile), items)
 }
 
 // ConfigDigest is a stable SHA-256 hex over the config's identity fields

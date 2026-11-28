@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/plan"
 	"github.com/lamcao/aipentest/internal/recon"
 )
 
@@ -110,4 +111,14 @@ func TestWriteJSON_FileMode0600(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm(), f)
 	}
+}
+
+func TestSaveLoadPlan_RoundTrips(t *testing.T) {
+	w, err := Create(t.TempDir(), "dig")
+	require.NoError(t, err)
+	items := []plan.Item{{ID: "abc12345", Class: "sql-injection", Target: "http://h/s", Param: "q", Status: plan.StatusProposed}}
+	require.NoError(t, w.SavePlan(items))
+	got, err := w.LoadPlan()
+	require.NoError(t, err)
+	assert.Equal(t, items, got)
 }

@@ -1,0 +1,136 @@
+// Package plan models the proposed-test plan that discover emits and
+// approve/execute act on. It is a low-level package and must not import agent.
+package plan
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"net/url"
+	"strings"
+)
+
+// Status is the lifecycle state of a plan item.
+type Status string
+
+const (
+	StatusProposed Status = "proposed"
+	StatusApproved Status = "approved"
+	StatusRejected Status = "rejected"
+	StatusExecuted Status = "executed"
+)
+
+// Item is one proposed test: a vulnerability class against a target (and
+// optionally a single parameter).
+type Item struct {
+	ID        string `json:"id"`
+	Class     string `json:"class"`
+	Target    string `json:"target"`
+	Param     string `json:"param,omitempty"`
+	Rationale string `json:"rationale,omitempty"`
+	Mutating  bool   `json:"mutating"`
+	Status    Status `json:"status"`
+	ResultID  string `json:"result_id,omitempty"`
+}
+
+// readClasses are the classes whose checks are read-only when issued with a
+// safe method. Anything outside this set is treated as mutating.
+var readClasses = map[string]bool{
+	"broken-access-control":  true,
+	"sql-injection":          true,
+	"reflected-xss":          true,
+	"missing-authentication": true,
+	"exposed-secret":         true,
+	"exposed-service":        true,
+	"cve":                    true,
+	"misconfig":              true,
+}
+
+// Classify reports whether a test is mutating. It is non-mutating only when
+// the method is empty/GET/HEAD AND the class is a known read-oriented class.
+// Safety property: it defaults to mutating when uncertain (unknown class or
+// unknown/unsafe method), so an unrecognised test always requires approval.
+func Classify(class, method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "", "GET", "HEAD":
+	default:
+		return true
+	}
+	return !readClasses[CanonClass(class)]
+}
+
+// CanonTarget reduces a URL to lowercase scheme+host plus path, dropping the
+// query, fragment and a single trailing slash.
+func CanonTarget(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		s := strings.TrimSpace(raw)
+		if i := strings.IndexAny(s, "?#"); i >= 0 {
+			s = s[:i]
+		}
+		return strings.TrimSuffix(s, "/")
+	}
+	p := strings.TrimSuffix(u.EscapedPath(), "/")
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + p
+}
+
+// CanonClass normalizes a vulnerability-class string and maps common synonyms
+// to the canonical class the native checks emit. Unknown classes pass through
+// in normalized form. Mirrors the agent's mapping; exported so the execute
+// gate shares one implementation.
+func CanonClass(s string) string {
+	n := strings.ToLower(strings.TrimSpace(s))
+	n = strings.ReplaceAll(n, "_", "-")
+	n = strings.ReplaceAll(n, " ", "-")
+	switch n {
+	case "idor", "bola", "bfla":
+		return "broken-access-control"
+	case "missing-authentication", "missing-auth", "unauthenticated-access", "unauthenticated", "no-authentication", "no-auth":
+		return "missing-authentication"
+	case "sqli", "sql-injection":
+		return "sql-injection"
+	case "xss", "reflected-xss":
+		return "reflected-xss"
+	default:
+		return n
+	}
+}
+
+// Matches reports whether a requested (class, target, param) is covered by the
+// plan item. Payloads in the query string are ignored; a param-bound item only
+// matches its own param.
+func Matches(item Item, class, target, param string) bool {
+	return CanonClass(class) == CanonClass(item.Class) &&
+		CanonTarget(target) == CanonTarget(item.Target) &&
+		(item.Param == "" || item.Param == param)
+}
+
+// Merge appends proposed items whose (Class,Target,Param) is not already
+// present, preserving existing items and their Status.
+func Merge(existing, proposed []Item) []Item {
+	key := func(i Item) string {
+		return CanonClass(i.Class) + "\x00" + CanonTarget(i.Target) + "\x00" + i.Param
+	}
+	seen := make(map[string]bool, len(existing)+len(proposed))
+	out := make([]Item, 0, len(existing)+len(proposed))
+	for _, e := range existing {
+		seen[key(e)] = true
+		out = append(out, e)
+	}
+	for _, p := range proposed {
+		if seen[key(p)] {
+			continue
+		}
+		seen[key(p)] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// NewID returns a short random id (8 hex chars) usable as an approval reference.
+func NewID() string {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		panic("plan: crypto/rand unavailable: " + err.Error())
+	}
+	return hex.EncodeToString(b)
+}
