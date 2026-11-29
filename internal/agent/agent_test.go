@@ -2035,3 +2035,134 @@ func TestTestJWT_ClassIsToolDerived(t *testing.T) {
 	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
 	assert.Empty(t, ag.candidates)
 }
+
+// --- test_session -----------------------------------------------------------
+
+// sessionLoginPage returns a FakePage that serves a drivable login form whose
+// post-login session (and pre-submit baseline) both carry session=FIXED, so the
+// session identifier is NOT rotated on login (session fixation) and the authed
+// cookie is available for the invalidation probe.
+func sessionLoginPage() browserrecon.FakePage {
+	authed := browserrecon.Session{Cookies: []*http.Cookie{{Name: "session", Value: "FIXED"}}}
+	return browserrecon.FakePage{
+		Form: []browserrecon.FormField{
+			{Selector: "#u", Name: "username", Type: "text"},
+			{Selector: "#pw", Type: "password"},
+		},
+		LoginSession:   authed,
+		PreAuthSession: authed, // same session value before and after login -> fixation
+	}
+}
+
+// newSessionAgent builds an execute-phase agent wired to a FakeBrowser and an
+// httptest server that honours session=FIXED forever (so a captured session
+// survives the engagement's logout -> invalidation finding) and is
+// body-shape-distinct from the no-cookie response (a valid oracle). The account
+// carries a BrowserLogin whose Logout path "/logout" the fake serves. It returns
+// the agent, the protected target, and the fake browser.
+func newSessionAgent(t *testing.T, items []plan.Item, withLogin bool) (*Agent, string, *browserrecon.FakeBrowser) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("session"); err == nil && c.Value == "FIXED" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("TOP SECRET DASHBOARD DATA for the signed-in user"))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("please log in"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+
+	target := srv.URL + "/account"
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{
+		srv.URL + "/login":  sessionLoginPage(),
+		target:              {}, // rendered first by Logout (carries the authed jar)
+		srv.URL + "/logout": {}, // the logout navigation target
+	})
+
+	var login config.LoginSpec
+	if withLogin {
+		login = config.LoginSpec{URL: srv.URL + "/login", Username: "u", Password: "p", Logout: "/logout"}
+	}
+	ag := New(nil, httpengine.New(nil, pol, 100), finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{target}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: items, Browser: fb, LoginSpec: login})
+	return ag, target, fb
+}
+
+// One browser login serves BOTH checks: with both classes approved, test_session
+// records a session-fixation finding (the SID never rotated) AND a
+// session-invalidation finding (the captured session survived logout), each
+// native-verified and active.
+func TestTestSession_RunsBothChecks(t *testing.T) {
+	// The target is only known after the server is up, so build with no plan and
+	// set the approved items (both classes) once the target is known.
+	ag, target, _ := newSessionAgent(t, nil, true)
+	ag.approvedPlan = []plan.Item{
+		{Class: "session-fixation", Target: target, Status: plan.StatusApproved},
+		{Class: "session-invalidation", Target: target, Status: plan.StatusApproved},
+	}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+
+	fs := ag.store.List()
+	classes := map[string]finding.Finding{}
+	for _, f := range fs {
+		classes[f.Class] = f
+	}
+	require.Contains(t, classes, "session-fixation", "a fixation finding must be stored")
+	require.Contains(t, classes, "session-invalidation", "an invalidation finding must be stored")
+	for _, c := range []string{"session-fixation", "session-invalidation"} {
+		assert.False(t, classes[c].Unverified, c+" is native-verified")
+		assert.True(t, classes[c].Active, c+" must be flagged active")
+		assert.NotEmpty(t, classes[c].Evidence, c+" must carry evidence")
+	}
+}
+
+// With no account carrying a BrowserLogin, test_session is a no-op: no login is
+// attempted, no finding is stored, and nothing crashes.
+func TestTestSession_NoBrowserLoginNoOp(t *testing.T) {
+	ag, target, fb := newSessionAgent(t, nil, false)
+	ag.approvedPlan = []plan.Item{
+		{Class: "session-fixation", Target: target, Status: plan.StatusApproved},
+		{Class: "session-invalidation", Target: target, Status: plan.StatusApproved},
+	}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+	assert.Empty(t, ag.store.List(), "no finding without a configured BrowserLogin")
+	assert.Empty(t, fb.Rendered, "no browser action without a configured BrowserLogin")
+	assert.NotContains(t, out, "refused")
+}
+
+// Only the approved class runs: with session-invalidation approved but NOT
+// session-fixation, the fixation check must be skipped (gate-refused silently),
+// so only the invalidation finding is stored even though the fixation condition
+// holds.
+func TestTestSession_OnlyApprovedClassRuns(t *testing.T) {
+	ag, target, _ := newSessionAgent(t, nil, true)
+	ag.approvedPlan = []plan.Item{
+		{Class: "session-invalidation", Target: target, Status: plan.StatusApproved},
+	}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+
+	fs := ag.store.List()
+	for _, f := range fs {
+		assert.NotEqual(t, "session-fixation", f.Class, "fixation is not approved and must not run")
+	}
+	var invFound bool
+	for _, f := range fs {
+		if f.Class == "session-invalidation" {
+			invFound = true
+		}
+	}
+	assert.True(t, invFound, "the approved invalidation check must run and record")
+	_ = out
+}

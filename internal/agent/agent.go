@@ -48,7 +48,7 @@ const discoverSystemPrompt = "You are an authorized security tester assessing on
 // already-approved plan. Each intrusive check is permitted only against an
 // approved plan item and is refused otherwise.
 const executeSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the EXECUTE phase. " +
-	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, test_ssti, test_open_redirect, test_crlf, test_nosqli, run_stack_check, run_dom_xss, record_finding. " +
+	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, test_ssti, test_open_redirect, test_crlf, test_nosqli, run_stack_check, run_dom_xss, test_session, record_finding. " +
 	"You run the already-approved test plan: each intrusive check is permitted only against an approved plan item and is refused otherwise. " +
 	"Method: for each approved item, run the matching check tool against its target (and param) — use run_stack_check for an approved native stack check (by its check_id), and run_dom_xss for an approved dom-xss item (by its target and param) — then call record_finding only for issues you have verified. " +
 	"Use the exact in-scope URLs and hosts from the approved plan and never invent or guess out-of-scope hosts. " +
@@ -139,6 +139,12 @@ type Agent struct {
 	// lifecycle: the caller builds it, injects the session and Closes it.
 	browser browserrecon.Browser
 
+	// loginSpec is the engagement's browser-login form (config.BrowserLogin),
+	// threaded in so the execute-phase test_session tool can log in with the
+	// engagement's own account to run the session-lifecycle checks. The zero value
+	// (empty URL) means no login is configured, so test_session is a no-op.
+	loginSpec config.LoginSpec
+
 	// Tech fingerprinting (Task 7). techProfiles are the per-host fingerprints
 	// detected in discover (threaded in so run_nuclei can target additively and
 	// the discover model sees a per-host tech summary); kb is the fingerprint
@@ -196,6 +202,11 @@ type PhaseOptions struct {
 	// execute proceeds exactly as before. The caller owns its lifecycle (builds it,
 	// injects the session, and Closes it after the run).
 	Browser browserrecon.Browser
+	// LoginSpec is the engagement's browser-login form (config.BrowserLogin). The
+	// execute-phase test_session tool logs in with it (and out, via LoginSpec.Logout)
+	// to run the session-lifecycle checks. The zero value (empty URL) means no login
+	// is configured, so test_session is a no-op.
+	LoginSpec config.LoginSpec
 	// AllowDestructive is the engagement's allow_destructive kill-switch. A
 	// mutating http_request is refused unless it is true (in addition to an
 	// approved mutating plan item). Default false.
@@ -268,7 +279,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, allowDestructive: phaseOpts.AllowDestructive,
+		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, allowDestructive: phaseOpts.AllowDestructive,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }

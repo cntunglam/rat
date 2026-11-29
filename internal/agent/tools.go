@@ -107,6 +107,16 @@ const domXSSClass = "dom-xss"
 // gate or the recorded class to a different, separately-approved class.
 const jwtForgeryClass = "jwt-forgery"
 
+// sessionFixationClass and sessionInvalidationClass are the tool-derived
+// vulnerability classes for the test_session checks. The gates and recorded
+// findings ALWAYS use these constants, NEVER a model argument (test_session
+// exposes no class arg), so the model cannot steer either gate or the recorded
+// class.
+const (
+	sessionFixationClass     = "session-fixation"
+	sessionInvalidationClass = "session-invalidation"
+)
+
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
 // hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
@@ -118,6 +128,20 @@ func runDOMXSSDef() llm.ToolDef {
 	return llm.ToolDef{Name: "run_dom_xss",
 		Description: "Run an approved DOM-XSS check against a page parameter (execute phase): a real browser injects a uniquely-marked, non-destructive payload into the parameter and confirms whether it executes in a DOM sink. Permitted only for an approved plan item matching (dom-xss, target, param); refused otherwise. A confirmed execution records a native-verified finding.",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"},"param":{"type":"string"}},"required":["target","param"]}`)}
+}
+
+// testSessionDef is the execute-phase tool the model uses to RUN the approved
+// session-lifecycle checks against one protected endpoint. It performs ONE
+// browser login with the engagement's own account (and a logout) — benign and
+// non-destructive, so it is NOT behind allow_destructive. The two checks it runs
+// (session-fixation, session-invalidation) are each hard-gated in dispatch: a
+// check runs only when an approved plan item covers its tool-derived class and
+// the target. It is advertised ONLY in execute and ONLY when a browser is
+// available, so it lives outside the always-on toolDefs set.
+func testSessionDef() llm.ToolDef {
+	return llm.ToolDef{Name: "test_session",
+		Description: "Run the approved session-lifecycle checks against a protected endpoint (execute phase): it logs in with the engagement's OWN account once and tests session fixation (was the session id rotated on login?) and session invalidation (does the session survive logout?). Non-destructive (it only logs the engagement account in and out). Each check runs only for an approved plan item matching its class (session-fixation / session-invalidation) and the target; a confirmed weakness records a native-verified finding.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}`)}
 }
 
 // discoverTools and executeTools name the tools each phase exposes. discover is
@@ -162,7 +186,7 @@ func toolDefsFor(phase string) []llm.ToolDef {
 func (a *Agent) toolDefsForPhase() []llm.ToolDef {
 	defs := toolDefsFor(a.phase)
 	if a.phase == "execute" && a.browser != nil {
-		defs = append(defs, runDOMXSSDef())
+		defs = append(defs, runDOMXSSDef(), testSessionDef())
 	}
 	return defs
 }
@@ -441,7 +465,7 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		return p.URL, tc.Name + " " + safeMethod(p.Method) + " " + llm.RedactURL(p.URL), ""
 	case "test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli":
 		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
-	case "test_jwt":
+	case "test_jwt", "test_session":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
 	case "run_dom_xss":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
@@ -813,6 +837,57 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		// (Unverified=false) — never a model-asserted claim.
 		id := a.recordDOMXSSFinding(ctx, args.Target, args.Param, ev)
 		return marshal(map[string]any{"recorded": id, "class": domXSSClass})
+	case "test_session":
+		var args struct {
+			Target string `json:"target"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// No-op (nil, no finding, no crash) unless BOTH a browser and a configured
+		// engagement login are present: without a login nothing can be exercised.
+		if a.browser == nil || a.loginSpec.URL == "" {
+			return `{"result":"session checks skipped: no browser or configured browser login"}`, nil
+		}
+		// ONE browser login serves both checks: it yields the post-login session
+		// (res.Session) AND the pre-submit baseline (res.PreAuth). A login error is
+		// a no-op (no finding, no crash) — never a probe or a claim.
+		res, err := browserrecon.LoginWithBaseline(ctx, a.browser, a.loginSpec)
+		if err != nil {
+			return `{"result":"session checks skipped: engagement login did not complete"}`, nil
+		}
+		recorded := []map[string]string{}
+		// session-fixation: gated on the tool-derived class (never a model arg).
+		// Run only when an approved plan item covers it; it makes NO network request.
+		if ref := a.executeGate(sessionFixationClass, args.Target, ""); ref == "" {
+			f, ferr := checks.CheckSessionFixation(res.PreAuth, res.Session)
+			if ferr != nil {
+				return "", ferr
+			}
+			if f.Class != "" {
+				id := a.recordSessionFinding(ctx, f, args.Target)
+				recorded = append(recorded, map[string]string{"recorded": id, "class": f.Class})
+			}
+		}
+		// session-invalidation: gated on the tool-derived class. The logout closure
+		// logs the SAME engagement session out via the discovered anchor or the
+		// configured LoginSpec.Logout path; the check replays the captured cookies
+		// afterwards to see whether the session survived.
+		if ref := a.executeGate(sessionInvalidationClass, args.Target, ""); ref == "" {
+			logout := func(c context.Context) error {
+				_, lerr := browserrecon.Logout(c, a.browser, args.Target, browserrecon.LogoutOptions{Path: a.loginSpec.Logout})
+				return lerr
+			}
+			f, ferr := checks.CheckSessionInvalidation(ctx, a.eng, args.Target, res.Session.Cookies, logout)
+			if ferr != nil {
+				return "", ferr
+			}
+			if f.Class != "" {
+				id := a.recordSessionFinding(ctx, f, args.Target)
+				recorded = append(recorded, map[string]string{"recorded": id, "class": f.Class})
+			}
+		}
+		return marshal(map[string]any{"recorded": recorded})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
 		for _, f := range sensitive {
@@ -955,6 +1030,21 @@ func (a *Agent) recordDOMXSSFinding(ctx context.Context, target, param string, e
 // since it is produced by executing an approved plan item; its natively built
 // Unverified flag, redacted evidence and metadata are preserved as-is.
 func (a *Agent) recordJWTFinding(ctx context.Context, f finding.Finding) string {
+	f.Active = true
+	return a.store.Add(ctx, f)
+}
+
+// recordSessionFinding stores a session-lifecycle check result directly,
+// mirroring recordJWTFinding / recordDOMXSSFinding: the natively built finding
+// (its Unverified flag defaults false — backed by a native check — and its
+// redacted, cookie-value-free evidence) is preserved, marked Active since it is
+// produced by executing an approved plan item. The session-fixation finding
+// carries no endpoint of its own (it makes no request), so the probed target is
+// attached (redacted) when Endpoint is empty, keeping the finding addressable.
+func (a *Agent) recordSessionFinding(ctx context.Context, f finding.Finding, target string) string {
+	if f.Endpoint == "" {
+		f.Endpoint = llm.RedactURL(target)
+	}
 	f.Active = true
 	return a.store.Add(ctx, f)
 }

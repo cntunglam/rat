@@ -79,6 +79,16 @@ var readClasses = map[string]bool{
 	// nothing, so a dom-xss proposal is accepted by `approve --all-safe` and the
 	// default-safe model gate.
 	"dom-xss": true,
+	// "session-fixation": logs in with the engagement's own account and only
+	// COMPARES the pre- and post-login session cookie (no network request); it is
+	// non-destructive, so a session-fixation proposal is accepted by `approve
+	// --all-safe` and the default-safe model gate.
+	"session-fixation": true,
+	// "session-invalidation": logs in and out with the engagement's own account
+	// and only READS whether the captured session still authenticates via safe GET
+	// probes; it is non-destructive, so a session-invalidation proposal is accepted
+	// by `approve --all-safe` and the default-safe model gate.
+	"session-invalidation": true,
 }
 
 // switchGatedClasses are recognized read-only (GET-replay) classes whose checks
@@ -171,6 +181,12 @@ func CanonClass(s string) string {
 		return "nosql-injection"
 	case "jwt", "jwt-forgery", "jwt-forgery-replay", "jwt-token-forgery":
 		return "jwt-forgery"
+	// The underscore spellings are already normalised to hyphens above; the
+	// explicit cases document the two canonical session-lifecycle classes.
+	case "session-fixation", "session-fixation-attack":
+		return "session-fixation"
+	case "session-invalidation", "broken-session-invalidation", "session-not-invalidated":
+		return "session-invalidation"
 	default:
 		return n
 	}

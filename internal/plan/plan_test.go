@@ -79,6 +79,28 @@ func TestAutoApprovable_ExcludesSwitchGatedJWTForgery(t *testing.T) {
 	assert.False(t, AutoApprovable(Item{Class: "sql-injection", Target: "https://x/i", Mutating: true}))
 }
 
+// The two session-lifecycle classes are non-mutating (GET-replay checks) and
+// NOT switch-gated, so they classify non-mutating and ride the `approve
+// --all-safe` sweep (AutoApprovable true) exactly like any other read class.
+func TestPlan_SessionClassesAutoApprovable(t *testing.T) {
+	for _, spelling := range []string{"session-fixation", "session_fixation"} {
+		assert.Equal(t, "session-fixation", CanonClass(spelling), spelling)
+	}
+	for _, spelling := range []string{"session-invalidation", "session_invalidation"} {
+		assert.Equal(t, "session-invalidation", CanonClass(spelling), spelling)
+	}
+
+	for _, class := range []string{"session-fixation", "session-invalidation"} {
+		assert.False(t, Classify(class, "GET"), class+" is non-mutating at GET")
+		assert.False(t, Classify(class, ""), class+" is non-mutating at empty method")
+		assert.False(t, IsSwitchGated(class), class+" must NOT be switch-gated")
+
+		it := Item{Class: class, Target: "https://x/me", Status: StatusProposed, Mutating: Classify(class, "GET")}
+		assert.False(t, it.Mutating, class+" item is stored non-mutating")
+		assert.True(t, AutoApprovable(it), class+" must be swept up by approve --all-safe")
+	}
+}
+
 func TestCanonTarget_StripsQueryAndTrailingSlash(t *testing.T) {
 	assert.Equal(t, "http://h/a", CanonTarget("http://H/a/?q=1"))
 	assert.Equal(t, "http://h", CanonTarget("http://h/"))
