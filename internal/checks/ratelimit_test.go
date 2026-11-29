@@ -126,6 +126,15 @@ func TestCheckRateLimit_NoThrottle_Finding(t *testing.T) {
 	assert.Empty(t, f.Verification)
 	assert.Equal(t, base+"/login", f.Endpoint)
 	assert.Len(t, f.Evidence, DefaultRateLimitOptions().N)
+	// Each proof item shows the ACTUAL replayed method (POST, not a hardcoded GET)
+	// and records its per-attempt elapsed time; the redacted request keeps no body
+	// or headers (which would carry the password / CSRF token).
+	for i, ev := range f.Evidence {
+		assert.Equal(t, "POST", ev.Request.Method, "proof %d must show the real replay method (POST), not GET", i)
+		assert.Empty(t, ev.Request.Body, "proof %d must drop the request body", i)
+		assert.Empty(t, ev.Request.Headers, "proof %d must keep no request headers", i)
+		assert.Regexp(t, `elapsed [0-9]+\.[0-9]+ms`, ev.Note, "proof %d must record its per-attempt timing", i)
+	}
 	// guard (bad + malformed) + N loop attempts; only bad-creds reach the auth check.
 	mu.Lock()
 	assert.Equal(t, DefaultRateLimitOptions().N+1, reached) // 1 guard bad-creds + N loop

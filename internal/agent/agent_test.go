@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lamcao/aipentest/internal/audit"
 	"github.com/lamcao/aipentest/internal/browserrecon"
@@ -2353,4 +2354,100 @@ func TestTestRateLimit_ClassIsToolDerived(t *testing.T) {
 	assert.Contains(t, out, "missing-rate-limit", "the gate must refuse for the tool-derived missing-rate-limit class, not the model's class arg")
 	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
 	assert.Empty(t, fb.Rendered, "no login on a gate refusal")
+}
+
+// End-to-end success path for the tool glue: allow_destructive on, an approved
+// missing-rate-limit item for the login page, a FakeBrowser whose login yields a
+// capture pointing at an API endpoint that never throttles. test_rate_limit must
+// capture -> CheckRateLimit -> recordRateLimitFinding, record exactly one proven
+// (not concern) missing-rate-limit finding whose Endpoint is the replayed API
+// URL, and the PhaseOptions.RateLimitN override must reach opts.N (so exactly that
+// many bad-credential replays are sent past the guard).
+func TestTestRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
+	const replayN = 3
+	var mu sync.Mutex
+	var badCredsHits int // requests with BOTH username and password (the auth-check path)
+	// The replay target distinguishes a malformed probe (missing password -> 400)
+	// from a bad-credentials probe (401) so the reach-the-auth-check guard passes,
+	// and it NEVER throttles, so CheckRateLimit proves a missing brake. A small
+	// fixed delay on the 401 path keeps the baseline deterministic so the 3x
+	// latency brake cannot trip on sub-millisecond loopback jitter.
+	writeJSON := func(w http.ResponseWriter, status int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		if json.NewDecoder(r.Body).Decode(&m) != nil {
+			writeJSON(w, http.StatusBadRequest, `{"error":"bad request"}`)
+			return
+		}
+		user, _ := m["username"].(string)
+		pass, _ := m["password"].(string)
+		if user == "" || pass == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"username and password are required"}`)
+			return
+		}
+		mu.Lock()
+		badCredsHits++
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid username or password"}`)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+
+	loginURL := srv.URL + "/login"         // the browser login PAGE (the gate/record target)
+	apiURL := srv.URL + "/rest/user/login" // the captured request the check replays (distinct from the page)
+	// A capture whose SubmittedUser is set and present in the body, pointing at the
+	// in-scope API endpoint. The default FakePage capture points off-scope and
+	// leaves SubmittedUser empty, so it must be set explicitly.
+	page := sessionLoginPage()
+	page.CapturedLogin = &browserrecon.LoginRequest{
+		URL:           apiURL,
+		Method:        "POST",
+		ContentType:   "application/json",
+		Body:          `{"username":"alice","password":"realpw"}`,
+		Headers:       map[string]string{"Content-Type": "application/json"},
+		UserField:     "username",
+		SubmittedUser: "alice",
+	}
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{loginURL: page})
+	eng := httpengine.New(nil, pol, 100)
+	login := config.LoginSpec{URL: loginURL, Username: "u", Password: "p"}
+	ag := New(nil, eng, finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: nil, Browser: fb, LoginSpec: login, AllowDestructive: true, RateLimitN: replayN})
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit", Target: loginURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, "recorded")
+	assert.Contains(t, out, "missing-rate-limit")
+
+	// Exactly one missing-rate-limit finding, and it must be PROVEN (not a concern:
+	// a degrade would also carry class missing-rate-limit).
+	var recorded []finding.Finding
+	for _, f := range ag.store.List() {
+		if f.Class == "missing-rate-limit" {
+			recorded = append(recorded, f)
+		}
+	}
+	require.Len(t, recorded, 1, "exactly one missing-rate-limit finding must be recorded")
+	rec := recorded[0]
+	require.False(t, rec.Unverified, "the proven finding must not be marked unverified (concern note: %v)", rec.Evidence)
+	assert.Empty(t, rec.Verification, "a proven finding carries no concern verification")
+	assert.True(t, rec.Active, "a finding produced by executing an approved plan item is active")
+	// Endpoint is the replayed API URL (redacted), discriminable from the login page.
+	assert.Equal(t, llm.RedactURL(apiURL), rec.Endpoint)
+
+	// The RateLimitN override reached opts.N: replayN proof items, and the server
+	// saw exactly 1 guard bad-creds probe + replayN loop attempts past the guard.
+	assert.Len(t, rec.Evidence, replayN, "proof must hold exactly RateLimitN attempts")
+	mu.Lock()
+	assert.Equal(t, replayN+1, badCredsHits, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard bad-creds probe)")
+	mu.Unlock()
 }

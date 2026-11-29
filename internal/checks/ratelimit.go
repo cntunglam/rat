@@ -51,8 +51,9 @@ var lockoutPhrases = []string{"too many", "rate limit", "locked", "try again lat
 // never a finding and never a Go error for an expected condition. The FIRST
 // throttle signal returns a zero Finding{} (a brake is present).
 //
-// Evidence carries no credentials and no CSRF token: only method, redacted URL,
-// and response status/body/timing (via redactedEvidence). The captured Body
+// Evidence carries no credentials and no CSRF token: only the real replay
+// method, redacted URL, and response status/body plus per-attempt timing (via
+// rateLimitEvidence). The captured Body
 // holds the real password and is used only to build the replay bodies locally;
 // it is never logged nor placed in a finding or error.
 func CheckRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserrecon.LoginRequest, opts RateLimitOptions) (finding.Finding, error) {
@@ -124,7 +125,7 @@ func CheckRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserreco
 			_ = why
 			return finding.Finding{}, nil // a brake is present; stop early, no finding
 		}
-		proof = append(proof, redactedEvidence(fmt.Sprintf("attempt %d/%d: failed login rejected with no throttle signal (status %d)", i+1, opts.N, ev.Response.Status), red, ev))
+		proof = append(proof, rateLimitEvidence(fmt.Sprintf("attempt %d/%d: failed login rejected with no throttle signal (status %d)", i+1, opts.N, ev.Response.Status), method, red, elapsed, ev))
 	}
 
 	// 5. N clean attempts, guard passed: the login endpoint has no brake.
@@ -332,5 +333,22 @@ func rateLimitFinding(redactedURL string, n int, proof []finding.Evidence) findi
 		Consequence: fmt.Sprintf("The login endpoint accepted %d consecutive failed authentication attempts with no throttling, lockout, or slowdown, so an attacker can brute-force passwords or stuff leaked credentials at full speed.", n),
 		Remediation: "Rate-limit failed login attempts per account and per source IP (e.g. exponential backoff, a temporary lockout, or a CAPTCHA after a few failures) and return a throttling response (429 with Retry-After) once the threshold is exceeded.",
 		Evidence:    proof,
+	}
+}
+
+// rateLimitEvidence captures one replay attempt's outcome for the proof. Unlike
+// jwtforgery.redactedEvidence (which records a hardcoded GET for its token
+// probes), it records the ACTUAL replay method — the captured login method, i.e.
+// POST — so the proof's evidence matches the finding's thesis that the login
+// POST was replayed unthrottled, and it records the per-attempt elapsed time (in
+// the Note) behind the no-throttle brake decision. Redaction is identical: the
+// request is reduced to method + redacted URL (the Body carries the password and
+// any CSRF token, so it is dropped; no headers are kept), and only the response
+// status and body are retained.
+func rateLimitEvidence(note, method, redactedURL string, elapsed time.Duration, ev finding.Evidence) finding.Evidence {
+	return finding.Evidence{
+		Request:  finding.CapturedRequest{Method: method, URL: redactedURL},
+		Response: finding.CapturedResponse{Status: ev.Response.Status, Body: ev.Response.Body},
+		Note:     fmt.Sprintf("%s (elapsed %.2fms)", note, float64(elapsed.Microseconds())/1000.0),
 	}
 }
