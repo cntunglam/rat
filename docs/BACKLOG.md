@@ -127,3 +127,22 @@ Key decisions already made:
 - **State/adapter:** one server process per engagement owning the engine/store/surface; construct an engagement-scoped `Agent` and drive `dispatch` to reuse gating/redaction/audit.
 
 Open for the plan: MCP transport + Elicitation UX; the `propose_action`/`record_finding` replacement that preserves `Unverified`/`Verification` partitioning; confirm the Go MCP library supports Resources before committing the skill to scope.
+
+## A04 Insecure Design — design-review / threat-model skill (coding-agent-driven)
+
+Design flaws (no rate limit on reset/OTP, server trusts a client-sent `price`, missing tenant/authz checks, skippable workflow steps, recoverable credentials) are the source of many of the worst breaches — and are mostly **NOT findable by black-box runtime scanning** (the code works as designed; the design is wrong). They need threat modeling + abuse cases + a design review: design context + human-grade reasoning, not a bug pattern.
+
+The **MCP / coding-agent direction (model B) is the natural home:** a coding agent that is *building* the app has the code/intent/data-model a black-box tool never sees. Ship a **threat-model / design-review skill** (via Skills-over-MCP) the coding agent runs over the design + diff: STRIDE-style trust-boundary/data-flow reasoning, abuse-case generation, and ASVS-requirement checks — flagging design flaws for **human triage** (review-tier, not auto-findings). Additive to the runtime Top-10 checks; depends on the MCP layer. *(Raised 2026-11-29.)*
+
+## A08 Integrity Failures — deserialization + supply-chain (thin today: subdomain-takeover only)
+
+### Deserialization test — kill-switch-gated (the established `allow_destructive` pattern)
+Insecure deserialization of attacker-controlled data is a common, high-impact, often **pre-auth RCE** (Python `pickle`, PHP `unserialize`/POP chains, Java `ObjectInputStream`/gadgets, .NET `BinaryFormatter`/ViewState, Ruby `Marshal`, `node-serialize`).
+- **Switch OFF (default) → passive concern only:** recognize serialized blobs in cookies/params/bodies by format signature (Java `rO0`/`AC ED`, PHP `O:`/`a:`, .NET `__VIEWSTATE`, Python pickle opcodes, Ruby Marshal) and surface as **review-tier concerns** — no payload sent.
+- **Switch ON (dev/staging/local; forced off on production) → active proof:** send a crafted deserialization payload carrying a **benign out-of-band canary** (collaborator DNS/HTTP callback, or a timing marker) to PROVE code execution **non-destructively** — never a real destructive/exfil gadget. Gated behind `allow_destructive` because deserializing a gadget chain is code-execution-capable and can crash the app. Same conservative, benign-marker, proof-based discipline as the other active checks. Needs an out-of-band collaborator capability (new infra) for the active path.
+
+### Supply-chain / integrity — passive checks (non-destructive)
+- **Missing Subresource Integrity (SRI)** on third-party `<script>`/`<link>` (frontend recon already has the hook).
+- **Vulnerable component versions** (overlaps nuclei + tech fingerprinting).
+- **Exposed CI/build config / `.git`** (overlaps source-secret scan).
+True build-pipeline / dependency integrity (SBOM, signatures, provenance) stays a **source-side SAST/SCA** concern, out of a black-box runtime agent's reach. *(Raised 2026-11-29.)*
