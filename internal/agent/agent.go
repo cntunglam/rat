@@ -145,6 +145,13 @@ type Agent struct {
 	// (empty URL) means no login is configured, so test_session is a no-op.
 	loginSpec config.LoginSpec
 
+	// reauthBrowser re-establishes the shared execute browser's authenticated
+	// identity. test_session's login (RenderLive resets the jar) and its
+	// invalidation logout both clobber the identity run_dom_xss depends on, so
+	// test_session calls this afterwards to restore it. Nil-safe: nil means no
+	// restore hook (the shared browser is left as the checks left it).
+	reauthBrowser func(context.Context)
+
 	// Tech fingerprinting (Task 7). techProfiles are the per-host fingerprints
 	// detected in discover (threaded in so run_nuclei can target additively and
 	// the discover model sees a per-host tech summary); kb is the fingerprint
@@ -207,6 +214,12 @@ type PhaseOptions struct {
 	// to run the session-lifecycle checks. The zero value (empty URL) means no login
 	// is configured, so test_session is a no-op.
 	LoginSpec config.LoginSpec
+	// ReauthBrowser re-authenticates the shared execute Browser after test_session's
+	// session-lifecycle checks (which reset the browser jar on login and log it out
+	// for the invalidation probe), so a later run_dom_xss runs authenticated again.
+	// Nil means no restore (e.g. no browser). The caller wires it to the same
+	// execute-browser authentication path it used to first authenticate the browser.
+	ReauthBrowser func(context.Context)
 	// AllowDestructive is the engagement's allow_destructive kill-switch. A
 	// mutating http_request is refused unless it is true (in addition to an
 	// approved mutating plan item). Default false.
@@ -279,7 +292,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, allowDestructive: phaseOpts.AllowDestructive,
+		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }

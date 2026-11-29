@@ -2166,3 +2166,94 @@ func TestTestSession_OnlyApprovedClassRuns(t *testing.T) {
 	assert.True(t, invFound, "the approved invalidation check must run and record")
 	_ = out
 }
+
+// With NEITHER session class approved, test_session must not touch the shared
+// execute browser at all: no login, no render, no identity reset — so it never
+// clobbers the identity a later run_dom_xss relies on. The restore hook must also
+// not fire (nothing was changed to restore).
+func TestTestSession_NoLoginWhenNoClassApproved(t *testing.T) {
+	ag, target, fb := newSessionAgent(t, nil, true)
+	ag.approvedPlan = nil // neither session-fixation nor session-invalidation approved
+	reauthCalled := false
+	ag.reauthBrowser = func(context.Context) { reauthCalled = true }
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+	assert.Empty(t, fb.Rendered, "neither class approved: the shared browser must never render or log in")
+	assert.False(t, reauthCalled, "no login happened, so no identity restore must run")
+	assert.Empty(t, ag.store.List(), "no findings when nothing is approved")
+	assert.NotContains(t, out, "refused")
+}
+
+// After the session checks (whose login resets the jar and whose invalidation
+// logout logs the shared browser out), test_session must re-authenticate the
+// shared execute browser so a later run_dom_xss is logged in again. The restore
+// runs AFTER the checks, so the final action driven on the shared browser is a
+// fresh login.
+func TestTestSession_ReauthenticatesSharedBrowser(t *testing.T) {
+	ag, target, fb := newSessionAgent(t, nil, true)
+	ag.approvedPlan = []plan.Item{
+		{Class: "session-fixation", Target: target, Status: plan.StatusApproved},
+		{Class: "session-invalidation", Target: target, Status: plan.StatusApproved},
+	}
+	reauthCalled := false
+	ag.reauthBrowser = func(c context.Context) {
+		// The production hook re-authenticates the SHARED execute browser; model
+		// that by re-driving this same fake browser's login as the final action.
+		_, _ = browserrecon.Login(c, fb, ag.loginSpec)
+		reauthCalled = true
+	}
+
+	_, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+	assert.True(t, reauthCalled, "the shared browser must be re-authenticated after the session checks")
+	require.NotEmpty(t, fb.Rendered)
+	assert.Equal(t, ag.loginSpec.URL, fb.Rendered[len(fb.Rendered)-1],
+		"the final action on the shared browser must be the re-authentication login")
+}
+
+// The restore hook must fire even when the session login itself fails: it is
+// registered BEFORE LoginWithBaseline, so an identity half-reset by a failed
+// login (RenderLive clears the jar before the submit that then errors) is still
+// restored. One class is approved, so login is attempted; the login page is
+// removed so LoginWithBaseline errors.
+func TestTestSession_RestoresIdentityWhenLoginFails(t *testing.T) {
+	ag, target, fb := newSessionAgent(t, nil, true)
+	ag.approvedPlan = []plan.Item{
+		{Class: "session-fixation", Target: target, Status: plan.StatusApproved},
+	}
+	delete(fb.Pages, ag.loginSpec.URL) // LoginWithBaseline now errors (no login page)
+	reauthCalled := false
+	ag.reauthBrowser = func(context.Context) { reauthCalled = true }
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+	assert.True(t, reauthCalled, "the restore hook must fire even when the session login fails")
+	assert.Empty(t, ag.store.List(), "a failed login records nothing")
+	assert.NotContains(t, out, "refused")
+}
+
+// Closure threading for the invalidation confirm step: when the engagement's
+// logout leaves the browser's jar STILL carrying the live session cookie (a
+// silently-failed logout), the post-logout cookies authenticate, so the check
+// must treat invalidation as inconclusive and record NO finding. This exercises
+// the real test_session -> Logout -> CheckSessionInvalidation path end to end.
+func TestTestSession_LogoutIneffectiveNoInvalidationFinding(t *testing.T) {
+	ag, target, fb := newSessionAgent(t, nil, true)
+	ag.approvedPlan = []plan.Item{
+		{Class: "session-invalidation", Target: target, Status: plan.StatusApproved},
+	}
+	// The /logout page's post-navigation session STILL carries session=FIXED, so
+	// Logout returns the live cookie: logout did not deauthenticate.
+	base := strings.TrimSuffix(target, "/account")
+	fb.Pages[base+"/logout"] = browserrecon.FakePage{
+		Sess: browserrecon.Session{Cookies: []*http.Cookie{{Name: "session", Value: "FIXED"}}},
+	}
+
+	_, err := ag.dispatch(context.Background(), call("1", "test_session", map[string]string{"target": target}))
+	require.NoError(t, err)
+	for _, f := range ag.store.List() {
+		assert.NotEqual(t, "session-invalidation", f.Class,
+			"logout did not deauthenticate (post-logout cookies still work): invalidation is inconclusive, no finding")
+	}
+}

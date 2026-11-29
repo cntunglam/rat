@@ -13,7 +13,7 @@ v1a covered token auth (JWT forgery). v1b covers **session-cookie** auth — the
 ## Settled decisions (parent design + user, 2026-11-29)
 
 - **Browser login-replay primitive**, reusing `browserrecon.Login`.
-- **Approval tier = ordinary (option B):** `session-fixation` and `session-invalidation` are **non-mutating** classes, **auto-approvable** under the `--all-safe` sweep when the browser is enabled. **NOT** behind `allow_destructive`; they **run on production** (login/logout with the engagement's own creds is authorized and non-destructive). No new plan machinery.
+- **Approval tier = ordinary (option B):** `session-fixation` and `session-invalidation` are **non-mutating** classes, **auto-approvable** under the `--all-safe` sweep when the browser is enabled. No new plan machinery. The *checks themselves* are non-destructive (login/logout with the engagement's own creds). **CORRECTION (whole-branch review, 2026-11-29):** they nonetheless run **dev/staging/local only, never on production**, because they require the execute browser, and the execute browser is forced off unless `allow_destructive` is set. That browser gate is an **independent** safety requirement: the CDP Fetch interceptor cannot gate WebSocket/preconnect traffic (the known scope-leak residual, `KnownScopeLimitation`), so the browser — and therefore `test_session` — is dev/staging-only. The class being "non-mutating / auto-approvable" governs plan approval, not whether the browser launches; do NOT read it as "runs on production".
 - **Fixation scope = server-rotation variant** (does the server issue a new session id when you authenticate?). The attacker-plants-an-id variant is **out of scope** — `browserrecon.Login` calls `resetIdentity()` which wipes any pre-planted id, so that variant cannot be driven through this primitive.
 
 ## Browser-primitive changes (the foundation)
@@ -51,7 +51,7 @@ From one continuous `Login`, compare the session cookie's **pre-submit** value v
 ## Report & phases
 - Findings native-verified (`Unverified:false`), High.
 - **Discover:** detect session-cookie auth (a session-cookie set by the login / present on authenticated traffic) and propose `session-fixation` / `session-invalidation` items when the browser is enabled and a `BrowserLogin` is configured. Items are ordinary non-mutating (auto-approvable).
-- **Execute:** run approved items (browser-enabled + approved-item; NOT `allow_destructive`).
+- **Execute:** run approved items when the execute browser exists and the item is approved. The execute browser exists only under `allow_destructive` (the scope-leak residual above), so in practice `test_session` runs **dev/staging/local only**; with `allow_destructive` off the browser is not launched and the operator sees a NOTE explaining that `run_dom_xss` and `test_session` are unavailable. The classes stay non-mutating/auto-approvable at the plan layer; that is independent of the browser gate.
 
 ## What's left to the builder
 - The exact shape of the `Login`/`SubmitForm` pre-auth exposure (new return struct vs added field) and updating existing call sites (phases.go:474,538).

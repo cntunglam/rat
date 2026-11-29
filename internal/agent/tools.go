@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -133,11 +134,13 @@ func runDOMXSSDef() llm.ToolDef {
 // testSessionDef is the execute-phase tool the model uses to RUN the approved
 // session-lifecycle checks against one protected endpoint. It performs ONE
 // browser login with the engagement's own account (and a logout) — benign and
-// non-destructive, so it is NOT behind allow_destructive. The two checks it runs
-// (session-fixation, session-invalidation) are each hard-gated in dispatch: a
-// check runs only when an approved plan item covers its tool-derived class and
-// the target. It is advertised ONLY in execute and ONLY when a browser is
-// available, so it lives outside the always-on toolDefs set.
+// non-destructive. The two checks it runs (session-fixation, session-invalidation)
+// are each hard-gated in dispatch: a check runs only when an approved plan item
+// covers its tool-derived class and the target. It is advertised ONLY in execute
+// and ONLY when the execute browser exists; that browser is itself gated behind
+// allow_destructive (the CDP interceptor cannot gate WebSocket/preconnect — the
+// known scope-leak residual), so test_session is effectively dev/staging-only and
+// never runs on production. It lives outside the always-on toolDefs set.
 func testSessionDef() llm.ToolDef {
 	return llm.ToolDef{Name: "test_session",
 		Description: "Run the approved session-lifecycle checks against a protected endpoint (execute phase): it logs in with the engagement's OWN account once and tests session fixation (was the session id rotated on login?) and session invalidation (does the session survive logout?). Non-destructive (it only logs the engagement account in and out). Each check runs only for an approved plan item matching its class (session-fixation / session-invalidation) and the target; a confirmed weakness records a native-verified finding.",
@@ -849,6 +852,25 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if a.browser == nil || a.loginSpec.URL == "" {
 			return `{"result":"session checks skipped: no browser or configured browser login"}`, nil
 		}
+		// Decide which checks are approved BEFORE touching the browser. Logging in
+		// drives the SHARED execute browser through LoginWithBaseline (RenderLive
+		// resets the cookie jar) and the invalidation logout, both of which wipe the
+		// identity run_dom_xss relies on. So log in ONLY when at least one session
+		// check is actually approved: a refused/unapproved test_session must never
+		// render or log in, and thus never clobber the shared browser's identity.
+		// executeGate is side-effect free, so computing both gates up front is safe.
+		fixRef := a.executeGate(sessionFixationClass, args.Target, "")
+		invRef := a.executeGate(sessionInvalidationClass, args.Target, "")
+		if fixRef != "" && invRef != "" {
+			return marshal(map[string]any{"recorded": []map[string]string{}})
+		}
+		// Whatever the checks do to the shared browser's identity (RenderLive reset
+		// at login, logout for the invalidation probe), restore it afterwards so a
+		// later run_dom_xss runs authenticated again. Registered BEFORE the login so
+		// every return path below (including a login or check error) still restores.
+		if a.reauthBrowser != nil {
+			defer a.reauthBrowser(ctx)
+		}
 		// ONE browser login serves both checks: it yields the post-login session
 		// (res.Session) AND the pre-submit baseline (res.PreAuth). A login error is
 		// a no-op (no finding, no crash) — never a probe or a claim.
@@ -857,10 +879,11 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return `{"result":"session checks skipped: engagement login did not complete"}`, nil
 		}
 		recorded := []map[string]string{}
-		// session-fixation: gated on the tool-derived class (never a model arg).
-		// Run only when an approved plan item covers it; it makes NO network request.
-		if ref := a.executeGate(sessionFixationClass, args.Target, ""); ref == "" {
-			f, ferr := checks.CheckSessionFixation(res.PreAuth, res.Session)
+		// session-fixation: gated on the tool-derived class (never a model arg). Run
+		// only when approved; it replays the identified session cookie against the
+		// target to confirm the cookie actually bears authentication before firing.
+		if fixRef == "" {
+			f, ferr := checks.CheckSessionFixation(ctx, a.eng, args.Target, res.PreAuth, res.Session)
 			if ferr != nil {
 				return "", ferr
 			}
@@ -871,12 +894,13 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		}
 		// session-invalidation: gated on the tool-derived class. The logout closure
 		// logs the SAME engagement session out via the discovered anchor or the
-		// configured LoginSpec.Logout path; the check replays the captured cookies
-		// afterwards to see whether the session survived.
-		if ref := a.executeGate(sessionInvalidationClass, args.Target, ""); ref == "" {
-			logout := func(c context.Context) error {
-				_, lerr := browserrecon.Logout(c, a.browser, args.Target, browserrecon.LogoutOptions{Path: a.loginSpec.Logout})
-				return lerr
+		// configured LoginSpec.Logout path and returns the POST-LOGOUT cookies; the
+		// check first confirms logout actually deauthenticated, then replays the
+		// captured cookies to see whether the session survived.
+		if invRef == "" {
+			logout := func(c context.Context) ([]*http.Cookie, error) {
+				s, lerr := browserrecon.Logout(c, a.browser, args.Target, browserrecon.LogoutOptions{Path: a.loginSpec.Logout})
+				return s.Cookies, lerr
 			}
 			f, ferr := checks.CheckSessionInvalidation(ctx, a.eng, args.Target, res.Session.Cookies, logout)
 			if ferr != nil {

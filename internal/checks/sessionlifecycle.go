@@ -17,17 +17,6 @@ import (
 // (an exact lookup in sessionCookieNames never would).
 const wordpressLoggedInPrefix = "wordpress_logged_in_"
 
-// isSessionCookieName reports whether a cookie name denotes a session
-// credential: an exact match against posture's sessionCookieNames set (which
-// already includes "token"), or the WordPress logged-in prefix.
-func isSessionCookieName(name string) bool {
-	lower := strings.ToLower(name)
-	if sessionCookieNames[lower] {
-		return true
-	}
-	return strings.HasPrefix(lower, wordpressLoggedInPrefix)
-}
-
 // sessionCookieValue returns the value of the named cookie in s, if present.
 func sessionCookieValue(s browserrecon.Session, name string) (string, bool) {
 	for _, c := range s.Cookies {
@@ -68,12 +57,21 @@ func identifySessionCookie(pre, post browserrecon.Session) (name string, ok bool
 // succeeded, so the identifier is not rotated on authentication and a
 // pre-authentication (attacker-planted) session id survives into the
 // authenticated session. It compares the pre-submit baseline against the
-// post-login session for the identified cookie and makes NO network request.
+// post-login session for the identified cookie.
 //
-// The finding never contains the cookie value: a session identifier is a
-// secret, and the proof is the fact that it was identical, carried by name
-// only.
-func CheckSessionFixation(pre, post browserrecon.Session) (finding.Finding, error) {
+// Name+value equality alone is not proof: a session-NAMED cookie need not be the
+// auth-bearing one (a plugin PHPSESSID on a WordPress site whose real auth is
+// wordpress_logged_in_*, or a token/auth cookie used for something else). So
+// after finding the unchanged cookie the check CONFIRMS it gates authentication —
+// it replays JUST that cookie (its pre-submit value) against target and requires
+// a success-shaped response that is body-shape-distinct from a no-cookie probe.
+// Only then is the finding emitted; a cookie that does not authenticate yields no
+// finding.
+//
+// The finding never contains the cookie value: a session identifier is a secret,
+// and the proof is the fact that it was identical (carried by name only) plus the
+// redacted replay evidence.
+func CheckSessionFixation(ctx context.Context, eng *httpengine.Engine, target string, pre, post browserrecon.Session) (finding.Finding, error) {
 	name, ok := identifySessionCookie(pre, post)
 	if !ok {
 		return finding.Finding{}, nil
@@ -89,15 +87,39 @@ func CheckSessionFixation(pre, post browserrecon.Session) (finding.Finding, erro
 		return finding.Finding{}, nil // rotated on authentication: correct behaviour
 	}
 
+	// Confirm the unchanged cookie actually bears authentication: replay JUST that
+	// cookie (its pre-submit value) and require a success-shaped response that is
+	// body-shape-distinct from a no-cookie probe. A session-named but non-auth
+	// cookie proves no fixation.
+	only := []*http.Cookie{{Name: name, Value: preVal}}
+	authEv, err := sessionProbe(ctx, eng, target, only)
+	if err != nil {
+		return finding.Finding{}, err
+	}
+	if !isSuccess(authEv) {
+		return finding.Finding{}, nil
+	}
+	noCookieEv, err := sessionProbe(ctx, eng, target, nil)
+	if err != nil {
+		return finding.Finding{}, err
+	}
+	if bodyShapeEquivalent(authEv.Response, noCookieEv.Response) {
+		return finding.Finding{}, nil // the cookie does not gate auth: no proof
+	}
+
+	red := llm.RedactURL(target)
 	return finding.Finding{
 		Title:       "Session identifier not rotated on authentication (session fixation)",
 		Class:       "session-fixation",
 		Severity:    "high",
+		Endpoint:    red,
 		Consequence: "The session cookie kept the same value across login, so a session identifier fixed before authentication (for example one planted on a victim) remains valid afterwards, letting an attacker who set the pre-login id ride the victim's authenticated session.",
 		Remediation: "Issue a fresh session identifier on every successful authentication (and on privilege changes), invalidating the pre-authentication session id, so no value chosen before login survives into the authenticated session.",
-		Evidence: []finding.Evidence{{
-			Note: "the session cookie " + name + " had the same value before and after a successful login; the session identifier was not rotated on authentication (value redacted)",
-		}},
+		Evidence: []finding.Evidence{
+			{Note: "the session cookie " + name + " had the same value before and after a successful login; the session identifier was not rotated on authentication (value redacted)"},
+			redactedEvidence("replaying only the unchanged session cookie "+name+" (its pre-submit value) returned success-shaped data: the cookie bears authentication", red, authEv),
+			redactedEvidence("the no-cookie probe returned a body-shape-distinct response (valid oracle)", red, noCookieEv),
+		},
 	}, nil
 }
 
@@ -108,14 +130,22 @@ func CheckSessionFixation(pre, post browserrecon.Session) (finding.Finding, erro
 // It first establishes an oracle: the captured cookies must return
 // success-shaped data that is body-shape-distinct from the no-cookie response,
 // else the endpoint cannot distinguish a live session from an anonymous one and
-// nothing can be proven. It then calls logout; if logout is unavailable
-// (ErrNoLogout) or errors, invalidation cannot be tested and no finding is
-// made. Finally it replays the SAME captured cookies: if that still succeeds and
-// matches the pre-logout authenticated response, the session survived logout.
+// nothing can be proven. It then calls logout (which returns the POST-LOGOUT
+// cookies); if logout is unavailable (ErrNoLogout) or errors, invalidation cannot
+// be tested and no finding is made.
+//
+// Crucially it then CONFIRMS logout actually deauthenticated before concluding
+// anything: it probes with the post-logout cookies, and if THOSE still
+// authenticate (a silently-failed logout — a nonce-less 200, a POST-only logout
+// hit with GET, a wrong anchor — leaves the session alive), the captured cookie
+// legitimately still working proves nothing, so the result is inconclusive and no
+// finding is made. Only when the post-logout cookies do NOT authenticate AND the
+// ORIGINAL captured cookies STILL authenticate is the finding emitted: that is
+// broken server-side invalidation.
 //
 // Cookie values never enter the finding; evidence carries only method, redacted
 // URL, status and body.
-func CheckSessionInvalidation(ctx context.Context, eng *httpengine.Engine, target string, authed []*http.Cookie, logout func(context.Context) error) (finding.Finding, error) {
+func CheckSessionInvalidation(ctx context.Context, eng *httpengine.Engine, target string, authed []*http.Cookie, logout func(context.Context) ([]*http.Cookie, error)) (finding.Finding, error) {
 	authedEv, err := sessionProbe(ctx, eng, target, authed)
 	if err != nil {
 		return finding.Finding{}, err
@@ -134,12 +164,29 @@ func CheckSessionInvalidation(ctx context.Context, eng *httpengine.Engine, targe
 		return finding.Finding{}, nil
 	}
 
-	// Run the engagement's logout. If it cannot be performed, we cannot test
-	// invalidation — no finding, no crash.
-	if err := logout(ctx); err != nil {
+	// Run the engagement's logout and capture the post-logout cookies. If it
+	// cannot be performed (ErrNoLogout) or errors, we cannot test invalidation —
+	// no finding, no crash.
+	postLogoutCookies, err := logout(ctx)
+	if err != nil {
 		return finding.Finding{}, nil
 	}
 
+	// CONFIRM logout deauthenticated: probe with the post-logout cookies. If those
+	// still authenticate (success-shaped and equivalent to the authed baseline),
+	// logout did NOT deauthenticate the live session, so the captured cookie still
+	// working proves nothing about server-side invalidation — inconclusive.
+	confirmEv, err := sessionProbe(ctx, eng, target, postLogoutCookies)
+	if err != nil {
+		return finding.Finding{}, err
+	}
+	if isSuccess(confirmEv) && bodyShapeEquivalent(authedEv.Response, confirmEv.Response) {
+		return finding.Finding{}, nil // logout did not take effect: inconclusive
+	}
+
+	// Logout deauthenticated the live session. Replay the ORIGINAL captured
+	// cookies: if they STILL authenticate, the server did not invalidate them
+	// server-side on logout.
 	postEv, err := sessionProbe(ctx, eng, target, authed)
 	if err != nil {
 		return finding.Finding{}, err

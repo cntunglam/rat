@@ -34,9 +34,10 @@ func (p FakePage) Session() Session               { return p.Sess }
 type FakeBrowser struct {
 	Pages map[string]FakePage
 
-	mu       sync.Mutex
-	Rendered []string // URLs passed to Render, in call order (including misses)
-	Injected Session  // last Session passed to SetSession
+	mu              sync.Mutex
+	Rendered        []string // URLs passed to Render, in call order (including misses)
+	Injected        Session  // last Session passed to SetSession
+	SetSessionCalls int      // number of SetSession calls (so a test can see the shared browser re-authenticated)
 
 	// DOMXSSSinks scripts the fake DOM-XSS prober: a param mapped to true is an
 	// UNESCAPED sink where an injected marker executes; any other param (false or
@@ -97,6 +98,7 @@ func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (SubmitResul
 func (f *FakeBrowser) SetSession(s Session) error {
 	f.mu.Lock()
 	f.Injected = s
+	f.SetSessionCalls++
 	f.mu.Unlock()
 	return nil
 }
