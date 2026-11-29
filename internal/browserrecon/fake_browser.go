@@ -14,10 +14,11 @@ type FakePage struct {
 	Sess       Session
 
 	// Login-form support (FormPage).
-	Form         []FormField
-	LoginSession Session         // returned by SubmitForm
-	Submitted    *FormSubmission // if non-nil, receives the submission
-	IndexLog     *[]int          // if non-nil, every SubmitFormByIndex index is appended
+	Form           []FormField
+	LoginSession   Session         // post-login Session returned by SubmitForm
+	PreAuthSession Session         // pre-submit baseline returned as SubmitResult.PreAuth
+	Submitted      *FormSubmission // if non-nil, receives the submission
+	IndexLog       *[]int          // if non-nil, every SubmitFormByIndex index is appended
 
 	FormList []Form // forms on the page (Page.Forms)
 }
@@ -85,11 +86,11 @@ func (f *FakeBrowser) Close() error { return nil }
 // records the submission there.
 func (p FakePage) FormFields() []FormField { return p.Form }
 
-func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (Session, error) {
+func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (SubmitResult, error) {
 	if p.Submitted != nil {
 		*p.Submitted = sub
 	}
-	return p.LoginSession, nil
+	return SubmitResult{Session: p.LoginSession, PreAuth: p.PreAuthSession}, nil
 }
 
 // SetSession makes FakeBrowser a SessionInjector; the value is kept in Injected.

@@ -31,6 +31,16 @@ type FormSubmission struct {
 	SubmitSelector          string
 }
 
+// SubmitResult is the outcome of driving a login form. Session is the
+// post-login session (unchanged from what Login historically returned); PreAuth
+// carries the cookies/storage present on the login page JUST BEFORE the
+// credentials were submitted, so a later check can compare the pre- and
+// post-authentication session (e.g. session fixation: did the SID rotate?).
+type SubmitResult struct {
+	Session Session
+	PreAuth Session
+}
+
 // FormPage is an optional extension of Page for pages whose forms can be
 // driven. Browser implementations that support login return pages
 // implementing it; Login fails closed when the page does not.
@@ -38,8 +48,9 @@ type FormPage interface {
 	Page
 	FormFields() []FormField
 	// SubmitForm fills and submits the form, waits for the resulting
-	// navigation, and returns the post-login session.
-	SubmitForm(ctx context.Context, sub FormSubmission) (Session, error)
+	// navigation, and returns the post-login session together with the
+	// pre-submit baseline (SubmitResult).
+	SubmitForm(ctx context.Context, sub FormSubmission) (SubmitResult, error)
 }
 
 // LiveFormPage is a FormPage that stays open (and holds the browser's render
@@ -89,6 +100,18 @@ var ErrUnsupported = errors.New("browserrecon: browser does not support this ope
 // requests are still gated by the interceptor and fall under the
 // KnownScopeLimitation preconnect residual.
 func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, error) {
+	res, err := LoginWithBaseline(ctx, b, spec)
+	if err != nil {
+		return Session{}, err
+	}
+	return res.Session, nil
+}
+
+// LoginWithBaseline runs the same flow as Login but returns both the post-login
+// Session and the pre-submit baseline (PreAuth) captured on the login page just
+// before the credentials were submitted. Login is a thin wrapper that discards
+// PreAuth. The empty-session failure guard applies to Session exactly as before.
+func LoginWithBaseline(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, error) {
 	// SAFETY (pre-navigation scope check): refuse an off-scope login URL before
 	// ANY navigation. Chrome opens a speculative connection to a navigation
 	// target before the Fetch interceptor can pause it (KnownScopeLimitation),
@@ -96,29 +119,29 @@ func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, erro
 	// implements ScopeGuard; the rod Render/RenderLive path re-checks defense-in-
 	// depth. The check lives here (in browserrecon), not only in the caller.
 	if sg, ok := b.(ScopeGuard); ok && !sg.InScope(spec.URL) {
-		return Session{}, fmt.Errorf("browserrecon: login url out of scope: %s", spec.URL)
+		return SubmitResult{}, fmt.Errorf("browserrecon: login url out of scope: %s", spec.URL)
 	}
 	var err error
 	if spec.Username, err = expandEnv(spec.Username); err != nil {
-		return Session{}, fmt.Errorf("browserrecon: login username: %w", err)
+		return SubmitResult{}, fmt.Errorf("browserrecon: login username: %w", err)
 	}
 	if spec.Password, err = expandEnv(spec.Password); err != nil {
-		return Session{}, fmt.Errorf("browserrecon: login password: %w", err)
+		return SubmitResult{}, fmt.Errorf("browserrecon: login password: %w", err)
 	}
 	var page Page
 	if lr, ok := b.(LiveRenderer); ok {
 		lp, err := lr.RenderLive(ctx, spec.URL)
 		if err != nil {
-			return Session{}, fmt.Errorf("browserrecon: load login page: %w", err)
+			return SubmitResult{}, fmt.Errorf("browserrecon: load login page: %w", err)
 		}
 		defer lp.Close()
 		page = lp
 	} else if page, err = b.Render(ctx, spec.URL); err != nil {
-		return Session{}, fmt.Errorf("browserrecon: load login page: %w", err)
+		return SubmitResult{}, fmt.Errorf("browserrecon: load login page: %w", err)
 	}
 	fp, ok := page.(FormPage)
 	if !ok {
-		return Session{}, fmt.Errorf("browserrecon: login page is not drivable: %w", ErrUnsupported)
+		return SubmitResult{}, fmt.Errorf("browserrecon: login page is not drivable: %w", ErrUnsupported)
 	}
 	fields := fp.FormFields()
 	sub := FormSubmission{
@@ -131,14 +154,14 @@ func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, erro
 	if sub.PassSelector == "" {
 		f := findPasswordField(fields)
 		if f == nil {
-			return Session{}, errors.New("browserrecon: no password field found on login page (set browser_login.pass_field)")
+			return SubmitResult{}, errors.New("browserrecon: no password field found on login page (set browser_login.pass_field)")
 		}
 		sub.PassSelector = f.Selector
 	}
 	if sub.UserSelector == "" {
 		f := findUserField(fields)
 		if f == nil {
-			return Session{}, errors.New("browserrecon: no username field found on login page (set browser_login.user_field)")
+			return SubmitResult{}, errors.New("browserrecon: no username field found on login page (set browser_login.user_field)")
 		}
 		sub.UserSelector = f.Selector
 	}
@@ -147,14 +170,15 @@ func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, erro
 			sub.SubmitSelector = f.Selector
 		}
 	}
-	sess, err := fp.SubmitForm(ctx, sub)
+	res, err := fp.SubmitForm(ctx, sub)
 	if err != nil {
-		return Session{}, fmt.Errorf("browserrecon: submit login form: %w", err)
+		return SubmitResult{}, fmt.Errorf("browserrecon: submit login form: %w", err)
 	}
+	sess := res.Session
 	if len(sess.Cookies) == 0 && len(sess.LocalStorage) == 0 && sess.BearerToken == "" {
-		return Session{}, errors.New("browserrecon: login produced no session (cookies, storage or token); treating as failed")
+		return SubmitResult{}, errors.New("browserrecon: login produced no session (cookies, storage or token); treating as failed")
 	}
-	return sess, nil
+	return res, nil
 }
 
 var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

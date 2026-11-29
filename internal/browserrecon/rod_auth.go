@@ -143,53 +143,54 @@ func (p *livePage) FormFields() []FormField {
 // SubmitForm fills and submits the form, waits for the network to settle and
 // returns the captured session. A page that still shows a password field, or
 // that ended on a browser error page, is reported as a failed login.
-func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (Session, error) {
+func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (SubmitResult, error) {
 	pg := p.page.Context(ctx).Timeout(30 * time.Second)
 	user, err := pg.Element(sub.UserSelector)
 	if err != nil {
-		return Session{}, fmt.Errorf("username field %q: %w", sub.UserSelector, err)
+		return SubmitResult{}, fmt.Errorf("username field %q: %w", sub.UserSelector, err)
 	}
 	pass, err := pg.Element(sub.PassSelector)
 	if err != nil {
-		return Session{}, fmt.Errorf("password field %q: %w", sub.PassSelector, err)
+		return SubmitResult{}, fmt.Errorf("password field %q: %w", sub.PassSelector, err)
 	}
 	// Baseline BEFORE submit so pre-login anonymous/CSRF cookies are not
-	// mistaken for a session.
+	// mistaken for a session; this snapshot is also returned as PreAuth so a
+	// later check can compare the pre- and post-authentication session.
 	before, _, _ := p.capture()
 	if err := user.Input(sub.UserValue); err != nil {
-		return Session{}, fmt.Errorf("fill username: %w", err)
+		return SubmitResult{}, fmt.Errorf("fill username: %w", err)
 	}
 	if err := pass.Input(sub.PassValue); err != nil {
-		return Session{}, fmt.Errorf("fill password: %w", err)
+		return SubmitResult{}, fmt.Errorf("fill password: %w", err)
 	}
 	// Pre-submit scope check on the form's real target. The Fetch gate aborts
 	// an off-scope POST, but Chrome opens a speculative connection to a
 	// navigation target BEFORE the request is interceptable (measured: 2
 	// connections reach an off-scope listener). Refuse to submit at all instead.
 	if err := p.checkFormAction(pg, pass, sub.SubmitSelector); err != nil {
-		return Session{}, err
+		return SubmitResult{}, err
 	}
 	wait := pg.WaitRequestIdle(500*time.Millisecond, nil, nil, nil)
 	if sub.SubmitSelector != "" {
 		btn, err := pg.Element(sub.SubmitSelector)
 		if err != nil {
-			return Session{}, fmt.Errorf("submit element %q: %w", sub.SubmitSelector, err)
+			return SubmitResult{}, fmt.Errorf("submit element %q: %w", sub.SubmitSelector, err)
 		}
 		// Submit programmatically rather than with a synthetic mouse click: a
 		// real pointer event lets Chrome's navigation predictor open a
 		// speculative preconnect to the form action, a connection the Fetch
 		// gate cannot pause.
 		if _, err := btn.Eval(`() => { if (this.form && this.form.requestSubmit) { this.form.requestSubmit(this.type === 'submit' ? this : undefined); } else { this.click(); } }`); err != nil {
-			return Session{}, fmt.Errorf("submit form: %w", err)
+			return SubmitResult{}, fmt.Errorf("submit form: %w", err)
 		}
 	} else if err := pg.Keyboard.Type(input.Enter); err != nil {
-		return Session{}, fmt.Errorf("press enter: %w", err)
+		return SubmitResult{}, fmt.Errorf("press enter: %w", err)
 	}
 	wait()
 	_ = pg.WaitLoad() // best effort: SPA logins may not navigate
 
 	if info, err := p.page.Info(); err == nil && strings.HasPrefix(info.URL, "chrome-error:") {
-		return Session{}, errors.New("login submission did not complete (blocked or failed navigation)")
+		return SubmitResult{}, errors.New("login submission did not complete (blocked or failed navigation)")
 	}
 	// Storage can be unreadable mid-navigation; retry briefly, and treat a
 	// persistent failure as a failed login rather than "no password field".
@@ -205,15 +206,15 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (Session,
 		time.Sleep(200 * time.Millisecond)
 	}
 	if !ok {
-		return Session{}, errors.New("login outcome could not be determined (page state unreadable after submit)")
+		return SubmitResult{}, errors.New("login outcome could not be determined (page state unreadable after submit)")
 	}
 	if still {
-		return Session{}, errors.New("login failed: the login form is still showing a password field")
+		return SubmitResult{}, errors.New("login failed: the login form is still showing a password field")
 	}
 	if !sessionChanged(before, sess) {
-		return Session{}, errors.New("login failed: no new or changed session credential after submit")
+		return SubmitResult{}, errors.New("login failed: no new or changed session credential after submit")
 	}
-	return sess, nil
+	return SubmitResult{Session: sess, PreAuth: before}, nil
 }
 
 // sessionChanged reports whether after carries a credential that was not in

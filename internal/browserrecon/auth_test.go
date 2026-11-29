@@ -218,6 +218,54 @@ func TestInferBearer_DeterministicPriority(t *testing.T) {
 	}
 }
 
+func TestLoginWithBaseline_ReturnsPreAuthAndSession(t *testing.T) {
+	fb := NewFakeBrowser(map[string]FakePage{loginURL: {
+		Form:           []FormField{{Selector: "#u", Name: "user"}, {Selector: "#pw", Type: "password"}},
+		PreAuthSession: Session{Cookies: []*http.Cookie{{Name: "SID", Value: "anon"}}},
+		LoginSession:   Session{Cookies: []*http.Cookie{{Name: "SID", Value: "authed"}}},
+	}})
+	res, err := LoginWithBaseline(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.PreAuth.Cookies) != 1 || res.PreAuth.Cookies[0].Value != "anon" {
+		t.Fatalf("PreAuth: %+v", res.PreAuth)
+	}
+	if len(res.Session.Cookies) != 1 || res.Session.Cookies[0].Value != "authed" {
+		t.Fatalf("Session: %+v", res.Session)
+	}
+}
+
+func TestLoginWithBaseline_PreAuthEqualsSessionWhenNoRotation(t *testing.T) {
+	anon := Session{Cookies: []*http.Cookie{{Name: "SID", Value: "anon"}}}
+	fb := NewFakeBrowser(map[string]FakePage{loginURL: {
+		Form:           []FormField{{Selector: "#u", Name: "user"}, {Selector: "#pw", Type: "password"}},
+		PreAuthSession: anon,
+		LoginSession:   anon,
+	}})
+	res, err := LoginWithBaseline(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.PreAuth.Cookies) != 1 || res.PreAuth.Cookies[0].Value != "anon" {
+		t.Fatalf("PreAuth: %+v", res.PreAuth)
+	}
+	if len(res.Session.Cookies) != 1 || res.Session.Cookies[0].Value != "anon" {
+		t.Fatalf("Session: %+v", res.Session)
+	}
+}
+
+func TestLogin_WrapperStillReturnsSession(t *testing.T) {
+	fb := loginBrowser([]FormField{{Selector: "#u", Name: "user"}, {Selector: "#pw", Type: "password"}}, &FormSubmission{})
+	sess, err := Login(context.Background(), fb, config.LoginSpec{URL: loginURL, Username: "a", Password: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Cookies) != 1 || sess.Cookies[0].Value != "SECRETCOOKIE123" || sess.BearerToken != "SECRETBEARER456" {
+		t.Fatalf("session: %+v", sess)
+	}
+}
+
 type plainBrowser struct{ Browser }
 
 func TestInjectAccount_UnsupportedBrowserErrors(t *testing.T) {
