@@ -100,3 +100,18 @@ v1 ships the `allow_destructive` kill-switch (master gate for destructive/privac
 - **OPTIONS classify/gate mismatch (harmless):** `plan.Classify(class,"OPTIONS")` is mutating (needs approval) but `injectionGate` treats OPTIONS as idempotent (GET query probe, no body) — conservative, no action needed.
 - **Empty-`Param` approval is a wildcard:** an approved injection item with `Param==""` authorizes injection into any field on that class+target (pre-existing plan semantics); bounded for the body path by the switch + Mutating approval, but worth an operator note since body injection raises the stakes.
 - **JSON request bodies** (vs form-encoded) out of scope for v1 body injection.
+
+## A07 — Identification & Authentication Failures (2026-11-29)
+
+v1a ships **JWT forgery-replay**: a hand-rolled JWT codec (alg:none / weak-HS256-resign / claim-tamper-keep-signature), an oracle-validated `CheckJWTForgory` replay (finding only when a forged token reproduces the authenticated body-shape on an endpoint that rejects both unauth and junk tokens — SPA-shell-safe), the switch-gated `test_jwt` tool (refuses with 0 requests when `allow_destructive` is off; armable only by explicit operator `approve --item`, never model/auto-approved), and direct-store routing so a weak-secret **concern** reaches the report's review tier while a proven forgery reaches the proven tier. Branch `a07-jwt-forgery`. Deferred:
+
+- **v1a residual — token reflected in a stored response body.** Evidence stores the response body verbatim (as every check does, since the body IS the proof); a target that reflects the submitted `Authorization`/token in its body could surface the real/forged token there. v1.1: scrub the known real/forged token values from stored bodies for the JWT path.
+- **v1a limitation — only the first JWT account is tested.** Discover proposes ONE `jwt-forgery` item and `actingJWT` replays the first JWT account's credential; multiple JWT accounts aren't each tested. v1.1 if multi-identity JWT coverage is wanted.
+- **v1a micro — double URL parse** in `jwtForgeryTarget`/`resolveEndpoint` (negligible; discover-phase only).
+- **v1.1 — JWT depth:** RS256→HS256 key-confusion (needs the RSA public key), `kid` injection, `jti`/replay, JWKS spoofing; replay a JWT carried in a cookie as well as the header where both are in use.
+
+### A07 v1b — Session-lifecycle (own spec, next)
+Session **fixation** + **invalidation** on a new browser **login-replay primitive** (reuse `browserrecon.Login`; add pre-login capture + logout). Gated as ordinary execute tools needing an approved plan item but **NOT** `allow_destructive`; allowed on production (benign authorized login with the engagement's own creds). Session-cookie flags stay posture's job (identify the session cookie via anonymous set-diff). Design: `docs/superpowers/specs/2026-11-29-a07-auth-design.md`.
+
+### A07 v1.1 — Login rate-limiting
+Lockout-safe nonexistent-username probe; needs an HTTP login shape `LoginSpec` doesn't provide (browser/CSS-selector oriented) + routes through the policy/approval gates; switch-gated.
