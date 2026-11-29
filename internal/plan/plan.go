@@ -94,12 +94,22 @@ var switchGatedClasses = map[string]bool{
 	"jwt-forgery": true,
 }
 
+// IsSwitchGated reports whether class is governed by the allow_destructive
+// master switch and so must never be auto-approved — neither by the CLI
+// `approve --all-safe` sweep nor by the ModelVerifier's blanket approval. It is
+// the single source of truth both auto-approval paths consult (via
+// AutoApprovable and directly), so a switch-gated class runs only on an item an
+// operator explicitly approved.
+func IsSwitchGated(class string) bool {
+	return switchGatedClasses[CanonClass(class)]
+}
+
 // AutoApprovable reports whether a proposed item may be swept up by
 // `approve --all-safe`. It must be non-mutating AND not switch-gated: a
 // switch-gated class (e.g. jwt-forgery) is GET-safe yet runs only on an
 // explicitly approved item, so it is excluded from the safe sweep.
 func AutoApprovable(it Item) bool {
-	return !it.Mutating && !switchGatedClasses[CanonClass(it.Class)]
+	return !it.Mutating && !IsSwitchGated(it.Class)
 }
 
 // Classify reports whether a test is mutating. It is non-mutating only when

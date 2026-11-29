@@ -124,6 +124,39 @@ func TestModelVerifier_FlagOnCanApproveMutating(t *testing.T) {
 	assert.Equal(t, plan.StatusApproved, byID["mut1"].Status, "mutating item may be approved when the flag is on")
 }
 
+// Task 3 (A07) fix-loop: a switch-gated class (jwt-forgery) must NOT be
+// model-auto-approved — neither by a blanket approve_all nor by an explicit
+// per-item approve. It is GET-safe (Mutating==false) but governed by the
+// allow_destructive master switch, so it must stay proposed (needs explicit
+// operator approval via `approve --item`), exactly as AutoApprovable excludes it
+// from the CLI `--all-safe` sweep. A plain non-mutating class still auto-approves.
+func TestModelVerifier_SwitchGatedNotModelAutoApproved(t *testing.T) {
+	// Blanket approve_all: the plain read class is approved; the jwt-forgery item
+	// is left proposed despite being non-mutating.
+	fake := llm.NewFake(llm.Response{Text: `{"approve_all":true}`})
+	v := ModelVerifier{P: fake, AllowMutations: true}
+	w := planWS(t, []plan.Item{
+		{ID: "safe1", Class: "sql-injection", Target: "http://h/a", Mutating: false, Status: plan.StatusProposed},
+		{ID: "jwt1", Class: "jwt-forgery", Target: "http://h/me", Mutating: false, Status: plan.StatusProposed},
+	})
+
+	_, err := v.ReviewPlan(context.Background(), w)
+	require.NoError(t, err)
+	byID := loadPlanByID(t, w)
+	assert.Equal(t, plan.StatusApproved, byID["safe1"].Status, "a plain non-mutating class still auto-approves under approve_all")
+	assert.Equal(t, plan.StatusProposed, byID["jwt1"].Status, "a switch-gated jwt-forgery item must NOT be model-auto-approved (needs explicit operator approval)")
+
+	// Even an EXPLICIT per-item model approve must not arm a switch-gated item.
+	fake2 := llm.NewFake(llm.Response{Text: `{"items":[{"id":"jwt2","approve":true}]}`})
+	v2 := ModelVerifier{P: fake2, AllowMutations: true}
+	w2 := planWS(t, []plan.Item{
+		{ID: "jwt2", Class: "jwt", Target: "http://h/me", Mutating: false, Status: plan.StatusProposed},
+	})
+	_, err = v2.ReviewPlan(context.Background(), w2)
+	require.NoError(t, err)
+	assert.Equal(t, plan.StatusProposed, loadPlanByID(t, w2)["jwt2"].Status, "an explicit model approve must not arm a switch-gated item (synonym spelling too)")
+}
+
 func TestModelVerifier_RejectsUnapprovedAndUnknown(t *testing.T) {
 	// A model-rejected item and an item the model does not mention are never
 	// approved; an unknown id in the reply approves nothing.

@@ -211,6 +211,13 @@ func (m ModelVerifier) ReviewPlan(ctx context.Context, w *workspace.Workspace) (
 			// Default-safe: a mutating item is refused regardless of the model.
 			it.Status = plan.StatusRejected
 			changed = true
+		case plan.IsSwitchGated(it.Class):
+			// Switch-gated class (e.g. jwt-forgery): GET-safe yet governed by the
+			// allow_destructive master switch, so the model may never auto-approve it
+			// — not even under ApproveAll. It stays proposed (needs-explicit-approval),
+			// so only an operator's explicit `approve --item` can arm it. This mirrors
+			// AutoApprovable excluding it from the CLI `--all-safe` sweep, making
+			// plan.IsSwitchGated the single source of truth across both paths.
 		default:
 			it.Status = plan.StatusApproved
 			changed = true
