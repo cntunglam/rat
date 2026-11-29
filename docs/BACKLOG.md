@@ -115,3 +115,15 @@ Session **fixation** + **invalidation** on a new browser **login-replay primitiv
 
 ### A07 v1.1 — Login rate-limiting
 Lockout-safe nonexistent-username probe; needs an HTTP login shape `LoginSpec` doesn't provide (browser/CSS-selector oriented) + routes through the policy/approval gates; switch-gated.
+
+## MCP layer — expose aipentest as an MCP server (brainstormed 2026-11-29)
+
+Turn aipentest into an MCP server so a coding agent (Claude Code, etc.) can pentest an app it's building **before shipping** — control model **B** (the coding agent drives the verified, gated tools; aipentest's internal LLM becomes optional). Design: `docs/superpowers/specs/2026-11-29-mcp-layer-design.md` (brainstormed + builder-checked; authorization model confirmed HYBRID). Ready to plan as its own project **after A07**.
+
+Key decisions already made:
+- **Hybrid authorization:** non-destructive checks self-authorize within the human-set launch scope; destructive/switch-gated checks (jwt-forgery, body injection, rate-limit) need an explicit **per-use human approval** via MCP **Elicitation** (or allowlist) **plus** the server-side `allow_destructive` kill-switch (forced off on production). The adapter reuses the real gate; only the approval *source* changes (so the gate isn't weakened). NB: this does NOT replicate the CLI's per-item human approval — that's the deliberate tradeoff.
+- **Ship a methodology skill** via Skills-over-MCP (public beta 2026-11-24), degrading to tools-only where unsupported.
+- **Phased build:** MVP = stdio, one-engagement-per-process, bootstrap `recon.Discover` at launch, non-destructive read tools only → then destructive tools (Elicitation-gated) → resources → skill → optional `run_pentest` (model A).
+- **State/adapter:** one server process per engagement owning the engine/store/surface; construct an engagement-scoped `Agent` and drive `dispatch` to reuse gating/redaction/audit.
+
+Open for the plan: MCP transport + Elicitation UX; the `propose_action`/`record_finding` replacement that preserves `Unverified`/`Verification` partitioning; confirm the Go MCP library supports Resources before committing the skill to scope.
