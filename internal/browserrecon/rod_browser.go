@@ -81,6 +81,12 @@ type rodBrowser struct {
 	// bearer, when set via SetSession, is attached to allowed requests only
 	// (see continueWithAuth); guarded by mu.
 	bearer string
+	// capturing + capturedReqs are a one-shot login-request capture buffer,
+	// armed by armLoginCapture only around a login submit and read by
+	// disarmLoginCapture; guarded by mu. The captured bodies hold the submitted
+	// credentials, so they are kept local and never logged.
+	capturing    bool
+	capturedReqs *[]capturedReq
 
 	abortedScope   atomic.Int64
 	abortedBlocked atomic.Int64

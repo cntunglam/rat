@@ -20,6 +20,11 @@ type FakePage struct {
 	Submitted      *FormSubmission // if non-nil, receives the submission
 	IndexLog       *[]int          // if non-nil, every SubmitFormByIndex index is appended
 
+	// CapturedLogin overrides the canned login request returned by
+	// CapturedLoginRequest (loginCapturer); when nil a deterministic default is
+	// synthesised so downstream tests have input without a real browser.
+	CapturedLogin *LoginRequest
+
 	FormList []Form // forms on the page (Page.Forms)
 }
 
@@ -92,6 +97,25 @@ func (p FakePage) SubmitForm(_ context.Context, sub FormSubmission) (SubmitResul
 		*p.Submitted = sub
 	}
 	return SubmitResult{Session: p.LoginSession, PreAuth: p.PreAuthSession}, nil
+}
+
+// CapturedLoginRequest makes FakePage a loginCapturer so LoginWithCapture
+// returns a deterministic *LoginRequest without a real browser: CapturedLogin
+// when set, otherwise a canned form-urlencoded login request carrying username.
+// The body holds no real password (a placeholder), so it is safe for tests.
+func (p FakePage) CapturedLoginRequest(username string) *LoginRequest {
+	if p.CapturedLogin != nil {
+		return p.CapturedLogin
+	}
+	return &LoginRequest{
+		URL:         "https://app.example.test/api/login",
+		Method:      "POST",
+		ContentType: "application/x-www-form-urlencoded",
+		Body:        "username=" + username + "&password=fake-captured",
+		Headers:     map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		UserField:   "username",
+		HasCSRF:     false,
+	}
 }
 
 // SetSession makes FakeBrowser a SessionInjector; the value is kept in Injected.

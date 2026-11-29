@@ -124,7 +124,73 @@ func (r *rodBrowser) handleHijack(h *rod.Hijack) {
 		return
 	}
 	r.record(req)
+	r.maybeCapture(h, req)
 	h.ContinueRequest(r.continueWithAuth(h))
+}
+
+// maybeCapture records an allowed, non-GET request into the login-capture buffer
+// when capture is armed (around a login submit). It reads the request's body and
+// headers via CDP — the body holds the submitted credentials, so the captured
+// data is kept on rodBrowser and never logged. GETs are skipped: a credential
+// submit is never a GET, and this keeps page-load noise out of the buffer. This
+// is separate from record(): the normal discover-pass collector is untouched.
+func (r *rodBrowser) maybeCapture(h *rod.Hijack, req Request) {
+	if strings.EqualFold(req.Method, "GET") {
+		return
+	}
+	r.mu.Lock()
+	armed := r.capturing && r.capturedReqs != nil
+	r.mu.Unlock()
+	if !armed {
+		return
+	}
+	headers := map[string]string{}
+	var ct string
+	// Do not use HijackRequest.Header(): a missing key yields a zero gson value
+	// whose String() is not "" (mirrors continueWithAuth).
+	for name, v := range h.Request.Headers() {
+		hv := v.String()
+		headers[name] = hv
+		if strings.EqualFold(name, "Content-Type") {
+			ct = hv
+		}
+	}
+	cr := capturedReq{
+		Method:      req.Method,
+		URL:         req.URL,
+		ContentType: ct,
+		Body:        h.Request.Body(),
+		Headers:     headers,
+	}
+	r.mu.Lock()
+	if r.capturing && r.capturedReqs != nil {
+		*r.capturedReqs = append(*r.capturedReqs, cr)
+	}
+	r.mu.Unlock()
+}
+
+// armLoginCapture starts a fresh one-shot capture buffer. It must be paired with
+// disarmLoginCapture and armed only around a single login submit.
+func (r *rodBrowser) armLoginCapture() {
+	buf := make([]capturedReq, 0, 4)
+	r.mu.Lock()
+	r.capturedReqs = &buf
+	r.capturing = true
+	r.mu.Unlock()
+}
+
+// disarmLoginCapture stops capture and returns the requests observed while it was
+// armed (nil if it was never armed). The returned bodies hold credentials.
+func (r *rodBrowser) disarmLoginCapture() []capturedReq {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.capturing = false
+	buf := r.capturedReqs
+	r.capturedReqs = nil
+	if buf == nil {
+		return nil
+	}
+	return *buf
 }
 
 // continueWithAuth builds the continue params for an ALLOWED (in-scope,

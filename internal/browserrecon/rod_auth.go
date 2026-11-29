@@ -55,6 +55,17 @@ type livePage struct {
 	page   *rod.Page
 	url    string
 	closed bool
+	// captured holds the requests observed around the last SubmitForm; its
+	// bodies may carry credentials, so it is kept local and never logged.
+	captured []capturedReq
+}
+
+// CapturedLoginRequest returns the credential-bearing request observed during
+// the most recent SubmitForm whose body carried username, or nil when none was
+// seen (degrade safely: a nil capture is never an error). It makes livePage a
+// loginCapturer so LoginWithCapture can retrieve the real browser's capture.
+func (p *livePage) CapturedLoginRequest(username string) *LoginRequest {
+	return selectLoginRequest(p.captured, username)
 }
 
 // RenderLive opens url in a gated page (same setup as Render, via
@@ -171,9 +182,15 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (SubmitRe
 		return SubmitResult{}, err
 	}
 	wait := pg.WaitRequestIdle(500*time.Millisecond, nil, nil, nil)
+	// Arm login-request capture ONLY around the submit->settle window so the
+	// credential POST is recorded while page-load traffic is not. Always
+	// disarmed; the capture is read best-effort via CapturedLoginRequest and is
+	// discarded when nobody asks for it.
+	p.r.armLoginCapture()
 	if sub.SubmitSelector != "" {
 		btn, err := pg.Element(sub.SubmitSelector)
 		if err != nil {
+			p.captured = p.r.disarmLoginCapture()
 			return SubmitResult{}, fmt.Errorf("submit element %q: %w", sub.SubmitSelector, err)
 		}
 		// Submit programmatically rather than with a synthetic mouse click: a
@@ -181,12 +198,15 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (SubmitRe
 		// speculative preconnect to the form action, a connection the Fetch
 		// gate cannot pause.
 		if _, err := btn.Eval(`() => { if (this.form && this.form.requestSubmit) { this.form.requestSubmit(this.type === 'submit' ? this : undefined); } else { this.click(); } }`); err != nil {
+			p.captured = p.r.disarmLoginCapture()
 			return SubmitResult{}, fmt.Errorf("submit form: %w", err)
 		}
 	} else if err := pg.Keyboard.Type(input.Enter); err != nil {
+		p.captured = p.r.disarmLoginCapture()
 		return SubmitResult{}, fmt.Errorf("press enter: %w", err)
 	}
 	wait()
+	p.captured = p.r.disarmLoginCapture()
 	_ = pg.WaitLoad() // best effort: SPA logins may not navigate
 
 	if info, err := p.page.Info(); err == nil && strings.HasPrefix(info.URL, "chrome-error:") {

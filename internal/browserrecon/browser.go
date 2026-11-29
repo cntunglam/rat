@@ -26,6 +26,27 @@ type Session struct {
 	BearerToken  string
 }
 
+// LoginRequest is the real credential-bearing request captured in the browser
+// during a login submit, so a later check can replay it (e.g. to test for
+// missing login rate-limiting). Body holds the actual submitted credentials
+// (username and password) and MUST NOT be logged, printed, or placed in an
+// error; keep it local, exactly as auth.go / config.LoginSpec.String() redact.
+type LoginRequest struct {
+	URL, Method, ContentType, Body string
+	Headers                        map[string]string
+	UserField                      string
+	HasCSRF                        bool
+}
+
+// capturedReq is one request the interceptor observed while login-capture was
+// armed around a submit. It is in-scope by construction (only allowed requests
+// are captured) and its Body may carry the password, so it is kept local and
+// never logged. selectLoginRequest reduces a slice of these to a LoginRequest.
+type capturedReq struct {
+	Method, URL, ContentType, Body string
+	Headers                        map[string]string
+}
+
 // Page is the result of rendering a URL.
 type Page interface {
 	InterceptedRequests() []Request

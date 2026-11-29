@@ -112,6 +112,35 @@ func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, erro
 // before the credentials were submitted. Login is a thin wrapper that discards
 // PreAuth. The empty-session failure guard applies to Session exactly as before.
 func LoginWithBaseline(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, error) {
+	res, _, err := loginFlow(ctx, b, spec)
+	return res, err
+}
+
+// LoginWithCapture runs the same flow as LoginWithBaseline and additionally
+// returns the credential-bearing request captured in the browser during the
+// submit, so a later check can replay it (e.g. to test for missing login
+// rate-limiting). The capture is BEST-EFFORT: *LoginRequest is nil (NOT an
+// error) when no credential-bearing request was observed or the browser cannot
+// capture (e.g. a page without the CDP interceptor). The post-login SubmitResult
+// and the empty-session failure guard behave exactly as in LoginWithBaseline.
+func LoginWithCapture(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, *LoginRequest, error) {
+	return loginFlow(ctx, b, spec)
+}
+
+// loginCapturer is an optional FormPage extension: a page that can return the
+// credential-bearing request observed during its most recent SubmitForm. The
+// real rod page captures it via the CDP interceptor; the fake returns a canned
+// one. A page that does not implement it yields a nil capture (degrade safely).
+type loginCapturer interface {
+	CapturedLoginRequest(username string) *LoginRequest
+}
+
+// loginFlow is the shared login driver behind LoginWithBaseline and
+// LoginWithCapture. It additionally returns the captured credential-bearing
+// request best-effort (nil when the page cannot capture or none was observed).
+// The returned LoginRequest.Body holds the real credentials; callers must keep
+// it local and never log it.
+func loginFlow(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, *LoginRequest, error) {
 	// SAFETY (pre-navigation scope check): refuse an off-scope login URL before
 	// ANY navigation. Chrome opens a speculative connection to a navigation
 	// target before the Fetch interceptor can pause it (KnownScopeLimitation),
@@ -119,29 +148,29 @@ func LoginWithBaseline(ctx context.Context, b Browser, spec config.LoginSpec) (S
 	// implements ScopeGuard; the rod Render/RenderLive path re-checks defense-in-
 	// depth. The check lives here (in browserrecon), not only in the caller.
 	if sg, ok := b.(ScopeGuard); ok && !sg.InScope(spec.URL) {
-		return SubmitResult{}, fmt.Errorf("browserrecon: login url out of scope: %s", spec.URL)
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login url out of scope: %s", spec.URL)
 	}
 	var err error
 	if spec.Username, err = expandEnv(spec.Username); err != nil {
-		return SubmitResult{}, fmt.Errorf("browserrecon: login username: %w", err)
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login username: %w", err)
 	}
 	if spec.Password, err = expandEnv(spec.Password); err != nil {
-		return SubmitResult{}, fmt.Errorf("browserrecon: login password: %w", err)
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login password: %w", err)
 	}
 	var page Page
 	if lr, ok := b.(LiveRenderer); ok {
 		lp, err := lr.RenderLive(ctx, spec.URL)
 		if err != nil {
-			return SubmitResult{}, fmt.Errorf("browserrecon: load login page: %w", err)
+			return SubmitResult{}, nil, fmt.Errorf("browserrecon: load login page: %w", err)
 		}
 		defer lp.Close()
 		page = lp
 	} else if page, err = b.Render(ctx, spec.URL); err != nil {
-		return SubmitResult{}, fmt.Errorf("browserrecon: load login page: %w", err)
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: load login page: %w", err)
 	}
 	fp, ok := page.(FormPage)
 	if !ok {
-		return SubmitResult{}, fmt.Errorf("browserrecon: login page is not drivable: %w", ErrUnsupported)
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login page is not drivable: %w", ErrUnsupported)
 	}
 	fields := fp.FormFields()
 	sub := FormSubmission{
@@ -154,14 +183,14 @@ func LoginWithBaseline(ctx context.Context, b Browser, spec config.LoginSpec) (S
 	if sub.PassSelector == "" {
 		f := findPasswordField(fields)
 		if f == nil {
-			return SubmitResult{}, errors.New("browserrecon: no password field found on login page (set browser_login.pass_field)")
+			return SubmitResult{}, nil, errors.New("browserrecon: no password field found on login page (set browser_login.pass_field)")
 		}
 		sub.PassSelector = f.Selector
 	}
 	if sub.UserSelector == "" {
 		f := findUserField(fields)
 		if f == nil {
-			return SubmitResult{}, errors.New("browserrecon: no username field found on login page (set browser_login.user_field)")
+			return SubmitResult{}, nil, errors.New("browserrecon: no username field found on login page (set browser_login.user_field)")
 		}
 		sub.UserSelector = f.Selector
 	}
@@ -172,13 +201,19 @@ func LoginWithBaseline(ctx context.Context, b Browser, spec config.LoginSpec) (S
 	}
 	res, err := fp.SubmitForm(ctx, sub)
 	if err != nil {
-		return SubmitResult{}, fmt.Errorf("browserrecon: submit login form: %w", err)
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: submit login form: %w", err)
+	}
+	// Best-effort: retrieve the captured credential request while the page is
+	// still open. A nil capture is never an error.
+	var login *LoginRequest
+	if cp, ok := page.(loginCapturer); ok {
+		login = cp.CapturedLoginRequest(spec.Username)
 	}
 	sess := res.Session
 	if len(sess.Cookies) == 0 && len(sess.LocalStorage) == 0 && sess.BearerToken == "" {
-		return SubmitResult{}, errors.New("browserrecon: login produced no session (cookies, storage or token); treating as failed")
+		return SubmitResult{}, nil, errors.New("browserrecon: login produced no session (cookies, storage or token); treating as failed")
 	}
-	return res, nil
+	return res, login, nil
 }
 
 var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
