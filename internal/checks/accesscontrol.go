@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"regexp"
 	"strings"
 
@@ -123,11 +122,9 @@ func equivalent(a, b finding.Evidence) bool {
 	if a.Response.Status != b.Response.Status {
 		return false
 	}
-	var ja, jb any
-	if json.Unmarshal([]byte(a.Response.Body), &ja) == nil && json.Unmarshal([]byte(b.Response.Body), &jb) == nil {
-		return reflect.DeepEqual(ja, jb)
-	}
-	return normalize(a.Response.Body) == normalize(b.Response.Body)
+	// Body-shape equivalence is shared with the JWT-forgery check (jwtforgery.go);
+	// keep the comparison logic in exactly one place.
+	return bodyShapeEquivalent(a.Response, b.Response)
 }
 
 func normalize(s string) string { return strings.Join(strings.Fields(s), " ") }
