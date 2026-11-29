@@ -79,6 +79,27 @@ func TestAutoApprovable_ExcludesSwitchGatedJWTForgery(t *testing.T) {
 	assert.False(t, AutoApprovable(Item{Class: "sql-injection", Target: "https://x/i", Mutating: true}))
 }
 
+// Task 2 (A07 v1.1a): rate-limit synonyms canonicalise to the
+// "missing-rate-limit" class so the switch gate and the execute gate agree on
+// one spelling regardless of how a proposal names it.
+func TestCanonClass_RateLimitAliases(t *testing.T) {
+	for _, s := range []string{"rate-limit", "rate-limiting", "missing-rate-limit", "missing-rate-limiting", "no-rate-limit", "Rate_Limit", " MISSING-RATE-LIMIT "} {
+		assert.Equal(t, "missing-rate-limit", CanonClass(s), s)
+	}
+}
+
+// missing-rate-limit is switch-gated: it must never be swept up by `approve
+// --all-safe` and IsSwitchGated reports it, exactly like jwt-forgery.
+func TestMissingRateLimit_SwitchGatedNotAutoApprovable(t *testing.T) {
+	it := Item{Class: "missing-rate-limit", Status: StatusProposed}
+	if AutoApprovable(it) {
+		t.Fatal("switch-gated class must not be auto-approvable")
+	}
+	if !IsSwitchGated("missing-rate-limit") {
+		t.Fatal("expected switch-gated")
+	}
+}
+
 // The two session-lifecycle classes are non-mutating (GET-replay checks) and
 // NOT switch-gated, so they classify non-mutating and ride the `approve
 // --all-safe` sweep (AutoApprovable true) exactly like any other read class.

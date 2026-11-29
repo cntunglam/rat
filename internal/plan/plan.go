@@ -102,6 +102,12 @@ var readClasses = map[string]bool{
 // sweep still excludes it), which is the single source of truth for both.
 var switchGatedClasses = map[string]bool{
 	"jwt-forgery": true,
+	// "missing-rate-limit": the login rate-limit check replays the captured
+	// login POST many times to probe for a lockout threshold. Classify treats it
+	// as non-mutating (the switch, not the method, governs it), but hammering an
+	// auth endpoint is sensitive enough to stay behind allow_destructive, so like
+	// jwt-forgery it is kept out of the `approve --all-safe` sweep.
+	"missing-rate-limit": true,
 }
 
 // IsSwitchGated reports whether class is governed by the allow_destructive
@@ -181,6 +187,8 @@ func CanonClass(s string) string {
 		return "nosql-injection"
 	case "jwt", "jwt-forgery", "jwt-forgery-replay", "jwt-token-forgery":
 		return "jwt-forgery"
+	case "rate-limit", "rate-limiting", "missing-rate-limit", "missing-rate-limiting", "no-rate-limit":
+		return "missing-rate-limit"
 	// The underscore spellings are already normalised to hyphens above; the
 	// explicit cases document the two canonical session-lifecycle classes.
 	case "session-fixation", "session-fixation-attack":
