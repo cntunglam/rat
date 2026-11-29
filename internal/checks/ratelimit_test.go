@@ -1,0 +1,362 @@
+package checks
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lamcao/aipentest/internal/browserrecon"
+	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// --- test helpers ------------------------------------------------------------
+
+// rlEngine serves h on an httptest server and returns an engine with the given
+// budget and policy config whose scope permits that host.
+func rlEngine(t *testing.T, budget int, pc config.PolicyConfig, h http.HandlerFunc) (*httpengine.Engine, string) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, pc)
+	return httpengine.New(nil, pol, budget), srv.URL
+}
+
+// loginBody reads email-or-username and password from a JSON login body.
+func loginBody(r *http.Request) (user, pass string, parsed bool) {
+	b, _ := io.ReadAll(r.Body)
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return "", "", false
+	}
+	if v, ok := m["email"].(string); ok {
+		user = v
+	} else if v, ok := m["username"].(string); ok {
+		user = v
+	}
+	pass, _ = m["password"].(string)
+	return user, pass, true
+}
+
+func writeJSON(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+// rejectValidates returns a handler that returns a 400 for a structurally
+// incomplete body (malformed probe) and a 401 for a well-formed but wrong
+// credential (bad-creds probe) — so the two are distinguishable (guard passes).
+// It records every attempt it fully processed (the auth-check path) via counter.
+func rejectValidates(counter *int, mu *sync.Mutex) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := loginBody(r)
+		if !ok || user == "" || pass == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email and password are required"}`)
+			return
+		}
+		mu.Lock()
+		*counter++
+		mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid email or password"}`)
+	}
+}
+
+func jsonLogin(url, user, pass, csrf string) browserrecon.LoginRequest {
+	body := `{"email":"` + user + `","password":"` + pass + `","_csrf":"` + csrf + `"}`
+	return browserrecon.LoginRequest{
+		URL:           url,
+		Method:        "POST",
+		ContentType:   "application/json",
+		Body:          body,
+		Headers:       map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf, "Cookie": "sid=abc123"},
+		UserField:     "email",
+		SubmittedUser: user,
+		HasCSRF:       true,
+	}
+}
+
+// assertNoSecrets fails if any of the secret values leak into a finding.
+func assertNoSecrets(t *testing.T, f finding.Finding, secrets ...string) {
+	t.Helper()
+	blob := f.Title + " " + f.Consequence + " " + f.Remediation + " " + f.Endpoint
+	for _, ev := range f.Evidence {
+		blob += " " + ev.Note + " " + ev.Request.URL + " " + ev.Request.Body + " " + ev.Response.Body
+		for _, v := range ev.Request.Headers {
+			blob += " " + v
+		}
+		for _, v := range ev.Response.Headers {
+			blob += " " + v
+		}
+	}
+	for _, s := range secrets {
+		if s == "" {
+			continue
+		}
+		assert.NotContains(t, blob, s)
+	}
+}
+
+// --- tests -------------------------------------------------------------------
+
+func TestCheckRateLimit_NoThrottle_Finding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, rejectValidates(&reached, &mu))
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit", f.Class)
+	assert.Equal(t, "medium", f.Severity)
+	assert.False(t, f.Unverified)
+	assert.Empty(t, f.Verification)
+	assert.Equal(t, base+"/login", f.Endpoint)
+	assert.Len(t, f.Evidence, DefaultRateLimitOptions().N)
+	// guard (bad + malformed) + N loop attempts; only bad-creds reach the auth check.
+	mu.Lock()
+	assert.Equal(t, DefaultRateLimitOptions().N+1, reached) // 1 guard bad-creds + N loop
+	mu.Unlock()
+	assertNoSecrets(t, f, "realpass", "tok-xyz")
+}
+
+func TestCheckRateLimit_429_NoFinding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := loginBody(r)
+		if !ok || user == "" || pass == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		n := reached
+		mu.Unlock()
+		if n >= 3 { // 3rd bad-creds attempt gets throttled
+			writeJSON(w, http.StatusTooManyRequests, `{"error":"too many requests"}`)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid email or password"}`)
+	})
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Empty(t, f.Class) // zero Finding: rate limit present, stop early
+	assert.Empty(t, f.Verification)
+	mu.Lock()
+	assert.Less(t, reached, DefaultRateLimitOptions().N+1) // stopped before N
+	mu.Unlock()
+}
+
+func TestCheckRateLimit_RetryAfter_NoFinding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := loginBody(r)
+		if !ok || user == "" || pass == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		n := reached
+		mu.Unlock()
+		if n >= 2 {
+			w.Header().Set("Retry-After", "30")
+			writeJSON(w, http.StatusForbidden, `{"error":"slow down"}`)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid email or password"}`)
+	})
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Empty(t, f.Class)
+}
+
+func TestCheckRateLimit_LatencyClimb_NoFinding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := loginBody(r)
+		if !ok || user == "" || pass == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		n := reached
+		mu.Unlock()
+		// n==1 is the guard bad-creds probe, n==2 is the first (baseline) loop
+		// attempt; slow down drastically from the second loop attempt onward.
+		if n >= 3 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid email or password"}`)
+	})
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Empty(t, f.Class) // latency climb past factor => rate limit present, no finding
+}
+
+func TestCheckRateLimit_GuardFails_Concern(t *testing.T) {
+	// Server returns an identical generic error for every request (e.g. a stale
+	// CSRF bounce): malformed and bad-creds are indistinguishable, so the probe
+	// never provably reaches the auth check.
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusBadRequest, `{"error":"invalid request"}`)
+	})
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit", f.Class)
+	assert.True(t, f.Unverified)
+	assert.Equal(t, "concern", f.Verification)
+}
+
+func TestCheckRateLimit_ReadOnlyBlocked_Concern(t *testing.T) {
+	// Read-only policy blocks the POST replay: a concern, never a finding (a
+	// finding with zero requests actually sent is the forbidden outcome).
+	eng, base := rlEngine(t, 100, config.PolicyConfig{ReadOnly: true}, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid email or password"}`)
+	})
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit", f.Class)
+	assert.True(t, f.Unverified)
+	assert.Equal(t, "concern", f.Verification)
+}
+
+func TestCheckRateLimit_InsufficientBudget_Concern(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	// Budget below N+2: must bail to a concern without a replay burst.
+	eng, base := rlEngine(t, 5, config.PolicyConfig{}, rejectValidates(&reached, &mu))
+	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit", f.Class)
+	assert.True(t, f.Unverified)
+	assert.Equal(t, "concern", f.Verification)
+	mu.Lock()
+	assert.Zero(t, reached) // no requests sent at all
+	mu.Unlock()
+}
+
+func TestCheckRateLimit_NonEmailUsername_ShapePreserved(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	var sawAt bool
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := loginBody(r)
+		if !ok || user == "" || pass == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		if strings.Contains(user, "@") {
+			sawAt = true
+		}
+		mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, `{"error":"invalid credentials"}`)
+	})
+	body := `{"username":"alice","password":"realpass"}`
+	cap := browserrecon.LoginRequest{
+		URL: base + "/login", Method: "POST", ContentType: "application/json",
+		Body: body, Headers: map[string]string{"Content-Type": "application/json"},
+		UserField: "username", SubmittedUser: "alice",
+	}
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit", f.Class)
+	assert.False(t, f.Unverified)
+	mu.Lock()
+	assert.False(t, sawAt, "non-email username must stay plain (no @ introduced)")
+	mu.Unlock()
+}
+
+func TestCheckRateLimit_EvidenceRedacted(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, rejectValidates(&reached, &mu))
+	cap := jsonLogin(base+"/login", "alice@shop.test", "sup3r-s3cret-pw", "csrf-TOKEN-9f3a")
+
+	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	require.Equal(t, "missing-rate-limit", f.Class)
+	require.False(t, f.Unverified)
+	assertNoSecrets(t, f, "sup3r-s3cret-pw", "csrf-TOKEN-9f3a")
+}
+
+func TestNonexistentUsername_PreservesShape(t *testing.T) {
+	email := nonexistentUsername("a@b.com")
+	assert.Contains(t, email, "@", "email input must yield an email")
+	assert.True(t, strings.HasSuffix(email, "@b.com"), "nonexistent email must stay on the same domain")
+	assert.NotEqual(t, "a@b.com", email)
+
+	plain := nonexistentUsername("alice")
+	assert.NotContains(t, plain, "@", "plain input must stay plain")
+	assert.NotEqual(t, "alice", plain)
+}
+
+func TestRewriteBody_RawAndEscaped(t *testing.T) {
+	// JSON (raw) form.
+	j := rewriteBody(`{"email":"a@b.com","password":"x"}`, "a@b.com", "z@b.com")
+	assert.Contains(t, j, `"z@b.com"`)
+	assert.NotContains(t, j, "a@b.com")
+
+	// form-urlencoded (percent-encoded) form.
+	form := rewriteBody("email=a%40b.com&password=x", "a@b.com", "z@b.com")
+	assert.Contains(t, form, "z%40b.com")
+	assert.NotContains(t, form, "a%40b.com")
+}
+
+func TestThrottleSignal(t *testing.T) {
+	ev429 := finding.Evidence{Response: finding.CapturedResponse{Status: 429}}
+	ok, _ := throttleSignal(ev429, time.Millisecond, time.Millisecond, 3.0)
+	assert.True(t, ok)
+
+	evLocked := finding.Evidence{Response: finding.CapturedResponse{Status: 423}}
+	ok, _ = throttleSignal(evLocked, time.Millisecond, time.Millisecond, 3.0)
+	assert.True(t, ok)
+
+	evRetry := finding.Evidence{Response: finding.CapturedResponse{Status: 403, Headers: map[string]string{"Retry-After": "30"}}}
+	ok, _ = throttleSignal(evRetry, time.Millisecond, time.Millisecond, 3.0)
+	assert.True(t, ok)
+
+	evPhrase := finding.Evidence{Response: finding.CapturedResponse{Status: 200, Body: "Account temporarily LOCKED, try again later"}}
+	ok, _ = throttleSignal(evPhrase, time.Millisecond, time.Millisecond, 3.0)
+	assert.True(t, ok)
+
+	evSlow := finding.Evidence{Response: finding.CapturedResponse{Status: 401}}
+	ok, _ = throttleSignal(evSlow, 40*time.Millisecond, 10*time.Millisecond, 3.0)
+	assert.True(t, ok) // 40ms >= 10ms*3
+
+	evClean := finding.Evidence{Response: finding.CapturedResponse{Status: 401, Body: "invalid email or password"}}
+	ok, _ = throttleSignal(evClean, 11*time.Millisecond, 10*time.Millisecond, 3.0)
+	assert.False(t, ok)
+}

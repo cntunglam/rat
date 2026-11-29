@@ -44,13 +44,14 @@ func selectLoginRequest(cands []capturedReq, username string) *LoginRequest {
 			ct = headerValue(c.Headers, "Content-Type")
 		}
 		return &LoginRequest{
-			URL:         c.URL,
-			Method:      c.Method,
-			ContentType: ct,
-			Body:        c.Body,
-			Headers:     c.Headers,
-			UserField:   userFieldCarrying(c.Body, username),
-			HasCSRF:     bodyHasCSRF(c.Body),
+			URL:           c.URL,
+			Method:        c.Method,
+			ContentType:   ct,
+			Body:          c.Body,
+			Headers:       c.Headers,
+			UserField:     userFieldCarrying(c.Body, username),
+			SubmittedUser: username,
+			HasCSRF:       bodyHasCSRF(c.Body),
 		}
 	}
 	return nil

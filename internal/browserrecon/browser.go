@@ -35,7 +35,13 @@ type LoginRequest struct {
 	URL, Method, ContentType, Body string
 	Headers                        map[string]string
 	UserField                      string
-	HasCSRF                        bool
+	// SubmittedUser is the username value that was submitted in this login (the
+	// same value selectLoginRequest matched inside Body). A username is not a
+	// secret like the password — and it already lives inside Body — so a replay
+	// check may read it to rewrite the body robustly; it must still never be
+	// logged, printed, or placed in an error.
+	SubmittedUser string
+	HasCSRF       bool
 }
 
 // capturedReq is one request the interceptor observed while login-capture was
