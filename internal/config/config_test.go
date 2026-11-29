@@ -130,6 +130,14 @@ func TestConfig_InjectionConcernsDefaultsTrue(t *testing.T) {
 	require.False(t, off.InjectionConcerns, "injection_concerns: false must disable the surfacer")
 }
 
+func TestConfig_RateLimitAttemptsDefault(t *testing.T) {
+	// A config that does not set rate_limit_attempts defaults to 12.
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.Equal(t, DefaultRateLimitAttempts, e.RateLimitAttempts)
+	require.Equal(t, 12, e.RateLimitAttempts, "the default must be 12")
+}
+
 func TestConfig_AllowDestructiveDefaultsFalse(t *testing.T) {
 	e, err := Load("testdata/valid.yaml")
 	require.NoError(t, err)

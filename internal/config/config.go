@@ -85,6 +85,12 @@ type Engagement struct {
 	// candidate must clear to be recorded. Zero (or unset) resolves to 0.5 in
 	// applyDefaults; the surfacer also treats any value <= 0 as 0.5 defensively.
 	InjectionConcernFloor float64 `yaml:"injection_concern_floor"`
+
+	// RateLimitAttempts is the number of failed-login attempts the execute-phase
+	// test_rate_limit check replays against the configured login page to probe for
+	// a missing rate limit / anti-automation brake. Zero (or unset) resolves to
+	// DefaultRateLimitAttempts in applyDefaults.
+	RateLimitAttempts int `yaml:"rate_limit_attempts"`
 }
 
 // VerifierHuman and VerifierModel are the accepted values for Engagement.Verifier.
@@ -100,6 +106,10 @@ const DefaultMaxLoopbacks = 3
 // injection_concern_floor is unset (or non-positive): a concern candidate must
 // clear it to be recorded as a review candidate.
 const DefaultInjectionConcernFloor = 0.5
+
+// DefaultRateLimitAttempts is the number of failed-login attempts the execute-phase
+// test_rate_limit check replays when rate_limit_attempts is unset (or zero).
+const DefaultRateLimitAttempts = 12
 
 // Scope lists host or host/path* glob patterns.
 type Scope struct {
@@ -209,6 +219,9 @@ func (e *Engagement) applyDefaults() {
 	}
 	if e.InjectionConcernFloor <= 0 {
 		e.InjectionConcernFloor = DefaultInjectionConcernFloor
+	}
+	if e.RateLimitAttempts == 0 {
+		e.RateLimitAttempts = DefaultRateLimitAttempts
 	}
 }
 
