@@ -48,7 +48,7 @@ const discoverSystemPrompt = "You are an authorized security tester assessing on
 // already-approved plan. Each intrusive check is permitted only against an
 // approved plan item and is refused otherwise.
 const executeSystemPrompt = "You are an authorized security tester assessing only the in-scope target, in the EXECUTE phase. " +
-	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, test_ssti, test_open_redirect, test_crlf, test_nosqli, run_stack_check, run_dom_xss, test_session, record_finding. " +
+	"Tools: http_request, compare_access, test_unauthenticated_access, test_sqli, test_reflected_xss, test_ssti, test_open_redirect, test_crlf, test_nosqli, run_stack_check, run_dom_xss, test_session, test_rate_limit, record_finding. " +
 	"You run the already-approved test plan: each intrusive check is permitted only against an approved plan item and is refused otherwise. " +
 	"Method: for each approved item, run the matching check tool against its target (and param) — use run_stack_check for an approved native stack check (by its check_id), and run_dom_xss for an approved dom-xss item (by its target and param) — then call record_finding only for issues you have verified. " +
 	"Use the exact in-scope URLs and hosts from the approved plan and never invent or guess out-of-scope hosts. " +
@@ -104,6 +104,7 @@ type Agent struct {
 
 	pol              *policy.Engine
 	allowDestructive bool // allow_destructive master switch (point-of-use check)
+	rateLimitN       int  // test_rate_limit replay attempts; 0 uses the default (12)
 	targets          []string
 	sourceRepoPath   string
 	runner           toolexec.Runner
@@ -224,6 +225,10 @@ type PhaseOptions struct {
 	// mutating http_request is refused unless it is true (in addition to an
 	// approved mutating plan item). Default false.
 	AllowDestructive bool
+	// RateLimitN overrides the number of failed-login attempts the execute-phase
+	// test_rate_limit check replays. Zero (the default) uses
+	// checks.DefaultRateLimitOptions (12 attempts).
+	RateLimitN int
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -292,7 +297,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive,
+		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }
@@ -599,7 +604,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				// model that varies the refused target each turn resets the streak
 				// and loops to the iteration cap. (A phase-guard refusal returns an
 				// error and is already counted below.)
-				if strings.HasPrefix(out, gateRefusalPrefix) || strings.HasPrefix(out, httpGateRefusalPrefix) || strings.HasPrefix(out, jwtGateRefusalPrefix) {
+				if strings.HasPrefix(out, gateRefusalPrefix) || strings.HasPrefix(out, httpGateRefusalPrefix) || strings.HasPrefix(out, jwtGateRefusalPrefix) || strings.HasPrefix(out, rateLimitGateRefusalPrefix) {
 					unproductiveStreak++
 				} else {
 					unproductiveStreak = 0

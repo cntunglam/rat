@@ -118,6 +118,12 @@ const (
 	sessionInvalidationClass = "session-invalidation"
 )
 
+// rateLimitClass is the tool-derived vulnerability class for the test_rate_limit
+// check. The gate and the recorded finding ALWAYS use this constant, NEVER a
+// model argument (test_rate_limit exposes no class arg), so the model cannot
+// steer the gate or the recorded class to a different, separately-approved class.
+const rateLimitClass = "missing-rate-limit"
+
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
 // hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
@@ -145,6 +151,24 @@ func testSessionDef() llm.ToolDef {
 	return llm.ToolDef{Name: "test_session",
 		Description: "Run the approved session-lifecycle checks against a protected endpoint (execute phase): it logs in with the engagement's OWN account once and tests session fixation (was the session id rotated on login?) and session invalidation (does the session survive logout?). Non-destructive (it only logs the engagement account in and out). Each check runs only for an approved plan item matching its class (session-fixation / session-invalidation) and the target; a confirmed weakness records a native-verified finding.",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}`)}
+}
+
+// testRateLimitDef is the execute-phase tool the model uses to RUN the approved
+// login rate-limit check. It logs in ONCE with the engagement's own account to
+// capture the real login request, then replays a bounded burst of same-shape
+// failed logins (a deliberately NON-EXISTENT username, so no real account is
+// touched) to see whether the endpoint brakes. It is DESTRUCTIVE-CAPABLE (a
+// login-attempt burst), so like test_jwt it runs only when allow_destructive is
+// enabled AND an approved missing-rate-limit plan item covers the configured
+// login page. The vulnerability class is fixed to missing-rate-limit and the
+// target is the configured login page, regardless of any argument. It is
+// advertised ONLY in execute and ONLY when the execute browser exists (that
+// browser is itself gated behind allow_destructive), so it lives outside the
+// always-on toolDefs set.
+func testRateLimitDef() llm.ToolDef {
+	return llm.ToolDef{Name: "test_rate_limit",
+		Description: "Run the approved login rate-limit check against the engagement's configured login page (execute phase): it logs in once with the engagement's OWN account to capture the login request, then replays a bounded burst of same-shape FAILED logins (a non-existent username, so no real account is touched) and reports whether the endpoint enforces a brake. DESTRUCTIVE-CAPABLE: it runs only when allow_destructive is enabled AND an approved missing-rate-limit plan item covers the login page; the class is fixed to missing-rate-limit and the target is the configured login page regardless of any argument.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{}}`)}
 }
 
 // discoverTools and executeTools name the tools each phase exposes. discover is
@@ -189,7 +213,7 @@ func toolDefsFor(phase string) []llm.ToolDef {
 func (a *Agent) toolDefsForPhase() []llm.ToolDef {
 	defs := toolDefsFor(a.phase)
 	if a.phase == "execute" && a.browser != nil {
-		defs = append(defs, runDOMXSSDef(), testSessionDef())
+		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef())
 	}
 	return defs
 }
@@ -238,6 +262,12 @@ const httpGateRefusalPrefix = "refused: http_request"
 // refusal counts as unproductive for stall detection, and dispatch classifies it
 // as "refused", so it must stay in sync with that handling.
 const jwtGateRefusalPrefix = "refused: test_jwt"
+
+// rateLimitGateRefusalPrefix begins the test_rate_limit destructive-switch
+// refusal. Like jwtGateRefusalPrefix the loop matches it so a switch-off refusal
+// counts as unproductive for stall detection, and dispatch classifies it as
+// "refused", so it must stay in sync with that handling.
+const rateLimitGateRefusalPrefix = "refused: test_rate_limit"
 
 // safeMethod normalizes an HTTP method the way the engine does (trim, upper, an
 // empty method defaults to GET), so the gate decides on the exact method that
@@ -436,7 +466,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 	switch {
 	case err != nil:
 		outcome = "error"
-	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix):
+	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix), strings.HasPrefix(out, rateLimitGateRefusalPrefix):
 		outcome = "refused"
 	}
 	a.audit.Log(audit.Event{
@@ -470,6 +500,10 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
 	case "test_jwt", "test_session":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
+	case "test_rate_limit":
+		// The target is the configured login page (tool-derived), not a model arg,
+		// so no URL is available here; the tool name alone is logged.
+		return "", tc.Name, ""
 	case "run_dom_xss":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
 	case "run_stack_check":
@@ -912,6 +946,68 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			}
 		}
 		return marshal(map[string]any{"recorded": recorded})
+	case "test_rate_limit":
+		// The class and target are tool-derived: the args carry nothing the gate or
+		// the recorded finding reads, so a class/target field in the model args can
+		// never steer either off the rateLimitClass literal or the configured login
+		// page. Unmarshal only to reject malformed JSON.
+		var args struct{}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// No-op (nil, no finding, no crash) unless BOTH a browser and a configured
+		// engagement login are present: without a login there is no request to
+		// capture and replay.
+		if a.browser == nil || a.loginSpec.URL == "" {
+			return `{"result":"rate-limit check skipped: no browser or configured browser login"}`, nil
+		}
+		// Master kill-switch FIRST, before any browser action and before the plan
+		// gate: the check replays a burst of failed logins, so it is refused outright
+		// when allow_destructive is off, spending zero requests and driving no
+		// browser.
+		if !a.allowDestructive {
+			return fmt.Sprintf("%s: allow_destructive is not enabled for this engagement", rateLimitGateRefusalPrefix), nil
+		}
+		// Hard gate: the class is the tool-derived rateLimitClass constant (NEVER
+		// from model args) and the target is the configured login page (NEVER a
+		// model-supplied URL). Refuse unless an approved missing-rate-limit plan item
+		// covers the login page — fail-closed: no login is driven on refusal.
+		if ref := a.executeGate(rateLimitClass, a.loginSpec.URL, ""); ref != "" {
+			return ref, nil
+		}
+		// The login (RenderLive resets the jar) clobbers the identity run_dom_xss
+		// relies on, so restore it afterwards. Registered BEFORE the login so every
+		// return path below (including a login or check error) still restores.
+		if a.reauthBrowser != nil {
+			defer a.reauthBrowser(ctx)
+		}
+		// ONE browser login captures the credential-bearing login request to replay.
+		// The capture is best-effort: a login error, or a nil capture (NOT an error)
+		// when nothing was observed, is a benign no-op — never a probe or a claim.
+		_, capd, err := browserrecon.LoginWithCapture(ctx, a.browser, a.loginSpec)
+		if err != nil || capd == nil {
+			return `{"result":"rate-limit check skipped: engagement login did not complete or no login request was captured"}`, nil
+		}
+		// Build the replay options: the default N (12) unless the engagement set a
+		// positive override.
+		opts := checks.DefaultRateLimitOptions()
+		if a.rateLimitN > 0 {
+			opts.N = a.rateLimitN
+		}
+		f, err := checks.CheckRateLimit(ctx, a.eng, *capd, opts)
+		if err != nil {
+			return "", err
+		}
+		// CheckRateLimit returns a value Finding; a zero Class means no finding and
+		// no concern (a brake is present or an expected degrade). Record when Class
+		// is set — this covers BOTH a proven missing-rate-limit finding and an
+		// Unverified "concern" — storing it directly so the natively built
+		// Verification/Unverified is preserved and routed correctly by the report.
+		if f.Class == "" {
+			return `{"result":"login rate-limiting appears to be enforced, or the check could not be completed conclusively; absence of a signal is not proof"}`, nil
+		}
+		id := a.recordRateLimitFinding(ctx, f, a.loginSpec.URL)
+		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
 		for _, f := range sensitive {
@@ -1066,6 +1162,22 @@ func (a *Agent) recordJWTFinding(ctx context.Context, f finding.Finding) string 
 // carries no endpoint of its own (it makes no request), so the probed target is
 // attached (redacted) when Endpoint is empty, keeping the finding addressable.
 func (a *Agent) recordSessionFinding(ctx context.Context, f finding.Finding, target string) string {
+	if f.Endpoint == "" {
+		f.Endpoint = llm.RedactURL(target)
+	}
+	f.Active = true
+	return a.store.Add(ctx, f)
+}
+
+// recordRateLimitFinding stores a login rate-limit check result directly,
+// mirroring recordSessionFinding / recordJWTFinding: the natively built finding
+// (its Unverified flag and Verification — a proven "missing-rate-limit" finding
+// is verified, while a degraded "concern" carries Verification="concern" and
+// Unverified=true — and its credential-free redacted evidence) is preserved,
+// marked Active since it is produced by executing an approved plan item. When
+// the finding carries no endpoint of its own the probed login page is attached
+// (redacted) so the finding stays addressable.
+func (a *Agent) recordRateLimitFinding(ctx context.Context, f finding.Finding, target string) string {
 	if f.Endpoint == "" {
 		f.Endpoint = llm.RedactURL(target)
 	}

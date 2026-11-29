@@ -2257,3 +2257,100 @@ func TestTestSession_LogoutIneffectiveNoInvalidationFinding(t *testing.T) {
 			"logout did not deauthenticate (post-logout cookies still work): invalidation is inconclusive, no finding")
 	}
 }
+
+// --- test_rate_limit ---------------------------------------------------------
+
+// newRateLimitAgent builds an execute-phase agent wired to a FakeBrowser with a
+// drivable login page and a configured BrowserLogin, so test_rate_limit's no-op
+// and gate guards can be exercised. The server rejects every login (401), and
+// the engine is fresh so RequestsUsed() proves a refusal sent nothing. It
+// returns the agent, the fake browser, the engine, and the configured login URL
+// (the tool-derived gate/record target).
+func newRateLimitAgent(t *testing.T, items []plan.Item, allowDestructive bool) (*Agent, *browserrecon.FakeBrowser, *httpengine.Engine, string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("invalid credentials"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	loginURL := srv.URL + "/login"
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{
+		loginURL: sessionLoginPage(),
+	})
+	eng := httpengine.New(nil, pol, 100)
+	login := config.LoginSpec{URL: loginURL, Username: "u", Password: "p"}
+	ag := New(nil, eng, finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: items, Browser: fb, LoginSpec: login, AllowDestructive: allowDestructive})
+	return ag, fb, eng, loginURL
+}
+
+// With allow_destructive OFF, test_rate_limit is refused BEFORE any browser
+// action even though an approved missing-rate-limit item is present: the master
+// switch dominates. The refusal names allow_destructive and spends zero
+// requests, driving no login.
+func TestTestRateLimit_RefusesWhenSwitchOff(t *testing.T) {
+	ag, fb, eng, loginURL := newRateLimitAgent(t, nil, false)
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit", Target: loginURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, rateLimitGateRefusalPrefix)
+	assert.Contains(t, out, "allow_destructive")
+	assert.Equal(t, 0, eng.RequestsUsed(), "a switch-off refusal must send no request")
+	assert.Empty(t, fb.Rendered, "no browser action on a switch-off refusal")
+	assert.Empty(t, ag.store.List(), "no finding may be recorded on refusal")
+}
+
+// With the switch ON but NO approved missing-rate-limit item, the execute gate
+// refuses before any login: no browser action, zero requests, nothing recorded.
+func TestTestRateLimit_RefusesWithoutApprovedItem(t *testing.T) {
+	ag, fb, eng, _ := newRateLimitAgent(t, nil, true)
+	ag.approvedPlan = nil // nothing approved
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "missing-rate-limit")
+	assert.Empty(t, fb.Rendered, "no login may be driven on a gate refusal")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
+	assert.Empty(t, ag.store.List())
+}
+
+// With a browser present but NO configured login (empty LoginSpec.URL),
+// test_rate_limit is a benign no-op: it skips without a refusal, drives no
+// browser action, and records nothing — mirroring test_session.
+func TestTestRateLimit_NoopWithoutBrowserOrLogin(t *testing.T) {
+	ag, fb, _, _ := newRateLimitAgent(t, nil, true)
+	ag.loginSpec = config.LoginSpec{} // clear the configured login
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit", Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Empty(t, fb.Rendered, "no browser action without a configured login")
+	assert.Empty(t, ag.store.List(), "no finding without a configured login")
+}
+
+// The gate's class is the tool-derived "missing-rate-limit" literal: a class (or
+// target) field in the model's args can neither steer the gate nor borrow a
+// different class's approval. Here only a broken-access-control item is approved
+// for the login page, so a test_rate_limit call claiming class=broken-access-
+// control is still refused for missing-rate-limit, fail-closed with no login.
+func TestTestRateLimit_ClassIsToolDerived(t *testing.T) {
+	ag, fb, eng, loginURL := newRateLimitAgent(t, nil, true)
+	// Only a DIFFERENT class is approved for the login page.
+	ag.approvedPlan = []plan.Item{{Class: "broken-access-control", Target: loginURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_rate_limit", map[string]string{
+		"class": "broken-access-control", "target": loginURL,
+	}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "missing-rate-limit", "the gate must refuse for the tool-derived missing-rate-limit class, not the model's class arg")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
+	assert.Empty(t, fb.Rendered, "no login on a gate refusal")
+}
