@@ -118,6 +118,10 @@ type LoginSpec struct {
 	UserField   string `yaml:"user_field,omitempty"`
 	PassField   string `yaml:"pass_field,omitempty"`
 	SubmitField string `yaml:"submit_field,omitempty"`
+	// Logout optionally overrides the logout-link discovery heuristic with an
+	// explicit logout path or URL (resolved relative to the authenticated page),
+	// used by browserrecon.Logout to exercise session invalidation.
+	Logout string `yaml:"logout,omitempty"`
 }
 
 // String and GoString mask the credentials so an accidental %v/%+v/%#v of an
