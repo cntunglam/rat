@@ -90,3 +90,13 @@ v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span 
 - **Existing `audit.db` not re-chmod'd:** only newly created files get `0o600`; an older `0o644` db keeps its mode.
 - **Test gaps:** finding dedupe-no-event, `SpanFrom` `!ok` fallback, viewer parent-cycle drop.
 - **Honoring ctx cancellation in the engine** (RA-cancellation) remains the separate deferred item — would close the pre-existing "ctx discarded" residual.
+
+## Known residuals (from injection breadth + allow_destructive — A03, 2026-11-29)
+
+v1 ships the `allow_destructive` kill-switch (master gate for destructive/privacy ops, default off, forced off on production), four conservative GET active checks (SSTI, open-redirect, CRLF, NoSQL), switch-gated body/mutating injection (SSTI/NoSQL/SQLi into POST bodies), a report "review candidate" tier, and a passive command-injection/XXE concern surfacer. Deferred (whole-branch review):
+- **Login-path injection is silently blind (the headline body-injection surface):** the engine's `looksLikeAuthFailure` returns `ErrAuthFailed` on 401/403 or a redirect to `/login|/signin`, so body SQLi/NoSQLi bail at the baseline — the exact "login/auth SQLi·NoSQL" case body injection exists for is largely untestable. v1 makes it VISIBLE (a redacted WARNING: "body injection: <url> auth-gated … injection NOT tested") so a clean run is not misread. **Follow-up:** a login-path baseline strategy (don't treat the login response as auth-failure for the differential) + **multi-field form submission** (submit all form fields, inject one) so a 2-field login produces a usable baseline.
+- **NoSQLi body vs login reality:** body injection submits a single field; real login forms need all fields present. Tied to the multi-field follow-up above.
+- **Passive surfacer tuning:** candidate cap (`cands[:40]`) is alphabetically biased — prefer class/severity-weighted truncation; the fallback match can fan one model reply onto multiple same-prompt candidates (duplicate-ish concerns); common cmdi param names (`url`/`file`/`path`/`host`) are noisy (LLM + floor are the only filter).
+- **OPTIONS classify/gate mismatch (harmless):** `plan.Classify(class,"OPTIONS")` is mutating (needs approval) but `injectionGate` treats OPTIONS as idempotent (GET query probe, no body) — conservative, no action needed.
+- **Empty-`Param` approval is a wildcard:** an approved injection item with `Param==""` authorizes injection into any field on that class+target (pre-existing plan semantics); bounded for the body path by the switch + Mutating approval, but worth an operator note since body injection raises the stakes.
+- **JSON request bodies** (vs form-encoded) out of scope for v1 body injection.
