@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/audit"
@@ -54,6 +55,8 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
 		{Name: "test_nosqli", Description: "Test an injection point for NoSQL (operator) injection; the location is sent as a Mongo-style $ne operator object. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
 			Schema: obj(injectionSchema)},
+		{Name: "test_jwt", Description: "Test whether the target accepts a FORGED JWT (authentication bypass / privilege escalation). It sends only safe GET probes, using the acting account's own JWT credential as the oracle. DESTRUCTIVE-CAPABLE: it runs only when allow_destructive is enabled AND an approved jwt-forgery plan item covers the target; the vulnerability class is fixed to jwt-forgery regardless of any class/method argument.",
+			Schema: obj(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}`)},
 		{Name: "scan_frontend_secrets", Description: "Classify frontend secret candidates found during recon; records clearly-sensitive exposed secrets and returns the ambiguous ones for your triage.",
 			Schema: obj(`{"type":"object","properties":{}}`)},
 		{Name: "run_nuclei", Description: "Run the nuclei scanner against in-scope targets for known CVEs and misconfigurations (non-destructive).",
@@ -98,6 +101,12 @@ func runStackCheckDef() llm.ToolDef {
 // steer the gate or the recorded class.
 const domXSSClass = "dom-xss"
 
+// jwtForgeryClass is the tool-derived vulnerability class for the test_jwt
+// check. The gate and the recorded finding ALWAYS use this constant, NEVER a
+// model argument (test_jwt exposes no class arg), so the model cannot steer the
+// gate or the recorded class to a different, separately-approved class.
+const jwtForgeryClass = "jwt-forgery"
+
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
 // hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
@@ -123,7 +132,7 @@ var (
 	}
 	executeTools = map[string]bool{
 		"http_request": true, "compare_access": true, "test_unauthenticated_access": true,
-		"test_sqli": true, "test_reflected_xss": true, "test_ssti": true, "test_open_redirect": true, "test_crlf": true, "test_nosqli": true, "record_finding": true,
+		"test_sqli": true, "test_reflected_xss": true, "test_ssti": true, "test_open_redirect": true, "test_crlf": true, "test_nosqli": true, "test_jwt": true, "record_finding": true,
 	}
 )
 
@@ -196,6 +205,12 @@ const gateRefusalPrefix = "refused: no approved plan item"
 // stall detection, so a model that keeps emitting mutating requests is stopped
 // instead of running to the iteration cap.
 const httpGateRefusalPrefix = "refused: http_request"
+
+// jwtGateRefusalPrefix begins the test_jwt destructive-switch refusal. Like
+// gateRefusalPrefix and httpGateRefusalPrefix the loop matches it so a switch-off
+// refusal counts as unproductive for stall detection, and dispatch classifies it
+// as "refused", so it must stay in sync with that handling.
+const jwtGateRefusalPrefix = "refused: test_jwt"
 
 // safeMethod normalizes an HTTP method the way the engine does (trim, upper, an
 // empty method defaults to GET), so the gate decides on the exact method that
@@ -394,7 +409,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 	switch {
 	case err != nil:
 		outcome = "error"
-	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix):
+	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix):
 		outcome = "refused"
 	}
 	a.audit.Log(audit.Event{
@@ -426,6 +441,8 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		return p.URL, tc.Name + " " + safeMethod(p.Method) + " " + llm.RedactURL(p.URL), ""
 	case "test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli":
 		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
+	case "test_jwt":
+		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
 	case "run_dom_xss":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
 	case "run_stack_check":
@@ -680,6 +697,43 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return "", err
 		}
 		// CheckNoSQLi returns a value Finding; a zero Class means no hit.
+		if f.Class == "" {
+			return a.checkResult(nil, nil)
+		}
+		return a.checkResult(&f, nil)
+	case "test_jwt":
+		var args struct {
+			Target string `json:"target"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// Master kill-switch FIRST, before any probe and before the plan gate: a
+		// forgery check mints forged tokens, so it is refused outright when
+		// allow_destructive is off, spending zero requests. Any class/method field
+		// in the model args is ignored (the args struct reads only target), so the
+		// model can never steer the gate's class off the jwtForgeryClass literal.
+		if !a.allowDestructive {
+			return fmt.Sprintf("%s refused: allow_destructive is not enabled for this engagement", jwtGateRefusalPrefix), nil
+		}
+		// Resolve the acting account's JWT credential and where it rides. A non-JWT
+		// (opaque) credential is a no-op: nothing can be forged from it, so we send
+		// no probe and do not even consult the plan gate.
+		realToken, loc, ok := a.actingJWT()
+		if !ok {
+			return a.checkResult(nil, nil)
+		}
+		// Hard gate: the class is the tool-derived jwtForgeryClass constant (NEVER
+		// from model args). Refuse unless an approved jwt-forgery plan item covers
+		// the target — fail-closed: no probe is sent on refusal.
+		if ref := a.executeGate(jwtForgeryClass, args.Target, ""); ref != "" {
+			return ref, nil
+		}
+		f, err := checks.CheckJWTForgery(ctx, a.eng, args.Target, realToken, loc)
+		if err != nil {
+			return "", err
+		}
+		// CheckJWTForgery returns a value Finding; a zero Class means no hit.
 		if f.Class == "" {
 			return a.checkResult(nil, nil)
 		}
@@ -1109,6 +1163,32 @@ func (a *Agent) scanPorts(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return a.recordToolFindings(ctx, findings, skipped, true)
+}
+
+// actingJWT resolves the JWT credential the test_jwt oracle replays and where it
+// rides on the request. It scans the engagement accounts in order and returns
+// the FIRST JWT-shaped credential it finds: a JWT-shaped BearerToken rides in the
+// Authorization header (InCookie:false); otherwise a JWT-shaped cookie VALUE
+// rides in that named cookie (InCookie:true). Cookie names are scanned in sorted
+// order so the choice is deterministic across runs. ok is false when no account
+// carries a JWT-shaped credential — the caller then no-ops without probing.
+func (a *Agent) actingJWT() (realToken string, loc checks.TokenLocation, ok bool) {
+	for _, acct := range a.accounts {
+		if checks.IsJWT(acct.BearerToken) {
+			return acct.BearerToken, checks.TokenLocation{InCookie: false}, true
+		}
+		names := make([]string, 0, len(acct.Cookies))
+		for name := range acct.Cookies {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if checks.IsJWT(acct.Cookies[name]) {
+				return acct.Cookies[name], checks.TokenLocation{InCookie: true, CookieName: name}, true
+			}
+		}
+	}
+	return "", checks.TokenLocation{}, false
 }
 
 func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1864,4 +1865,170 @@ func TestDestructiveRefusedWhenSwitchOff(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, out, "refused")
 	assert.Equal(t, 1, on.eng.RequestsUsed())
+}
+
+// --- test_jwt (A07 JWT-forgery tool, gated on allow_destructive) -------------
+
+// makeTestJWT builds a JWT-shaped HS256 token (header.payload.sig) for the given
+// payload. The signature segment is arbitrary: the oracle server below accepts a
+// forged alg:none token or the exact real token by string identity, so it never
+// needs to verify the HMAC. IsJWT accepts it (3 segments, header carries "alg").
+func makeTestJWT(t *testing.T, payload map[string]any) string {
+	t.Helper()
+	hdr, err := json.Marshal(map[string]any{"alg": "HS256", "typ": "JWT"})
+	require.NoError(t, err)
+	pl, err := json.Marshal(payload)
+	require.NoError(t, err)
+	enc := base64.RawURLEncoding
+	return enc.EncodeToString(hdr) + "." + enc.EncodeToString(pl) + "." + enc.EncodeToString([]byte("sig"))
+}
+
+// jwtHeaderAlg returns the "alg" of a 3-segment token, or "" when it is not a
+// decodable 3-segment JWT (so a 4-segment junk token reads as "").
+func jwtHeaderAlg(tok string) string {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	s, _ := m["alg"].(string)
+	return s
+}
+
+// jwtForgeryOracleServer accepts a forged alg:none token or the exact real token
+// (string identity), and rejects everything else — an unauthenticated request, a
+// junk token, and a tampered HS256 token whose signature it would reject. That
+// is the minimum oracle CheckJWTForgery needs: authed is success-shaped and
+// distinguishable from both the unauth and junk responses, and the alg:none
+// forgery (tried first) is accepted.
+func jwtForgeryOracleServer(t *testing.T, realToken string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := ""
+		if a := r.Header.Get("Authorization"); strings.HasPrefix(a, "Bearer ") {
+			tok = strings.TrimPrefix(a, "Bearer ")
+		}
+		switch jwtHeaderAlg(tok) {
+		case "none", "None", "NONE":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("TOP SECRET DASHBOARD DATA for the signed-in user"))
+			return
+		}
+		if tok == realToken {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("TOP SECRET DASHBOARD DATA for the signed-in user"))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("unauthorized"))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// With allow_destructive OFF, test_jwt is refused BEFORE any probe even though an
+// approved jwt-forgery item and a JWT account are present: the master switch
+// dominates. The refusal names allow_destructive and spends zero requests.
+func TestTestJWT_RefusedWhenSwitchOff(t *testing.T) {
+	real := makeTestJWT(t, map[string]any{"sub": "alice", "role": "user"})
+	srv := jwtForgeryOracleServer(t, real)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	eng := httpengine.New(nil, pol, 20)
+	store := finding.NewStore()
+	item := plan.Item{Class: "jwt-forgery", Target: srv.URL + "/me", Status: plan.StatusApproved}
+	ag := New(nil, eng, store, recon.Surface{}, []config.Account{{ID: "alice", BearerToken: real}}, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}, AllowDestructive: false})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_jwt", map[string]string{"target": srv.URL + "/me"}))
+	require.NoError(t, err)
+	assert.Contains(t, out, jwtGateRefusalPrefix)
+	assert.Contains(t, out, "allow_destructive")
+	assert.Equal(t, 0, eng.RequestsUsed(), "a switch-off refusal must send no request")
+	assert.Empty(t, ag.candidates, "no candidate may be recorded on refusal")
+	assert.Empty(t, store.List(), "no finding may be recorded on refusal")
+}
+
+// With the switch ON and an approved jwt-forgery item, the gate opens and the
+// check runs against an oracle that accepts an alg:none forgery, yielding a
+// jwt-forgery finding. Requests are spent (probes were sent).
+func TestTestJWT_RunsWhenApprovedAndSwitchOn(t *testing.T) {
+	real := makeTestJWT(t, map[string]any{"sub": "alice", "role": "user"})
+	srv := jwtForgeryOracleServer(t, real)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	eng := httpengine.New(nil, pol, 20)
+	store := finding.NewStore()
+	item := plan.Item{Class: "jwt-forgery", Target: srv.URL + "/me", Status: plan.StatusApproved}
+	ag := New(nil, eng, store, recon.Surface{}, []config.Account{{ID: "alice", BearerToken: real}}, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}, AllowDestructive: true})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_jwt", map[string]string{"target": srv.URL + "/me"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Greater(t, eng.RequestsUsed(), 0, "the approved check must actually send probes")
+	require.Len(t, ag.candidates, 1, "the approved jwt-forgery check must produce a candidate")
+	assert.Equal(t, "jwt-forgery", ag.candidates[0].Class)
+	assert.Contains(t, out, "jwt-forgery")
+}
+
+// An account whose credential is opaque (not JWT-shaped) is a no-op: nothing can
+// be forged from it, so test_jwt sends no probe, records nothing, and does not
+// crash — even with the switch on and an approved item present.
+func TestTestJWT_NonJWTTokenNoOp(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("no probe may be sent for a non-JWT credential")
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	eng := httpengine.New(nil, pol, 20)
+	store := finding.NewStore()
+	item := plan.Item{Class: "jwt-forgery", Target: srv.URL + "/me", Status: plan.StatusApproved}
+	ag := New(nil, eng, store, recon.Surface{}, []config.Account{{ID: "alice", BearerToken: "opaque-not-a-jwt"}}, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}, AllowDestructive: true})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_jwt", map[string]string{"target": srv.URL + "/me"}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Equal(t, 0, eng.RequestsUsed(), "a non-JWT no-op must send no request")
+	assert.Empty(t, ag.candidates)
+	assert.Empty(t, store.List())
+}
+
+// The gate's class is the tool-derived "jwt-forgery" literal: a class/method
+// field in the model's args can neither steer the gate nor borrow a different
+// class's approval. Here only a broken-access-control item is approved, so a
+// test_jwt call claiming class=broken-access-control is still refused for
+// jwt-forgery, fail-closed with no probe.
+func TestTestJWT_ClassIsToolDerived(t *testing.T) {
+	real := makeTestJWT(t, map[string]any{"sub": "alice", "role": "user"})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("no probe may be sent when no jwt-forgery item is approved")
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	eng := httpengine.New(nil, pol, 20)
+	store := finding.NewStore()
+	// Only a DIFFERENT class is approved for this target.
+	item := plan.Item{Class: "broken-access-control", Target: srv.URL + "/me", Status: plan.StatusApproved}
+	ag := New(nil, eng, store, recon.Surface{}, []config.Account{{ID: "alice", BearerToken: real}}, config.Budgets{}, pol,
+		[]string{srv.URL}, "", nil, NetworkOptions{}, PhaseOptions{Phase: "execute", Plan: []plan.Item{item}, AllowDestructive: true})
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_jwt", map[string]string{
+		"target": srv.URL + "/me", "class": "broken-access-control", "method": "GET",
+	}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "jwt-forgery", "the gate must refuse for the tool-derived jwt-forgery class, not the model's class arg")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
+	assert.Empty(t, ag.candidates)
 }

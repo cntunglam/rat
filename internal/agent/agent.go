@@ -575,7 +575,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				// model that varies the refused target each turn resets the streak
 				// and loops to the iteration cap. (A phase-guard refusal returns an
 				// error and is already counted below.)
-				if strings.HasPrefix(out, gateRefusalPrefix) || strings.HasPrefix(out, httpGateRefusalPrefix) {
+				if strings.HasPrefix(out, gateRefusalPrefix) || strings.HasPrefix(out, httpGateRefusalPrefix) || strings.HasPrefix(out, jwtGateRefusalPrefix) {
 					unproductiveStreak++
 				} else {
 					unproductiveStreak = 0

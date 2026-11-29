@@ -45,6 +45,40 @@ func TestDOMXSS_ClassifiedNonMutating(t *testing.T) {
 	assert.False(t, Classify("DOM-XSS", ""))
 }
 
+// Task 3 (A07): jwt synonyms canonicalise to the "jwt-forgery" class so the
+// execute gate, CanonClass-based dedup and the recorded class all agree.
+func TestCanonClass_JWTForgerySynonyms(t *testing.T) {
+	for _, s := range []string{"jwt", "jwt-forgery", "jwt_forgery", "JWT", "JWT_Forgery", " jwt "} {
+		assert.Equal(t, "jwt-forgery", CanonClass(s), s)
+	}
+}
+
+// jwt-forgery replays only GET probes, so by method it is non-mutating exactly
+// like a read class — the allow_destructive switch and the safe-sweep exclusion
+// govern it, not the Mutating flag.
+func TestClassify_JWTForgeryNonMutating(t *testing.T) {
+	assert.False(t, Classify("jwt-forgery", "GET"), "jwt-forgery replays are GET → non-mutating")
+	assert.False(t, Classify("jwt", ""), "jwt synonym at empty method is non-mutating")
+	// A non-GET method still forces mutating, as for any class.
+	assert.True(t, Classify("jwt-forgery", "POST"))
+}
+
+// jwt-forgery is switch-gated: even though it is non-mutating, `approve
+// --all-safe` must NOT sweep it up — it runs only on an explicitly approved
+// item. A plain read class (and a non-switch-gated item) stays auto-approvable.
+func TestAutoApprovable_ExcludesSwitchGatedJWTForgery(t *testing.T) {
+	jwtItem := Item{Class: "jwt-forgery", Target: "https://x/me", Status: StatusProposed, Mutating: Classify("jwt-forgery", "GET")}
+	assert.False(t, jwtItem.Mutating, "jwt-forgery item is stored non-mutating")
+	assert.False(t, AutoApprovable(jwtItem), "a switch-gated jwt-forgery item must be excluded from the safe sweep")
+
+	// A synonym spelling is excluded just the same (CanonClass-normalised).
+	assert.False(t, AutoApprovable(Item{Class: "jwt", Target: "https://x/me", Mutating: false}))
+
+	// An ordinary non-mutating read item remains auto-approvable; a mutating item never is.
+	assert.True(t, AutoApprovable(Item{Class: "sql-injection", Target: "https://x/i", Mutating: false}))
+	assert.False(t, AutoApprovable(Item{Class: "sql-injection", Target: "https://x/i", Mutating: true}))
+}
+
 func TestCanonTarget_StripsQueryAndTrailingSlash(t *testing.T) {
 	assert.Equal(t, "http://h/a", CanonTarget("http://H/a/?q=1"))
 	assert.Equal(t, "http://h", CanonTarget("http://h/"))

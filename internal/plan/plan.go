@@ -81,6 +81,27 @@ var readClasses = map[string]bool{
 	"dom-xss": true,
 }
 
+// switchGatedClasses are recognized read-only (GET-replay) classes whose checks
+// are nonetheless governed by the allow_destructive master kill-switch, so they
+// must NEVER be auto-approved by `approve --all-safe`: they run only on an item
+// an operator explicitly approved AND with the switch on. "jwt-forgery" is one —
+// its forgery-replay check sends only safe GET probes (Classify treats it as
+// non-mutating), but minting forged tokens is sensitive enough to stay behind
+// the switch, so it is deliberately kept out of the safe sweep. Being a known
+// class, it is also treated as non-mutating by Classify (via AutoApprovable the
+// sweep still excludes it), which is the single source of truth for both.
+var switchGatedClasses = map[string]bool{
+	"jwt-forgery": true,
+}
+
+// AutoApprovable reports whether a proposed item may be swept up by
+// `approve --all-safe`. It must be non-mutating AND not switch-gated: a
+// switch-gated class (e.g. jwt-forgery) is GET-safe yet runs only on an
+// explicitly approved item, so it is excluded from the safe sweep.
+func AutoApprovable(it Item) bool {
+	return !it.Mutating && !switchGatedClasses[CanonClass(it.Class)]
+}
+
 // Classify reports whether a test is mutating. It is non-mutating only when
 // the method is empty/GET/HEAD AND the class is a known read-oriented class.
 // Safety property: it defaults to mutating when uncertain (unknown class or
@@ -91,7 +112,11 @@ func Classify(class, method string) bool {
 	default:
 		return true
 	}
-	return !readClasses[CanonClass(class)]
+	c := CanonClass(class)
+	// A switch-gated class (jwt-forgery) replays only GET probes, so it is
+	// non-mutating by method exactly like a read class; the allow_destructive
+	// switch and the safe-sweep exclusion (AutoApprovable) govern it instead.
+	return !readClasses[c] && !switchGatedClasses[c]
 }
 
 // CanonTarget reduces a URL to lowercase scheme+host plus path, dropping the
@@ -134,6 +159,8 @@ func CanonClass(s string) string {
 		return "crlf"
 	case "nosqli", "nosql", "nosql-injection", "no-sql-injection", "mongodb-injection":
 		return "nosql-injection"
+	case "jwt", "jwt-forgery", "jwt-forgery-replay", "jwt-token-forgery":
+		return "jwt-forgery"
 	default:
 		return n
 	}

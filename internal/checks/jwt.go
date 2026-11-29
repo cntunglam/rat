@@ -94,6 +94,12 @@ func parseJWT(token string) (*jwt, error) {
 	}, nil
 }
 
+// IsJWT reports whether s looks like a JWT (three '.'-separated segments whose
+// header decodes to a JSON object with an "alg" key). It is a one-line exported
+// wrapper over the unexported isJWT so callers outside this package (the agent's
+// test_jwt tool) can shape-test a credential before building a TokenLocation.
+func IsJWT(s string) bool { return isJWT(s) }
+
 // isJWT reports whether s looks like a JWT: three '.'-separated segments whose
 // header segment decodes to a JSON object containing an "alg" key.
 func isJWT(s string) bool {
