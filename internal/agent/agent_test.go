@@ -1974,8 +1974,11 @@ func TestTestJWT_RunsWhenApprovedAndSwitchOn(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, out, "refused")
 	assert.Greater(t, eng.RequestsUsed(), 0, "the approved check must actually send probes")
-	require.Len(t, ag.candidates, 1, "the approved jwt-forgery check must produce a candidate")
-	assert.Equal(t, "jwt-forgery", ag.candidates[0].Class)
+	// test_jwt stores the finding DIRECTLY (not via a model-mediated candidate),
+	// so the result is reported as "recorded" and the store holds the finding.
+	require.Len(t, store.List(), 1, "the approved jwt-forgery check must record a finding directly")
+	assert.Equal(t, "jwt-forgery", store.List()[0].Class)
+	assert.Contains(t, out, "recorded")
 	assert.Contains(t, out, "jwt-forgery")
 }
 

@@ -714,7 +714,7 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		// in the model args is ignored (the args struct reads only target), so the
 		// model can never steer the gate's class off the jwtForgeryClass literal.
 		if !a.allowDestructive {
-			return fmt.Sprintf("%s refused: allow_destructive is not enabled for this engagement", jwtGateRefusalPrefix), nil
+			return fmt.Sprintf("%s: allow_destructive is not enabled for this engagement", jwtGateRefusalPrefix), nil
 		}
 		// Resolve the acting account's JWT credential and where it rides. A non-JWT
 		// (opaque) credential is a no-op: nothing can be forged from it, so we send
@@ -737,7 +737,19 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if f.Class == "" {
 			return a.checkResult(nil, nil)
 		}
-		return a.checkResult(&f, nil)
+		// Both outcomes are backed by the native CheckJWTForgery check, so the
+		// finding is stored DIRECTLY (mirroring run_dom_xss / run_stack_check)
+		// rather than via model-mediated record_finding — which rebuilds the
+		// finding from model args and DROPS Verification. Storing natively
+		// preserves the natively built Verification so each outcome is routed
+		// correctly by report.partition: a proven forgery (Verification unset,
+		// Unverified=false) is promoted to the proven tier by the results gate,
+		// while a weak-secret concern (Verification="concern", Unverified=true)
+		// reaches the review tier and is never counted as proven. The result is
+		// returned as "recorded" so the model does not re-record it; the
+		// class+endpoint dedupe in the store is the backstop if it still tries.
+		id := a.recordJWTFinding(ctx, f)
+		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
 	case "run_stack_check":
 		var args struct {
 			CheckID string `json:"check_id"`
@@ -931,6 +943,19 @@ func (a *Agent) recordDOMXSSFinding(ctx context.Context, target, param string, e
 		Unverified: false, // backed by a native browser observation of execution
 		Active:     true,  // produced by executing an approved plan item
 	}
+	return a.store.Add(ctx, f)
+}
+
+// recordJWTFinding stores a CheckJWTForgery result directly, preserving the
+// natively built Verification so both outcomes reach the report correctly: a
+// proven forgery (Verification unset, Unverified=false) is promoted to the
+// proven tier by the results gate, while a weak-secret concern
+// (Verification="concern", Unverified=true) routes to the review tier via
+// report.partition and is never counted as proven. The finding is marked Active
+// since it is produced by executing an approved plan item; its natively built
+// Unverified flag, redacted evidence and metadata are preserved as-is.
+func (a *Agent) recordJWTFinding(ctx context.Context, f finding.Finding) string {
+	f.Active = true
 	return a.store.Add(ctx, f)
 }
 
