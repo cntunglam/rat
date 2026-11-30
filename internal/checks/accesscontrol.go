@@ -38,6 +38,18 @@ import (
 //     other account it is a denial (no finding).
 //   - ownerID and otherID must be non-empty and different (else error).
 func CompareAccess(ctx context.Context, eng *httpengine.Engine, ownerID, otherID, resourceURL string) (*finding.Finding, error) {
+	// By default the owner marker is the account id itself — correct when responses
+	// identify the owner by that id/username (e.g. an email that contains it).
+	return CompareAccessMarked(ctx, eng, ownerID, otherID, resourceURL, ownerID)
+}
+
+// CompareAccessMarked is CompareAccess with an explicit ownerMarker: the value
+// that identifies the owner INSIDE the resource body, used when the credential
+// account id does not itself appear in responses — an app that scopes objects by
+// a numeric user id (Juice Shop's basket carries "UserId": 26, never "eval-a").
+// The owner-specificity gate looks for ownerMarker, not ownerID; everything else
+// (two-fetch differential, equivalence, denial handling) is identical.
+func CompareAccessMarked(ctx context.Context, eng *httpengine.Engine, ownerID, otherID, resourceURL, ownerMarker string) (*finding.Finding, error) {
 	if ownerID == "" || otherID == "" {
 		return nil, errors.New("CompareAccess requires non-empty ownerID and otherID")
 	}
@@ -70,7 +82,7 @@ func CompareAccess(ctx context.Context, eng *httpengine.Engine, ownerID, otherID
 	if !isSuccess(otherEv) || notData(otherEv.Response.Body) || !equivalent(ownerEv, otherEv) {
 		return nil, nil
 	}
-	if !hasOwnerMarker(ownerEv.Response.Body, ownerID) {
+	if !hasOwnerMarker(ownerEv.Response.Body, ownerMarker) {
 		return nil, nil // identical, non-owner-specific content: public by design
 	}
 
