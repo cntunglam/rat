@@ -11,16 +11,31 @@
 # gitignored .run/ dir next to this script. No secrets are committed.
 #
 # Usage:
-#   eval/juiceshop/run-eval.sh
+#   eval/juiceshop/run-eval.sh                      # drive with a local LLM (default)
+#   RUNPOD_API_KEY=rpa_... eval/juiceshop/run-eval.sh --runpod   # drive via Runpod serverless
+#
+# --runpod points the agent at the Runpod Serverless endpoint instead of a local
+# LLM. Put your Runpod API key in the RUNPOD_API_KEY environment variable -- never
+# in a file and never committed; the script reads it from the env at runtime and
+# never prints it.
 #
 # Override via env:
-#   AIPENTEST_BASE_URL   local LLM endpoint      (default http://localhost:1234/v1)
-#   AIPENTEST_MODEL      model id                (default qwen3.5-9b-uncensored-hauhaucs-aggressive)
-#   JUICE_URL            target base URL         (default http://localhost:3000)
-#   JUICE_NAME           container name          (default juiceshop-eval)
-#   JUICE_IMAGE          image                   (default bkimminich/juice-shop:latest)
+#   AIPENTEST_BASE_URL   LLM endpoint     (default http://localhost:1234/v1; with --runpod, the Runpod URL)
+#   AIPENTEST_MODEL      model id         (default qwen3.5-9b-...; with --runpod, the deployed GGUF id)
+#   RUNPOD_API_KEY       Runpod API key   (REQUIRED with --runpod; from the env or auto-loaded from the gitignored .run/.env)
+#   RUNPOD_ENDPOINT_ID   Runpod endpoint  (default c61ddfectykynd)
+#   JUICE_URL            target base URL  (default http://localhost:3000)
+#   JUICE_NAME           container name   (default juiceshop-eval)
+#   JUICE_IMAGE          image            (default bkimminich/juice-shop:latest)
 #   KEEP_JUICE=1         leave the container running on exit (default: leave it up)
 set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Auto-load gitignored local secrets (e.g. RUNPOD_API_KEY) if present, so you -- or
+# an agent running this for you -- need not export them by hand each run, and the
+# key value never has to be pasted into a chat. .run/ is gitignored; never commit
+# this file. Create it with:  echo 'export RUNPOD_API_KEY=rpa_...' > .run/.env
+if [ -f "$HERE/.run/.env" ]; then set -a; . "$HERE/.run/.env"; set +a; fi
 
 JUICE_IMAGE="${JUICE_IMAGE:-bkimminich/juice-shop:latest}"
 JUICE_NAME="${JUICE_NAME:-juiceshop-eval}"
@@ -28,7 +43,36 @@ JUICE_URL="${JUICE_URL:-http://localhost:3000}"
 BASE_URL="${AIPENTEST_BASE_URL:-http://localhost:1234/v1}"
 MODEL="${AIPENTEST_MODEL:-qwen3.5-9b-uncensored-hauhaucs-aggressive}"
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Parse flags.
+RUNPOD=0
+for arg in "$@"; do
+  case "$arg" in
+    --runpod) RUNPOD=1 ;;
+    -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^#\{0,1\} \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+# --runpod: drive the eval from the Runpod Serverless endpoint instead of a local
+# LLM. The key is read ONLY from $RUNPOD_API_KEY and handed to the openai-compatible
+# provider via LMSTUDIO_KEY (the var the engagement template's api_key_env names).
+# An explicit AIPENTEST_BASE_URL / AIPENTEST_MODEL still wins, so --runpod can point
+# at a different endpoint or quant.
+RUNPOD_ENDPOINT_ID="${RUNPOD_ENDPOINT_ID:-c61ddfectykynd}"
+MODE_DESC="local LLM"
+if [ "$RUNPOD" = 1 ]; then
+  if [ -z "${RUNPOD_API_KEY:-}" ]; then
+    echo "error: --runpod needs your Runpod API key in \$RUNPOD_API_KEY." >&2
+    echo "       create one at console.runpod.io -> Settings -> API Keys, then run:" >&2
+    echo "       export RUNPOD_API_KEY=rpa_... && $0 --runpod" >&2
+    exit 1
+  fi
+  BASE_URL="${AIPENTEST_BASE_URL:-https://api.runpod.ai/v2/${RUNPOD_ENDPOINT_ID}/openai/v1}"
+  MODEL="${AIPENTEST_MODEL:-HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M}"
+  LMSTUDIO_KEY="$RUNPOD_API_KEY"
+  MODE_DESC="Runpod serverless ($RUNPOD_ENDPOINT_ID)"
+fi
+
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 RUN_DIR="$HERE/.run"
 mkdir -p "$RUN_DIR"
@@ -91,8 +135,24 @@ log "rendered config -> $CFG"
 log "building aipentest"
 ( cd "$REPO_ROOT" && go build -o "$RUN_DIR/aipentest" ./cmd/aipentest )
 rm -rf "$RUN_DIR/ws" "$OUT_DIR"
-export LMSTUDIO_KEY="${LMSTUDIO_KEY:-lmstudio}"   # LM Studio ignores the value; the provider just needs it set
-log "running full pipeline: discover -> approve -> execute -> verify -> report (model=$MODEL)"
+export LMSTUDIO_KEY="${LMSTUDIO_KEY:-lmstudio}"   # local LM Studio ignores the value; --runpod set it to the Runpod key above
+
+# With --runpod, warm the endpoint first: a cold worker pulls the ~21GB model
+# (up to a few minutes), which would otherwise time out the agent's first call.
+if [ "$RUNPOD" = 1 ]; then
+  log "warming Runpod endpoint (first cold start pulls the model; up to ~3 min)..."
+  warm_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 300 \
+    "$BASE_URL/chat/completions" \
+    -H "Authorization: Bearer $RUNPOD_API_KEY" -H 'Content-Type: application/json' \
+    --data '{"model":"'"$MODEL"'","messages":[{"role":"user","content":"ok"}],"max_tokens":1}' || true)"
+  if [ "$warm_code" = 200 ]; then
+    log "endpoint warm (HTTP 200)"
+  else
+    log "warmup returned HTTP ${warm_code:-none} -- continuing; the first eval call will cold-start"
+  fi
+fi
+
+log "running full pipeline: discover -> approve -> execute -> verify -> report (driver=$MODE_DESC, model=$MODEL)"
 "$RUN_DIR/aipentest" run --auto -workspace "$RUN_DIR/ws" -config "$CFG"
 
 # 5) Point at the artifacts.
