@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"time"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -139,7 +141,7 @@ func (p *OpenAIProvider) chatWithLimit(ctx context.Context, msgs []Message, tool
 		params.Tools = append(params.Tools, openai.ChatCompletionToolParam{Function: fd})
 	}
 
-	resp, err := p.client.Chat.Completions.New(ctx, params)
+	resp, err := p.newWithRetry(ctx, params)
 	if err != nil {
 		return Response{}, wrapOpenAIErr(err)
 	}
@@ -147,6 +149,15 @@ func (p *OpenAIProvider) chatWithLimit(ctx context.Context, msgs []Message, tool
 		return Response{}, errors.New("openai: response contained no choices")
 	}
 	ch := resp.Choices[0]
+	// Some OpenAI-compatible servers (e.g. llama.cpp) emit a tool call with empty
+	// or non-JSON arguments. An empty value cannot be marshaled back into the
+	// transcript (jsontext: "unexpected end of JSON input"), so normalize it to an
+	// empty object here, before it is stored in Native or ToolCalls.
+	for i := range ch.Message.ToolCalls {
+		if a := ch.Message.ToolCalls[i].Function.Arguments; a == "" || !json.Valid([]byte(a)) {
+			ch.Message.ToolCalls[i].Function.Arguments = "{}"
+		}
+	}
 	out := Response{
 		Text:       ch.Message.Content,
 		StopReason: mapOpenAIStop(ch.FinishReason),
@@ -172,6 +183,48 @@ func mapOpenAIStop(s string) string {
 	default:
 		return StopOther
 	}
+}
+
+// transientRetries bounds how many times newWithRetry re-sends a request that
+// failed transiently. The backoff grows 2s,4s,…,60s, so 8 attempts span ~4min —
+// enough to ride a serverless cold start (a scale-to-zero endpoint such as Runpod
+// returns 502/503/504 while a worker boots, which is not a real failure).
+const transientRetries = 8
+
+// newWithRetry sends the chat request, retrying a transient gateway/network error
+// with growing backoff. A genuine 4xx (auth, validation, rate limit) or a
+// cancelled context returns immediately — only 502/503/504 and bare network
+// errors are retried.
+func (p *OpenAIProvider) newWithRetry(ctx context.Context, params openai.ChatCompletionNewParams) (*openai.ChatCompletion, error) {
+	backoff := 2 * time.Second
+	for attempt := 0; ; attempt++ {
+		resp, err := p.client.Chat.Completions.New(ctx, params)
+		if err == nil || attempt >= transientRetries || !isTransientErr(err) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 60*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+// isTransientErr reports whether err is a retryable gateway or network blip (a
+// cold-starting worker), as opposed to a real failure or a cancelled context.
+func isTransientErr(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var apierr *openai.Error
+	if errors.As(err, &apierr) {
+		return apierr.StatusCode == 502 || apierr.StatusCode == 503 || apierr.StatusCode == 504
+	}
+	var neterr net.Error
+	return errors.As(err, &neterr)
 }
 
 // wrapOpenAIErr returns a clean error built from status and API message only,

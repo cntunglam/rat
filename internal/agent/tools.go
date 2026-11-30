@@ -630,6 +630,11 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 	if !a.toolAllowedInPhase(tc.Name) {
 		return "", fmt.Errorf("tool %q is not available in the %q phase", tc.Name, a.phase)
 	}
+	// Resolve a model-supplied hostless "url"/"target" (e.g. "/rest/admin") against
+	// the engagement's primary target before any handler reads it, so a bare path no
+	// longer trips the scope policy's hostless-URL guard. No-op for absolute URLs and
+	// for tools without those args.
+	tc.Args = a.resolveToolURLs(tc.Args)
 	switch tc.Name {
 	case "recon":
 		// The provider never sees raw frontend secret values; a.surface stays raw.

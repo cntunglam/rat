@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -428,6 +429,78 @@ func (a *Agent) targetHostnames() []string {
 		out = append(out, h)
 	}
 	return out
+}
+
+// baseTargetURL returns the engagement's primary target as an absolute base URL
+// (scheme + host only), or nil when no target parses. A schemeless "host:port"
+// target is treated as http.
+func (a *Agent) baseTargetURL() *url.URL {
+	for _, t := range a.targets {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		u, err := url.Parse(t)
+		if err != nil || u.Host == "" {
+			u, err = url.Parse("http://" + t)
+		}
+		if err != nil || u.Host == "" {
+			continue
+		}
+		return &url.URL{Scheme: u.Scheme, Host: u.Host}
+	}
+	return nil
+}
+
+// resolveURL turns a model-supplied URL into an absolute one. The model often
+// emits a bare path ("/rest/admin"); the scope policy then rejects it as a
+// hostless URL even though the path is on the in-scope target. A pure relative
+// reference (no scheme, host or opaque part) is resolved against the engagement's
+// primary target; an already-absolute URL is returned unchanged, as is an
+// unparseable value (the policy still decides). This can never reach a new host:
+// the base is the engagement's own target, and the resolved URL still passes the
+// scope check.
+func (a *Agent) resolveURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return raw
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
+		return raw
+	}
+	base := a.baseTargetURL()
+	if base == nil {
+		return raw
+	}
+	return base.ResolveReference(u).String()
+}
+
+// resolveToolURLs resolves a model tool call's "url" and "target" string args
+// against the base target (see resolveURL). It returns the args byte-identical
+// when nothing hostless was present, so non-URL tools and absolute URLs are
+// untouched.
+func (a *Agent) resolveToolURLs(raw json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return raw
+	}
+	changed := false
+	for _, k := range []string{"url", "target"} {
+		if s, ok := m[k].(string); ok {
+			if r := a.resolveURL(s); r != s {
+				m[k] = r
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	if b, err := json.Marshal(m); err == nil {
+		return b
+	}
+	return raw
 }
 
 // hostnameOf derives the lowercased hostname from a target string. A URL yields
