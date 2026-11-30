@@ -150,6 +150,96 @@ func TestMatches_LoginAndResetRateLimitDoNotCollide(t *testing.T) {
 	assert.True(t, Matches(resetItem, "missing-rate-limit-reset", resetURL, "", ""))
 }
 
+// Task 4 (A07 v1.1c): the registration rate-limit synonyms canonicalise to the
+// DISTINCT "missing-rate-limit-registration" class — never to the login or reset
+// class — so the switch gate, CanonTarget-based dedup and the recorded class all
+// agree and never collide with the sibling rate-limit classes.
+func TestCanonClass_RegistrationRateLimitAliases(t *testing.T) {
+	for _, s := range []string{"missing-rate-limit-registration", "registration-rate-limit", "missing-registration-rate-limit", "signup-rate-limit", "missing-signup-rate-limit", "Registration_Rate_Limit", " SIGNUP-RATE-LIMIT "} {
+		assert.Equal(t, "missing-rate-limit-registration", CanonClass(s), s)
+	}
+	// The login and reset class mappings are unchanged by the registration split.
+	assert.Equal(t, "missing-rate-limit", CanonClass("missing-rate-limit"))
+	assert.Equal(t, "missing-rate-limit-reset", CanonClass("missing-rate-limit-reset"))
+	// The registration class is a strict sibling, never equal to login or reset.
+	assert.NotEqual(t, CanonClass("missing-rate-limit"), CanonClass("missing-rate-limit-registration"))
+	assert.NotEqual(t, CanonClass("missing-rate-limit-reset"), CanonClass("missing-rate-limit-registration"))
+}
+
+// missing-rate-limit-registration is switch-gated and NOT auto-approvable, exactly
+// like the login and reset siblings: it runs only on an explicitly approved item
+// with the switch on, never via the `approve --all-safe` sweep.
+func TestRegistrationRateLimit_SwitchGated_NotAutoApprovable(t *testing.T) {
+	it := Item{Class: "missing-rate-limit-registration", Status: StatusProposed}
+	if AutoApprovable(it) {
+		t.Fatal("switch-gated registration class must not be auto-approvable")
+	}
+	if !IsSwitchGated("missing-rate-limit-registration") {
+		t.Fatal("expected the registration class to be switch-gated")
+	}
+	// A synonym spelling is excluded just the same (CanonClass-normalised).
+	assert.False(t, AutoApprovable(Item{Class: "registration-rate-limit", Status: StatusProposed}))
+}
+
+// CanonTarget strips a hash-routed SPA's fragment, so the login (/#/login), reset
+// (/#/forgot-password) and registration (/#/register) pages all canonicalise to the
+// SAME target. The distinct classes are what keep the three rate-limit proposals
+// apart under Merge: all three must survive (none deduped away) even though their
+// canonical targets are identical.
+func TestRateLimitProposals_SPACollision_AllThreeSurviveMerge(t *testing.T) {
+	const loginURL = "https://app/#/login"
+	const resetURL = "https://app/#/forgot-password"
+	const regURL = "https://app/#/register"
+	// Precondition: all three SPA routes canonicalise to one target.
+	assert.Equal(t, CanonTarget(loginURL), CanonTarget(resetURL), "login and reset must collapse to one target")
+	assert.Equal(t, CanonTarget(loginURL), CanonTarget(regURL), "login and registration must collapse to one target")
+
+	proposed := []Item{
+		{ID: "login", Class: "missing-rate-limit", Target: loginURL, Status: StatusProposed},
+		{ID: "reset", Class: "missing-rate-limit-reset", Target: resetURL, Status: StatusProposed},
+		{ID: "reg", Class: "missing-rate-limit-registration", Target: regURL, Status: StatusProposed},
+	}
+	got := Merge(nil, proposed)
+	assert.Len(t, got, 3, "all three distinct-class proposals must survive Merge despite the colliding canonical target")
+
+	classes := map[string]bool{}
+	for _, it := range got {
+		classes[CanonClass(it.Class)] = true
+	}
+	assert.True(t, classes["missing-rate-limit"], "login proposal must survive")
+	assert.True(t, classes["missing-rate-limit-reset"], "reset proposal must survive")
+	assert.True(t, classes["missing-rate-limit-registration"], "registration proposal must survive")
+}
+
+// The registration class is distinct from login and reset even after CanonTarget
+// collapses their SPA routes to one target: Matches must be false across the
+// classes in BOTH directions, so an approved login item never arms the registration
+// gate (and vice versa).
+func TestMatches_RegistrationDoesNotCollideWithLoginOrReset(t *testing.T) {
+	const loginURL = "https://app/#/login"
+	const resetURL = "https://app/#/forgot-password"
+	const regURL = "https://app/#/register"
+	assert.Equal(t, CanonTarget(loginURL), CanonTarget(regURL), "precondition: login and registration collapse to one target")
+	assert.Equal(t, CanonTarget(resetURL), CanonTarget(regURL), "precondition: reset and registration collapse to one target")
+
+	loginItem := Item{Class: "missing-rate-limit", Target: loginURL, Status: StatusApproved}
+	resetItem := Item{Class: "missing-rate-limit-reset", Target: resetURL, Status: StatusApproved}
+	regItem := Item{Class: "missing-rate-limit-registration", Target: regURL, Status: StatusApproved}
+
+	// An approved login item does NOT satisfy the registration gate's request, nor vice versa.
+	assert.False(t, Matches(loginItem, "missing-rate-limit-registration", regURL, "", ""),
+		"an approved login item must not arm the registration gate")
+	assert.False(t, Matches(regItem, "missing-rate-limit", loginURL, "", ""),
+		"an approved registration item must not arm the login gate")
+	// Nor does it collide with the reset gate, in either direction.
+	assert.False(t, Matches(resetItem, "missing-rate-limit-registration", regURL, "", ""),
+		"an approved reset item must not arm the registration gate")
+	assert.False(t, Matches(regItem, "missing-rate-limit-reset", resetURL, "", ""),
+		"an approved registration item must not arm the reset gate")
+	// The registration item still matches its own gate request.
+	assert.True(t, Matches(regItem, "missing-rate-limit-registration", regURL, "", ""))
+}
+
 // The two session-lifecycle classes are non-mutating (GET-replay checks) and
 // NOT switch-gated, so they classify non-mutating and ride the `approve
 // --all-safe` sweep (AutoApprovable true) exactly like any other read class.

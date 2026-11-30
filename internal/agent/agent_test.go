@@ -2676,3 +2676,201 @@ func TestTestResetRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
 	assert.Equal(t, replayN+1, wellFormed, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard bad-email probe)")
 	mu.Unlock()
 }
+
+// --- test_registration_rate_limit --------------------------------------------
+
+// registrationFlowPage returns a FakePage for a sign-up form (identity + submit),
+// so test_registration_rate_limit's capture path has a drivable page. The refusal
+// and no-op guards fire before any capture, so its exact contents do not matter
+// for the gate tests.
+func registrationFlowPage() browserrecon.FakePage {
+	return browserrecon.FakePage{
+		Form: []browserrecon.FormField{{Selector: "#email", Name: "email", Type: "email"}},
+	}
+}
+
+// newRegistrationRateLimitAgent builds an execute-phase agent wired to a
+// FakeBrowser with a drivable sign-up page, a configured RegistrationFlow, and a
+// LoginSpec whose Username is the operator's OWN identity (the duplicate), so
+// test_registration_rate_limit's no-op and gate guards can be exercised. The
+// server rejects everything (409) and the engine is fresh so RequestsUsed()
+// proves a refusal sent nothing. It returns the agent, the fake browser, the
+// engine, and the configured registration URL (the tool-derived gate/record
+// target).
+func newRegistrationRateLimitAgent(t *testing.T, items []plan.Item, allowDestructive bool) (*Agent, *browserrecon.FakeBrowser, *httpengine.Engine, string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte("already exists"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	regURL := srv.URL + "/register"
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{
+		regURL: registrationFlowPage(),
+	})
+	eng := httpengine.New(nil, pol, 100)
+	reg := config.RegistrationFlow{URL: regURL, IdentityField: "#email", SubmitField: "#go"}
+	login := config.LoginSpec{URL: srv.URL + "/login", Username: "dupe@victim.test", Password: "p"}
+	ag := New(nil, eng, finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: items, Browser: fb, LoginSpec: login, RegistrationFlow: reg, AllowDestructive: allowDestructive})
+	return ag, fb, eng, regURL
+}
+
+// With a browser and a configured registration flow present but NO login
+// identity (empty loginSpec.Username), test_registration_rate_limit is a benign
+// no-op: there is no identity to self-duplicate, so it skips without a refusal,
+// drives no browser action, sends no request, and records nothing — even with
+// allow_destructive ON and an approved registration item present.
+func TestTestRegistrationRateLimit_NoIdentity_Skips(t *testing.T) {
+	ag, fb, eng, regURL := newRegistrationRateLimitAgent(t, nil, true)
+	ag.loginSpec = config.LoginSpec{} // clear the login identity: nothing to duplicate
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit-registration", Target: regURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_registration_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Empty(t, fb.Rendered, "no browser action without a login identity to duplicate")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no request may be sent without a login identity")
+	assert.Empty(t, ag.store.List(), "no finding without a login identity")
+}
+
+// With allow_destructive OFF, test_registration_rate_limit is refused BEFORE any
+// browser action even though an approved missing-rate-limit-registration item is
+// present: the master switch dominates. The refusal names allow_destructive and
+// spends zero requests, driving no browser.
+func TestTestRegistrationRateLimit_AllowDestructiveOff_Refuses(t *testing.T) {
+	ag, fb, eng, regURL := newRegistrationRateLimitAgent(t, nil, false)
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit-registration", Target: regURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_registration_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, registrationRateLimitGateRefusalPrefix)
+	assert.Contains(t, out, "allow_destructive")
+	assert.Equal(t, 0, eng.RequestsUsed(), "a switch-off refusal must send no request")
+	assert.Empty(t, fb.Rendered, "no browser action on a switch-off refusal")
+	assert.Empty(t, ag.store.List(), "no finding may be recorded on refusal")
+}
+
+// The CanonTarget-collision fix at the TOOL boundary: with allow_destructive ON
+// and an approved LOGIN-class item (missing-rate-limit) whose target IS the
+// registration page, test_registration_rate_limit must STILL refuse — the
+// registration gate keys on the distinct missing-rate-limit-registration class,
+// so an approved login item never arms it. Fail-closed: zero requests, no
+// capture, nothing recorded. Mirrors TestTestResetRateLimit_LoginItemDoesNotArmReset.
+func TestTestRegistrationRateLimit_LoginItemDoesNotArmRegistration(t *testing.T) {
+	ag, fb, eng, regURL := newRegistrationRateLimitAgent(t, nil, true)
+	// A login-class item approved for the very registration URL the tool gates on.
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit", Target: regURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_registration_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "missing-rate-limit-registration", "the registration gate refuses for its own class despite an approved login item at the same URL")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent: an approved login item must not arm the registration check")
+	assert.Empty(t, fb.Rendered, "no capture may be driven when only a login item is approved")
+	assert.Empty(t, ag.store.List(), "nothing recorded: approving login does not arm registration")
+}
+
+// End-to-end success path for the registration tool glue (mirrors
+// TestTestResetRateLimit_RecordsFindingOnMissingBrake): allow_destructive on, an
+// approved missing-rate-limit-REGISTRATION item for the registration page, a
+// FakeBrowser whose sign-up capture (carrying the operator's own duplicate
+// identity as the marker) points at an in-scope API endpoint that never throttles
+// and never creates (a uniqueness 409). test_registration_rate_limit must
+// capture -> CheckRegistrationRateLimit -> recordRateLimitFinding, record exactly
+// one proven (not concern) missing-rate-limit-registration finding whose Endpoint
+// is the replayed API URL, and NO login/reset-class finding. The
+// PhaseOptions.RateLimitN override must reach opts.N.
+func TestTestRegistrationRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
+	const replayN = 3
+	var mu sync.Mutex
+	var wellFormed int // sign-up requests carrying the identity field (the uniqueness path)
+	writeJSON := func(w http.ResponseWriter, status int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+	// The canned capture body is form-urlencoded f0=<identity>; the malformed probe
+	// drops f0 entirely (empty body). So a missing identity -> 400 (malformed shape)
+	// and a present identity -> 409 (duplicate/uniqueness shape, NEVER a 2xx so no
+	// account is created): distinct, so the guard passes, and the endpoint NEVER
+	// throttles, so a missing brake is proven. The 5ms delay keeps the baseline
+	// deterministic so the 3x latency brake cannot trip.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			writeJSON(w, http.StatusBadRequest, `{"error":"bad request"}`)
+			return
+		}
+		if r.PostFormValue("f0") == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		wellFormed++
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		writeJSON(w, http.StatusConflict, `{"error":"an account with that email already exists"}`)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+
+	regURL := srv.URL + "/register"              // the browser sign-up PAGE (the gate/record target)
+	regAPIURL := srv.URL + "/rest/user/register" // the captured request the check replays (distinct from the page)
+	// The sign-up page is drivable (an email field + submit) and its canned capture
+	// is pointed at the in-scope API endpoint; the operator's own duplicate identity
+	// still flows through the field value, so selectLoginRequest matches the marker.
+	page := browserrecon.FakePage{
+		Form:           []browserrecon.FormField{{Selector: "#email", Name: "email", Type: "email"}},
+		FlowCaptureURL: regAPIURL,
+	}
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{regURL: page})
+	eng := httpengine.New(nil, pol, 100)
+	reg := config.RegistrationFlow{URL: regURL, IdentityField: "#email", SubmitField: "#go"}
+	login := config.LoginSpec{URL: srv.URL + "/login", Username: "dupe@victim.test", Password: "p"}
+	ag := New(nil, eng, finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: nil, Browser: fb, LoginSpec: login, RegistrationFlow: reg, AllowDestructive: true, RateLimitN: replayN})
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit-registration", Target: regURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_registration_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, "recorded")
+	assert.Contains(t, out, "missing-rate-limit-registration")
+
+	// Exactly one registration finding, and NO login/reset-class finding (filter
+	// with ==, not a substring, since "missing-rate-limit" is a prefix of the
+	// registration class).
+	var registration, loginOrReset int
+	var rec finding.Finding
+	for _, f := range ag.store.List() {
+		switch f.Class {
+		case "missing-rate-limit-registration":
+			registration++
+			rec = f
+		case "missing-rate-limit", "missing-rate-limit-reset":
+			loginOrReset++
+		}
+	}
+	require.Equal(t, 1, registration, "exactly one missing-rate-limit-registration finding must be recorded")
+	assert.Equal(t, 0, loginOrReset, "no login/reset-class finding may be recorded by the registration tool")
+	require.False(t, rec.Unverified, "the proven finding must not be marked unverified (concern note: %v)", rec.Evidence)
+	assert.Empty(t, rec.Verification, "a proven finding carries no concern verification")
+	assert.True(t, rec.Active, "a finding produced by executing an approved plan item is active")
+	// Endpoint is the replayed API URL (redacted), discriminable from the sign-up page.
+	assert.Equal(t, llm.RedactURL(regAPIURL), rec.Endpoint)
+	// The Title names the registration endpoint.
+	assert.Equal(t, "Missing rate-limiting on the registration endpoint", rec.Title)
+
+	// The RateLimitN override reached opts.N: replayN proof items, and the server
+	// saw exactly 1 guard duplicate probe + replayN loop attempts past the guard.
+	assert.Len(t, rec.Evidence, replayN, "proof must hold exactly RateLimitN attempts")
+	mu.Lock()
+	assert.Equal(t, replayN+1, wellFormed, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard duplicate probe)")
+	mu.Unlock()
+}

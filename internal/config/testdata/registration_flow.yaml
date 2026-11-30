@@ -1,0 +1,37 @@
+name: staging-engagement
+targets:
+  - https://staging.example.com
+scope:
+  in_scope:
+    - staging.example.com
+  out_of_scope:
+    - staging.example.com/admin*
+accounts:
+  - id: alice
+    role: user
+    bearer_token: token-alice
+  - id: bob
+    role: user
+    cookies:
+      session: cookie-bob
+policy:
+  read_only: true
+  allow_mutations: false
+budgets:
+  max_requests: 500
+  max_duration: 30m
+  max_tokens: 200000
+provider:
+  name: anthropic
+  model: claude-sonnet-4-5
+authorization_ack: true
+is_production: false
+registration_flow:
+  url: https://staging.example.com/register
+  identity_field: '#email'
+  fields:
+    - selector: '#password'
+      value: Passw0rd!benign
+    - selector: '#confirm'
+      value: Passw0rd!benign
+  submit_field: '#signup'

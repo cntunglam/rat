@@ -621,6 +621,327 @@ func TestDropIdentityField(t *testing.T) {
 	assert.Equal(t, "", dropIdentityField(`{"foo":"bar"}`, "email", "a@b.com"))
 }
 
+// --- registration rate-limit tests -------------------------------------------
+
+// regCapture builds a captured sign-up POST carrying the operator's own
+// (duplicate) identity. Unlike login/reset, the registration bad body is the
+// captured body as-is — the identity already EXISTS, so a correct app bounces the
+// duplicate with a uniqueness error.
+func regCapture(url, identity string) browserrecon.LoginRequest {
+	body := `{"email":"` + identity + `","password":"Pw!23456","passwordRepeat":"Pw!23456"}`
+	return browserrecon.LoginRequest{
+		URL: url, Method: "POST", ContentType: "application/json", Body: body,
+		Headers:   map[string]string{"Content-Type": "application/json", "Cookie": "sid=abc"},
+		UserField: "email", SubmittedUser: identity,
+	}
+}
+
+// regUniqueness models a correct registration endpoint: a missing-identity
+// (malformed) request fails input validation with 400; a well-formed duplicate
+// reaches the uniqueness check (counted) and is bounced with 409. The distinct
+// response shapes let the guard prove it reached the uniqueness check.
+func regUniqueness(counter *int, mu *sync.Mutex) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		email, _, _ := resetEmail(r)
+		if email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		*counter++
+		mu.Unlock()
+		writeJSON(w, http.StatusConflict, `{"error":"email already registered"}`)
+	}
+}
+
+func TestCheckRegistrationRateLimit_NoThrottle_Finding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, regUniqueness(&reached, &mu))
+	cap := regCapture(base+"/register", "alice@shop.test")
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit-registration", f.Class)
+	assert.Equal(t, "medium", f.Severity)
+	assert.False(t, f.Unverified)
+	assert.Empty(t, f.Verification)
+	assert.Equal(t, base+"/register", f.Endpoint)
+	assert.Len(t, f.Evidence, opts.N)
+	// The bad guard probe is a counted 409; the N replays are counted; the malformed
+	// probe is a 400 and is NOT counted.
+	mu.Lock()
+	assert.Equal(t, opts.N+1, reached)
+	mu.Unlock()
+	assertNoSecrets(t, f, "alice@shop.test")
+}
+
+func TestCheckRegistrationRateLimit_429_NoFinding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		email, _, _ := resetEmail(r)
+		if email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		n := reached
+		mu.Unlock()
+		if n >= 2 { // the guard duplicate is n==1; the first counted replay (n==2) is throttled
+			writeJSON(w, http.StatusTooManyRequests, `{"error":"too many requests"}`)
+			return
+		}
+		writeJSON(w, http.StatusConflict, `{"error":"email already registered"}`)
+	})
+	cap := regCapture(base+"/register", "alice@shop.test")
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+	require.NoError(t, err)
+	assert.Equal(t, finding.Finding{}, f) // zero Finding: a brake is present
+	mu.Lock()
+	assert.Less(t, reached, opts.N+1) // stopped before N
+	mu.Unlock()
+}
+
+func TestCheckRegistrationRateLimit_Created2xx_ConcernNotFinding(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		email, _, _ := resetEmail(r)
+		if email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		mu.Unlock()
+		writeJSON(w, http.StatusCreated, `{"id":42,"status":"created"}`) // account "created"
+	})
+	cap := regCapture(base+"/register", "alice@shop.test")
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+	require.NoError(t, err)
+	assert.Equal(t, "concern", f.Verification)
+	assert.Equal(t, "missing-rate-limit-registration", f.Class)
+	// Exactly ONE counted POST — the bad guard probe; the N-replay burst never ran,
+	// proving ≤1 self-duplicate submission on an app that does not enforce uniqueness.
+	mu.Lock()
+	assert.Equal(t, 1, reached)
+	mu.Unlock()
+}
+
+// TestCheckRegistrationRateLimit_EmptyCreated2xx_ConcernMax1Creation proves the
+// binding registration rule: a 2xx means an account may have been created, so even
+// an EMPTY-bodied 2xx (201/204) — which isSuccess's non-empty-body check would miss
+// — must abort to a concern BEFORE the N-replay burst, so at most ONE self-duplicate
+// is ever submitted. This is the empty-2xx boundary that abortOnAnySuccess closes.
+func TestCheckRegistrationRateLimit_EmptyCreated2xx_ConcernMax1Creation(t *testing.T) {
+	for _, status := range []int{http.StatusCreated, http.StatusNoContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var reached int
+			opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+			eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+				email, _, _ := resetEmail(r)
+				if email == "" {
+					writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+					return
+				}
+				mu.Lock()
+				*(&reached)++
+				mu.Unlock()
+				w.WriteHeader(status) // EMPTY body (no writeJSON): account "created"
+			})
+			cap := regCapture(base+"/register", "alice@shop.test")
+
+			f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+			require.NoError(t, err)
+			assert.Equal(t, "concern", f.Verification)
+			assert.Equal(t, "missing-rate-limit-registration", f.Class)
+			// Exactly ONE counted POST (the bad guard probe); the N-replay burst never
+			// ran — the ≤1-creation proof even for an empty-bodied 2xx.
+			mu.Lock()
+			assert.Equal(t, 1, reached)
+			mu.Unlock()
+		})
+	}
+}
+
+func TestCheckRegistrationRateLimit_GuardIndistinct_Concern(t *testing.T) {
+	// The endpoint returns the SAME 400 body for both the duplicate and the malformed
+	// request, so the two probe shapes are equivalent and the guard cannot prove it
+	// reached the uniqueness check.
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusBadRequest, `{"error":"invalid request"}`)
+	})
+	cap := regCapture(base+"/register", "alice@shop.test")
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, RateLimitOptions{N: 5, LatencyFactor: 3.0})
+	require.NoError(t, err)
+	assert.Equal(t, "concern", f.Verification)
+	assert.Equal(t, "missing-rate-limit-registration", f.Class)
+}
+
+func TestCheckRegistrationRateLimit_EmptyCapture_Concern(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, regUniqueness(&reached, &mu))
+	cap := regCapture(base+"/register", "alice@shop.test")
+	cap.SubmittedUser = ""
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, RateLimitOptions{N: 5, LatencyFactor: 3.0})
+	require.NoError(t, err)
+	assert.Equal(t, "concern", f.Verification)
+	assert.Equal(t, "missing-rate-limit-registration", f.Class)
+	mu.Lock()
+	assert.Zero(t, reached) // no request sent at all
+	mu.Unlock()
+}
+
+// TestAbortOnAnySuccess_OnlyRegistration is the guard-rail for the core change:
+// only registration opts into aborting on ANY 2xx. Login and reset keep the default
+// (false), so their empty-2xx behavior is untouched — the existing
+// TestCheckResetRateLimit_EmptyBody2xx_Hole still proves reset runs all N attempts
+// on an empty 2xx.
+func TestAbortOnAnySuccess_OnlyRegistration(t *testing.T) {
+	assert.True(t, registrationRateLimitKind.abortOnAnySuccess, "registration must abort on any 2xx (account-creation side effect)")
+	assert.False(t, loginRateLimitKind.abortOnAnySuccess, "login must keep the default (non-empty-2xx) success check")
+	assert.False(t, resetRateLimitKind.abortOnAnySuccess, "reset must keep the default (non-empty-2xx) success check")
+}
+
+func TestCheckRegistrationRateLimit_EvidenceNoIdentity(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, regUniqueness(&reached, &mu))
+	cap := regCapture(base+"/register", "alice@shop.test")
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+	require.NoError(t, err)
+	require.Equal(t, "missing-rate-limit-registration", f.Class)
+	require.False(t, f.Unverified)
+	// The identity is dropped from every evidence request body.
+	for _, ev := range f.Evidence {
+		assert.NotContains(t, ev.Request.Body, "alice@shop.test")
+	}
+	assertNoSecrets(t, f, "alice@shop.test")
+}
+
+// TestCheckRegistrationRateLimit_TerminalRedirect_ConcernMax2Creation proves the
+// I1 rule: a sign-up "success" can be a terminal, UNFOLLOWED 3xx (the engine
+// returns a bare 302 when the redirect target is out of scope or the hop budget
+// is exhausted, and looksLikeAuthFailure only flags a 3xx whose Location is a
+// LOGIN path). Such a 302 may have created an account, so it must abort to a
+// concern BEFORE the N-replay burst — exactly like an empty-bodied 2xx. Uses the
+// real engine's terminal-3xx behaviour: the Location host is out of scope (not
+// followed) and is not a login path (not auth-flagged), so the engine yields a
+// bare 302.
+func TestCheckRegistrationRateLimit_TerminalRedirect_ConcernMax2Creation(t *testing.T) {
+	var mu sync.Mutex
+	var reached int
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		email, _, _ := resetEmail(r)
+		if email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		*(&reached)++
+		mu.Unlock()
+		// Terminal, unfollowed 302: out-of-scope Location (engine won't follow) that
+		// is NOT a login path (looksLikeAuthFailure won't flag it) ⇒ bare 302.
+		w.Header().Set("Location", "http://out-of-scope.invalid/welcome")
+		w.WriteHeader(http.StatusFound)
+	})
+	cap := regCapture(base+"/register", "alice@shop.test")
+
+	f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+	require.NoError(t, err)
+	assert.Equal(t, "concern", f.Verification)
+	assert.Equal(t, "missing-rate-limit-registration", f.Class)
+	// Exactly ONE counted POST from the check (the bad guard probe); the N-replay
+	// burst never ran, so the terminal 3xx cannot escape into a false finding.
+	mu.Lock()
+	assert.Equal(t, 1, reached)
+	mu.Unlock()
+}
+
+// TestReplayAbortsOnSuccess_TerminalStatusMatrix pins the I1 contract directly:
+// for the registration kind ANY 2xx OR terminal 3xx aborts, while a 4xx throttle/
+// reject does not; and login AND reset (abortOnAnySuccess=false) are unchanged —
+// a 3xx never aborts for them.
+func TestReplayAbortsOnSuccess_TerminalStatusMatrix(t *testing.T) {
+	ev := func(status int, body string) finding.Evidence {
+		return finding.Evidence{Response: finding.CapturedResponse{Status: status, Body: body}}
+	}
+	// Registration: 2xx (empty or not) and terminal 3xx abort.
+	for _, s := range []int{200, 201, 204, 299, 300, 301, 302, 303, 307, 308, 399} {
+		assert.True(t, replayAbortsOnSuccess(registrationRateLimitKind, ev(s, "")),
+			"registration must abort on terminal status %d", s)
+	}
+	// Registration: 4xx (throttle/reject) and below 200 do NOT abort here — a 429/
+	// 423 is caught by throttleSignal, a 409/400 is a clean bounce.
+	for _, s := range []int{199, 400, 401, 403, 409, 423, 429, 500} {
+		assert.False(t, replayAbortsOnSuccess(registrationRateLimitKind, ev(s, `{"error":"x"}`)),
+			"registration must NOT abort on status %d", s)
+	}
+	// Login and reset keep the default: only a NON-EMPTY 2xx (isSuccess) aborts; a
+	// 3xx never does.
+	for _, kind := range []rateLimitKind{loginRateLimitKind, resetRateLimitKind} {
+		assert.False(t, replayAbortsOnSuccess(kind, ev(302, "")), "%s must not abort on 302", kind.class)
+		assert.False(t, replayAbortsOnSuccess(kind, ev(301, "body")), "%s must not abort on 301", kind.class)
+		assert.False(t, replayAbortsOnSuccess(kind, ev(204, "")), "%s must not abort on empty 2xx", kind.class)
+		assert.True(t, replayAbortsOnSuccess(kind, ev(200, "data")), "%s still aborts on non-empty 2xx", kind.class)
+	}
+}
+
+// TestCheckRegistrationRateLimit_EvidenceScrubsIdentity proves the M2 redaction
+// invariant: when the duplicate-rejection body ECHOES the operator's own identity
+// (the registration duplicate is the operator's REAL login identity, unlike the
+// random login/reset identities), that identity must be scrubbed from the
+// finding's evidence response bodies and replaced with a fixed placeholder.
+func TestCheckRegistrationRateLimit_EvidenceScrubsIdentity(t *testing.T) {
+	const identity = "alice@shop.test"
+	cases := map[string]string{
+		"raw":            `{"error":"` + identity + ` already registered"}`,
+		"percentEncoded": `{"error":"alice%40shop.test already registered"}`, // url.QueryEscape form
+	}
+	for name, echoBody := range cases {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var reached int
+			opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+			eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+				email, _, _ := resetEmail(r)
+				if email == "" {
+					writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+					return
+				}
+				mu.Lock()
+				*(&reached)++
+				mu.Unlock()
+				writeJSON(w, http.StatusConflict, echoBody) // 409 echoing the identity
+			})
+			cap := regCapture(base+"/register", identity)
+
+			f, err := CheckRegistrationRateLimit(context.Background(), eng, cap, opts)
+			require.NoError(t, err)
+			require.False(t, f.Unverified, "a clean N-bounce run is a finding, not a concern")
+			require.Len(t, f.Evidence, opts.N)
+			for _, ev := range f.Evidence {
+				assert.Contains(t, ev.Response.Body, "[identity]", "the placeholder must replace the identity")
+			}
+			assertNoSecrets(t, f, identity, url.QueryEscape(identity))
+		})
+	}
+}
+
 func TestThrottleSignal(t *testing.T) {
 	ev429 := finding.Evidence{Response: finding.CapturedResponse{Status: 429}}
 	ok, _ := throttleSignal(ev429, time.Millisecond, time.Millisecond, 3.0)

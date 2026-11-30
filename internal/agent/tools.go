@@ -134,6 +134,16 @@ const rateLimitClass = "missing-rate-limit"
 // and the recorded finding always use this constant, never a model argument.
 const resetRateLimitClass = "missing-rate-limit-reset"
 
+// registrationRateLimitClass is the tool-derived vulnerability class for the
+// test_registration_rate_limit check. Like resetRateLimitClass it is DISTINCT
+// from rateLimitClass (and from the reset class): because plan.CanonTarget strips
+// a hash-routed SPA's fragment, the login, reset and registration pages can
+// canonicalise to the same target, so a shared class would let an approved login
+// (or reset) item arm this tool (and let plan.Merge drop the registration
+// proposal). The gate and the recorded finding always use this constant, never a
+// model argument.
+const registrationRateLimitClass = "missing-rate-limit-registration"
+
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
 // hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
@@ -201,6 +211,31 @@ func testResetRateLimitDef() llm.ToolDef {
 		Schema:      json.RawMessage(`{"type":"object","properties":{}}`)}
 }
 
+// testRegistrationRateLimitDef is the execute-phase tool the model uses to RUN
+// the approved registration (account sign-up) rate-limit check. It submits the
+// configured sign-up form ONCE with the operator's OWN login identity — a
+// deliberate DUPLICATE, so a correct app rejects it for uniqueness and NO new
+// account is created — to capture the sign-up request, then replays a bounded
+// burst of same-shape sign-up requests (all the same self-duplicate) to see
+// whether the endpoint brakes. The shared replay core aborts at the FIRST success
+// (any 2xx or terminal 3xx), so on a no-uniqueness app at most a small bounded
+// number of duplicates of the operator's OWN identity are created — the browser
+// capture submit plus the guard probe (≤2) — before the check aborts and the
+// N-replay burst never starts; on a correct app that enforces uniqueness the count
+// is 0, and never a third party's account. Like test_reset_rate_limit it is DESTRUCTIVE-CAPABLE (a request
+// burst), so it runs only when allow_destructive is enabled AND an approved
+// missing-rate-limit-registration plan item covers the configured registration
+// page. The vulnerability class is fixed to missing-rate-limit-registration
+// (distinct from the login and reset classes) and the target is the configured
+// registration page, regardless of any argument. It is advertised ONLY in execute
+// and ONLY when the execute browser exists (that browser is itself gated behind
+// allow_destructive), so it lives outside the always-on toolDefs set.
+func testRegistrationRateLimitDef() llm.ToolDef {
+	return llm.ToolDef{Name: "test_registration_rate_limit",
+		Description: "Run the approved registration (account sign-up) rate-limit check against the engagement's configured registration page (execute phase): it submits the sign-up form once with the operator's OWN login identity — a deliberate DUPLICATE, so a correct app rejects it for uniqueness and no new account is created — to capture the sign-up request, then replays a bounded burst of same-shape sign-up requests (all the same self-duplicate) and reports whether the endpoint enforces a brake. It aborts at the first success (any 2xx or terminal 3xx), so on an app that does not enforce uniqueness at most a small bounded number of duplicates of the operator's OWN identity are created — the capture submit plus the guard probe (at most 2) — before it aborts and the replay burst never starts; on a correct app that enforces uniqueness the count is 0, and never a third party's account. DESTRUCTIVE-CAPABLE: it runs only when allow_destructive is enabled AND an approved missing-rate-limit-registration plan item covers the registration page; the class is fixed to missing-rate-limit-registration and the target is the configured registration page regardless of any argument.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{}}`)}
+}
+
 // discoverTools and executeTools name the tools each phase exposes. discover is
 // propose-only plus passive detection; execute offers the intrusive checks (each
 // still hard-gated in dispatch against the approved plan) plus the plumbing they
@@ -243,7 +278,7 @@ func toolDefsFor(phase string) []llm.ToolDef {
 func (a *Agent) toolDefsForPhase() []llm.ToolDef {
 	defs := toolDefsFor(a.phase)
 	if a.phase == "execute" && a.browser != nil {
-		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef(), testResetRateLimitDef())
+		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef(), testResetRateLimitDef(), testRegistrationRateLimitDef())
 	}
 	return defs
 }
@@ -304,6 +339,13 @@ const rateLimitGateRefusalPrefix = "refused: test_rate_limit"
 // so a switch-off refusal counts as unproductive for stall detection, and
 // dispatch classifies it as "refused", so it must stay in sync with that handling.
 const resetRateLimitGateRefusalPrefix = "refused: test_reset_rate_limit"
+
+// registrationRateLimitGateRefusalPrefix begins the test_registration_rate_limit
+// destructive-switch refusal. Like resetRateLimitGateRefusalPrefix the loop
+// matches it so a switch-off refusal counts as unproductive for stall detection,
+// and dispatch classifies it as "refused", so it must stay in sync with that
+// handling.
+const registrationRateLimitGateRefusalPrefix = "refused: test_registration_rate_limit"
 
 // safeMethod normalizes an HTTP method the way the engine does (trim, upper, an
 // empty method defaults to GET), so the gate decides on the exact method that
@@ -502,7 +544,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 	switch {
 	case err != nil:
 		outcome = "error"
-	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix), strings.HasPrefix(out, rateLimitGateRefusalPrefix), strings.HasPrefix(out, resetRateLimitGateRefusalPrefix):
+	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix), strings.HasPrefix(out, rateLimitGateRefusalPrefix), strings.HasPrefix(out, resetRateLimitGateRefusalPrefix), strings.HasPrefix(out, registrationRateLimitGateRefusalPrefix):
 		outcome = "refused"
 	}
 	a.audit.Log(audit.Event{
@@ -536,9 +578,9 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
 	case "test_jwt", "test_session":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
-	case "test_rate_limit", "test_reset_rate_limit":
-		// The target is the configured login/reset page (tool-derived), not a model
-		// arg, so no URL is available here; the tool name alone is logged.
+	case "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit":
+		// The target is the configured login/reset/registration page (tool-derived),
+		// not a model arg, so no URL is available here; the tool name alone is logged.
 		return "", tc.Name, ""
 	case "run_dom_xss":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
@@ -1117,6 +1159,103 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return `{"result":"password-reset rate-limiting appears to be enforced, or the check could not be completed conclusively; absence of a signal is not proof"}`, nil
 		}
 		id := a.recordRateLimitFinding(ctx, f, a.resetFlow.URL)
+		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
+	case "test_registration_rate_limit":
+		// The class and target are tool-derived: the args carry nothing the gate or
+		// the recorded finding reads, so a class/target field in the model args can
+		// never steer either off the registrationRateLimitClass literal or the
+		// configured registration page. Unmarshal only to reject malformed JSON.
+		var args struct{}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// No-op (nil, no finding, no crash) unless a browser, a configured
+		// registration flow AND a login identity are present: without a registration
+		// flow there is no request to capture, and without the operator's OWN login
+		// identity there is no self-duplicate to submit (so nothing to replay).
+		if a.browser == nil || a.registrationFlow.URL == "" || a.loginSpec.Username == "" {
+			return `{"result":"registration rate-limit check skipped: no browser, configured registration flow, or login identity to duplicate"}`, nil
+		}
+		// Master kill-switch FIRST, before any browser action and before the plan
+		// gate: the check replays a burst of sign-up requests, so it is refused
+		// outright when allow_destructive is off, spending zero requests and driving
+		// no browser.
+		if !a.allowDestructive {
+			return fmt.Sprintf("%s: allow_destructive is not enabled for this engagement", registrationRateLimitGateRefusalPrefix), nil
+		}
+		// Hard gate: the class is the tool-derived registrationRateLimitClass constant
+		// (NEVER from model args) and the target is the configured registration page
+		// (NEVER a model-supplied URL). Refuse unless an approved
+		// missing-rate-limit-registration plan item covers the registration page —
+		// fail-closed: no capture is driven on refusal. The distinct registration
+		// class means an approved LOGIN or RESET item never arms this tool.
+		if ref := a.executeGate(registrationRateLimitClass, a.registrationFlow.URL, ""); ref != "" {
+			return ref, nil
+		}
+		// The capture submit (RenderLive resets the jar) clobbers the identity
+		// run_dom_xss relies on, so restore it afterwards. Registered BEFORE the
+		// capture so every return path below still restores.
+		if a.reauthBrowser != nil {
+			defer a.reauthBrowser(ctx)
+		}
+		// The duplicate identity is FORCED to the operator's OWN login identity
+		// (never a model/config-supplied value). ExpandEnv resolves a ${VAR}
+		// reference; on error, benign skip WITHOUT leaking the error text or the var
+		// name (which could expose a secret's name or value).
+		identity, err := browserrecon.ExpandEnv(a.loginSpec.Username)
+		if err != nil {
+			return `{"result":"registration rate-limit check skipped: the login identity could not be resolved"}`, nil
+		}
+		// Build the capture spec: the identity field is filled with the operator's
+		// OWN identity (a deliberate duplicate) and used as the marker; the remaining
+		// configured sign-up fields are filled (each value ExpandEnv-expanded, so a
+		// secret password may live in an env var). On a correct app that enforces
+		// uniqueness submitting the form creates no new account; on a no-uniqueness app
+		// CheckRegistrationRateLimit aborts at the first success (any 2xx or terminal
+		// 3xx) so at most a bounded number of duplicates of the operator's own identity
+		// are created — the capture submit plus the guard probe (≤2) — never a third
+		// party's account.
+		fields := make([]browserrecon.FormFlowField, 0, len(a.registrationFlow.Fields)+1)
+		fields = append(fields, browserrecon.FormFlowField{Selector: a.registrationFlow.IdentityField, Value: identity})
+		for _, rf := range a.registrationFlow.Fields {
+			v, err := browserrecon.ExpandEnv(rf.Value)
+			if err != nil {
+				return `{"result":"registration rate-limit check skipped: a registration field value could not be resolved"}`, nil
+			}
+			fields = append(fields, browserrecon.FormFlowField{Selector: rf.Selector, Value: v})
+		}
+		spec := browserrecon.FormFlowSpec{
+			URL:            a.registrationFlow.URL,
+			Fields:         fields,
+			SubmitSelector: a.registrationFlow.SubmitField,
+			MarkerValue:    identity,
+		}
+		// ONE form submit captures the sign-up request to replay. The capture is
+		// best-effort: a capture error, or a nil capture (NOT an error) when nothing
+		// carrying the marker was observed, is a benign no-op — never a probe or a claim.
+		capd, err := browserrecon.CaptureFormRequest(ctx, a.browser, spec)
+		if err != nil || capd == nil {
+			return `{"result":"registration rate-limit check skipped: the registration form could not be submitted or no sign-up request was captured"}`, nil
+		}
+		// Build the replay options: the default N (12) unless the engagement set a
+		// positive override.
+		opts := checks.DefaultRateLimitOptions()
+		if a.rateLimitN > 0 {
+			opts.N = a.rateLimitN
+		}
+		f, err := checks.CheckRegistrationRateLimit(ctx, a.eng, *capd, opts)
+		if err != nil {
+			return "", err
+		}
+		// CheckRegistrationRateLimit returns a value Finding; a zero Class means no
+		// finding and no concern (a brake is present or an expected degrade). Record
+		// when Class is set — this covers BOTH a proven missing-rate-limit-registration
+		// finding and an Unverified "concern" — storing it directly so the natively
+		// built Verification/Unverified is preserved and routed correctly by the report.
+		if f.Class == "" {
+			return `{"result":"registration rate-limiting appears to be enforced, or the check could not be completed conclusively; absence of a signal is not proof"}`, nil
+		}
+		id := a.recordRateLimitFinding(ctx, f, a.registrationFlow.URL)
 		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)

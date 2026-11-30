@@ -61,6 +61,13 @@ type rateLimitKind struct {
 	guardIndistinct string                              // bad vs malformed shapes equivalent: guard could not prove it reached the check
 	replaySuccess   string                              // a replayed attempt unexpectedly succeeded
 	evidenceNote    func(attempt, n, status int) string // per-attempt proof note
+	// abortOnAnySuccess, when true, makes ANY 2xx response — even an empty-bodied
+	// one — OR a terminal 3xx abort the replay to a concern; used by endpoints where
+	// such a response means a persistent side effect such as account creation, so the
+	// bounded-creation guarantee holds even when isSuccess's non-empty-body check
+	// would miss an empty 2xx or a bare 3xx. It defaults false, so login and reset
+	// are unaffected.
+	abortOnAnySuccess bool
 }
 
 // loginRateLimitKind reproduces the v1.1a login wording and class EXACTLY; every
@@ -204,6 +211,141 @@ func CheckResetRateLimit(ctx context.Context, eng *httpengine.Engine, cap browse
 	return rateLimitReplay(ctx, eng, method, cap.URL, headers, badBody, malformedBody, resetRateLimitKind, opts)
 }
 
+// registrationRateLimitKind carries the registration (account sign-up) wording —
+// automated-sign-up abuse / mass account-creation flooding, NOT password
+// brute-force or reset flooding — and the distinct "missing-rate-limit-registration"
+// class, so a registration finding never collides with the login or reset class in
+// the plan nor reads with their language.
+var registrationRateLimitKind = rateLimitKind{
+	class:              "missing-rate-limit-registration",
+	concernTitle:       "Registration rate-limiting could not be verified",
+	concernConsequence: "Whether the registration endpoint throttles repeated sign-up requests could not be proven, so an automated-sign-up / mass-account-creation exposure cannot be ruled out.",
+	concernRemediation: "Manually confirm that repeated registration requests are rate-limited per source IP (e.g. backoff, temporary lockout, or CAPTCHA), returning a throttling response such as 429 once a small threshold is exceeded.",
+	findingTitle:       "Missing rate-limiting on the registration endpoint",
+	findingConsequence: func(n int) string {
+		return fmt.Sprintf("The registration endpoint accepted %d consecutive sign-up requests with no throttling, lockout, or slowdown, so an attacker can mass-create accounts and flood automated sign-ups at full speed.", n)
+	},
+	findingRemediation: "Rate-limit registration requests per source IP (e.g. exponential backoff, a temporary lockout, or a CAPTCHA after a few requests) and return a throttling response (429 with Retry-After) once the threshold is exceeded.",
+	budgetReason:       "insufficient request budget to run the registration rate-limit replay without exhausting the engagement budget",
+	badProbeSendErr:    "the duplicate-identity guard probe could not be sent",
+	badProbeSuccess:    "a sign-up attempt unexpectedly created an account (the app does not enforce identity uniqueness), so registration rate-limiting cannot be assessed non-destructively here",
+	guardIndistinct:    "the probe did not provably reach the registration uniqueness check: the duplicate-identity and malformed requests returned the same response shape",
+	replaySuccess:      "a replayed sign-up attempt unexpectedly created an account (the app does not enforce identity uniqueness), so the replay cannot continue non-destructively and missing rate-limiting cannot be proven",
+	evidenceNote: func(attempt, n, status int) string {
+		return fmt.Sprintf("attempt %d/%d: duplicate sign-up rejected with no throttle signal (status %d)", attempt, n, status)
+	},
+	// A 2xx (or a terminal 3xx) on a sign-up means an account may have been created
+	// (a persistent side effect), so ANY 2xx — even an empty-bodied 201/204 — or a
+	// bare terminal 3xx aborts the replay to a concern before the N-replay burst. At
+	// most a small bounded number of duplicates of the operator's OWN identity are
+	// created on a no-uniqueness app — the browser capture submit plus the guard
+	// probe (≤2) — before the first success aborts the check.
+	abortOnAnySuccess: true,
+}
+
+// CheckRegistrationRateLimit probes whether a registration (account sign-up)
+// endpoint enforces rate-limiting, by replaying the captured sign-up request N
+// times. It is the registration sibling of CheckRateLimit / CheckResetRateLimit,
+// delegating to the same rateLimitReplay core but passing registrationRateLimitKind
+// — the distinct "missing-rate-limit-registration" class and sign-up-specific
+// wording — so a registration finding never collides with the login or reset class
+// in the plan nor reads with their language.
+//
+// It is non-destructive to THIRD parties: unlike login/reset it does NO body
+// rewrite — the replayed ("bad") body is the captured body as-is, carrying the
+// operator's OWN (duplicate) identity. The whole point is that the identity already
+// EXISTS, so a correct app bounces every replay with a uniqueness error and no new
+// account is created. Should the app instead return ANY 2xx or a terminal 3xx (it
+// does not enforce uniqueness, so a sign-up may have created an account), the shared
+// core aborts at that FIRST success to a concern — so at most a small bounded number
+// of duplicates of the operator's OWN identity are created (the browser capture
+// submit plus the guard probe, ≤2) before the N-replay burst, which never starts,
+// and never a third party's account. On a correct app that enforces uniqueness the
+// count is 0. This kind sets abortOnAnySuccess, so even an EMPTY-bodied 201/204
+// (which isSuccess's non-empty-body check would miss) or a bare, unfollowed 3xx
+// aborts — closing the empty-2xx and terminal-3xx boundaries and holding that
+// bounded-creation guarantee. The malformed guard probe drops the
+// identity-bearing field entirely. The captured
+// Body (the operator's own identity and password) is used only to build the replay
+// bodies locally; it is never logged nor placed in a finding or error.
+//
+// It is deliberately conservative — like its siblings it NEVER raises a false
+// finding. Any ambiguity (insufficient budget, a blocked/budget/transport error, a
+// guard that cannot prove the probe reached the uniqueness check, or an unexpected
+// account-creation success) degrades to an Unverified concern. The FIRST throttle
+// signal returns a zero Finding{} (a brake is present).
+func CheckRegistrationRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserrecon.LoginRequest, opts RateLimitOptions) (finding.Finding, error) {
+	red := llm.RedactURL(cap.URL)
+
+	// The identity marker must be present in the captured body to build a safe
+	// malformed probe (and to confirm the body really carries the duplicate
+	// identity); without it we degrade — mirrors CheckRateLimit / CheckResetRateLimit.
+	realUser := cap.SubmittedUser
+	if realUser == "" || !bodyContainsUser(cap.Body, realUser) {
+		return rateLimitConcern(registrationRateLimitKind, red, "the submitted identity is unknown or not present in the captured registration body, so a safe non-destructive replay cannot be built"), nil
+	}
+
+	// No body rewrite: the captured body already carries the operator's OWN
+	// (duplicate) identity, which is exactly what a correct app rejects for
+	// uniqueness. The malformed probe drops that identity field so it fails input
+	// validation BEFORE the uniqueness check.
+	badBody := cap.Body
+	malformedBody := dropIdentityField(cap.Body, cap.UserField, cap.SubmittedUser)
+
+	headers := replayHeaders(cap.Headers)
+	if cap.ContentType != "" && mapValueCI(headers, "Content-Type") == "" {
+		headers["Content-Type"] = cap.ContentType
+	}
+	method := cap.Method
+	if method == "" {
+		method = "POST"
+	}
+
+	f, err := rateLimitReplay(ctx, eng, method, cap.URL, headers, badBody, malformedBody, registrationRateLimitKind, opts)
+
+	// Registration-local redaction: unlike login/reset (whose submitted identity is a
+	// random/nonexistent value), the registration duplicate is the operator's REAL
+	// identity, so a server that echoes it (e.g. "<identity> already registered")
+	// would place that identity into the finding's evidence. Scrub it — in both its
+	// raw and percent-encoded forms — from every evidence response body before
+	// returning. Only the finding path carries bodies; the concern path's Note is a
+	// static string, so this is a no-op there. strings.Replace is allocation-free when
+	// the identity is absent.
+	placeholder := "[identity]"
+	esc := url.QueryEscape(cap.SubmittedUser)
+	for i := range f.Evidence {
+		b := f.Evidence[i].Response.Body
+		if b == "" {
+			continue
+		}
+		b = strings.ReplaceAll(b, cap.SubmittedUser, placeholder)
+		if esc != cap.SubmittedUser {
+			b = strings.ReplaceAll(b, esc, placeholder)
+		}
+		f.Evidence[i].Response.Body = b
+	}
+	return f, err
+}
+
+// replayAbortsOnSuccess reports whether a probe/replay response must abort the
+// replay to a concern because it looks like a success. It is isSuccess (a non-empty
+// 2xx) OR, when kind.abortOnAnySuccess is set, ANY 2xx OR terminal 3xx — even an
+// empty-bodied 201/204, and even a bare, unfollowed 3xx (the httpengine returns a
+// terminal 3xx when the redirect target is out of scope or the hop budget is
+// exhausted, and looksLikeAuthFailure flags only a 3xx whose Location is a LOGIN
+// path). The broadening is opt-in per kind so login and reset keep their exact
+// behavior; registration opts in so a response that may have persisted an account
+// — a 2xx with any body, or a terminal 3xx redirect away from a created account —
+// stops the burst, holding the bounded-creation guarantee. A 429/423 throttle is
+// 4xx, so it is unaffected here and remains caught by throttleSignal.
+func replayAbortsOnSuccess(kind rateLimitKind, ev finding.Evidence) bool {
+	if isSuccess(ev) {
+		return true
+	}
+	s := ev.Response.Status
+	return kind.abortOnAnySuccess && s >= 200 && s < 400
+}
+
 // rateLimitReplay is the endpoint-agnostic rate-limit replay core: given a method,
 // URL, headers, and the two guard bodies (a well-formed bad-credentials body and a
 // malformed body), it reserves budget, runs the reach-the-auth-check guard, and
@@ -234,7 +376,7 @@ func rateLimitReplay(ctx context.Context, eng *httpengine.Engine, method, rawURL
 	if err != nil {
 		return rateLimitConcern(kind, red, kind.badProbeSendErr+" ("+concernReason(err)+")"), nil
 	}
-	if isSuccess(bad) {
+	if replayAbortsOnSuccess(kind, bad) {
 		return rateLimitConcern(kind, red, kind.badProbeSuccess), nil
 	}
 	mal, err := replayLogin(ctx, eng, method, rawURL, headers, malformedBody)
@@ -255,7 +397,7 @@ func rateLimitReplay(ctx context.Context, eng *httpengine.Engine, method, rawURL
 		if err != nil {
 			return rateLimitConcern(kind, red, "the replay was aborted before completing all attempts ("+concernReason(err)+"), so the absence of rate-limiting is unproven"), nil
 		}
-		if isSuccess(ev) {
+		if replayAbortsOnSuccess(kind, ev) {
 			return rateLimitConcern(kind, red, kind.replaySuccess), nil
 		}
 		if i == 0 {

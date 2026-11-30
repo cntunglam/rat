@@ -44,6 +44,16 @@ type Engagement struct {
 	// check no-ops; the replay count reuses RateLimitAttempts.
 	PasswordResetFlow PasswordResetFlow `yaml:"password_reset_flow,omitempty"`
 
+	// RegistrationFlow optionally tells the execute-phase registration
+	// rate-limit check how to reach and fill the sign-up form. It carries no
+	// credentials (just a URL, field selectors and benign field values; an
+	// operator may use ${VAR} in a Fields value for a secret, expanded at capture
+	// time like login creds), so no masking is needed. A zero value (URL == "")
+	// means no registration flow is configured and the check no-ops; the replay
+	// count reuses RateLimitAttempts. The duplicate identity value is NOT
+	// configured here — it is forced to BrowserLogin.Username at runtime.
+	RegistrationFlow RegistrationFlow `yaml:"registration_flow,omitempty"`
+
 	// BrowserRecon turns on the opt-in headless-browser recon pass in discover
 	// (default false). It is off by default because it accepts a known scope
 	// residual (WebSocket/preconnect cannot be interceptor-gated). ChromePath is
@@ -159,6 +169,29 @@ type PasswordResetFlow struct {
 	URL         string `yaml:"url"`
 	EmailField  string `yaml:"email_field,omitempty"`
 	SubmitField string `yaml:"submit_field,omitempty"`
+}
+
+// RegistrationField is one field the registration rate-limit check fills on the
+// sign-up form: a selector and the benign value to type into it. A Value may
+// reference an environment variable as ${VAR} (expanded at capture time like
+// login credentials) so a secret need not live in YAML.
+type RegistrationField struct {
+	Selector string `yaml:"selector"`
+	Value    string `yaml:"value"`
+}
+
+// RegistrationFlow describes the sign-up form the execute-phase registration
+// rate-limit check replays against. The selector fields are optional; when empty
+// the form fields are located heuristically. It carries no credentials (only a
+// URL, selectors and benign field values), so no masking is needed. A zero value
+// (URL == "") means no registration flow is configured. The duplicate identity
+// value is NOT configured here — it is forced to BrowserLogin.Username at
+// runtime; IdentityField names the selector it fills (empty => email heuristic).
+type RegistrationFlow struct {
+	URL           string              `yaml:"url"`
+	IdentityField string              `yaml:"identity_field,omitempty"` // selector of the field the duplicate identity fills; empty => email heuristic
+	Fields        []RegistrationField `yaml:"fields,omitempty"`         // other required sign-up fields (password, confirm, security answer...)
+	SubmitField   string              `yaml:"submit_field,omitempty"`
 }
 
 // Account is a test identity used during the engagement.

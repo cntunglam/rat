@@ -116,6 +116,15 @@ var switchGatedClasses = map[string]bool{
 	// approved login item arm the reset tool (and vice versa). It is switch-gated
 	// and kept out of the safe sweep exactly like missing-rate-limit.
 	"missing-rate-limit-reset": true,
+	// "missing-rate-limit-registration": the registration rate-limit check is the
+	// signup sibling of missing-rate-limit. It has its OWN class for the same reason
+	// as the reset sibling: plan.CanonTarget strips the URL fragment+query, so on a
+	// hash-routed SPA the login (/#/login), reset (/#/forgot-password) and
+	// registration (/#/register) pages all canonicalise to the same key; a shared
+	// class would let plan.Merge silently drop the registration proposal and let an
+	// approved login/reset item arm the registration tool (and vice versa). It is
+	// switch-gated and kept out of the safe sweep exactly like missing-rate-limit.
+	"missing-rate-limit-registration": true,
 }
 
 // IsSwitchGated reports whether class is governed by the allow_destructive
@@ -201,6 +210,10 @@ func CanonClass(s string) string {
 	// two never collide after CanonTarget drops a hash-routed SPA's fragment.
 	case "missing-rate-limit-reset", "reset-rate-limit", "missing-reset-rate-limit", "password-reset-rate-limit":
 		return "missing-rate-limit-reset"
+	// The registration rate-limit class is distinct from the login and reset classes
+	// so none collide after CanonTarget drops a hash-routed SPA's fragment.
+	case "missing-rate-limit-registration", "registration-rate-limit", "missing-registration-rate-limit", "signup-rate-limit", "missing-signup-rate-limit":
+		return "missing-rate-limit-registration"
 	// The underscore spellings are already normalised to hyphens above; the
 	// explicit cases document the two canonical session-lifecycle classes.
 	case "session-fixation", "session-fixation-attack":

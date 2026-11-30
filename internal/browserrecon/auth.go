@@ -151,10 +151,10 @@ func loginFlow(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitRes
 		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login url out of scope: %s", spec.URL)
 	}
 	var err error
-	if spec.Username, err = expandEnv(spec.Username); err != nil {
+	if spec.Username, err = ExpandEnv(spec.Username); err != nil {
 		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login username: %w", err)
 	}
-	if spec.Password, err = expandEnv(spec.Password); err != nil {
+	if spec.Password, err = ExpandEnv(spec.Password); err != nil {
 		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login password: %w", err)
 	}
 	var page Page
@@ -218,11 +218,11 @@ func loginFlow(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitRes
 
 var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-// expandEnv replaces ${VAR} references with the environment value. Only the
+// ExpandEnv replaces ${VAR} references with the environment value. Only the
 // braced form is expanded (a bare $ in a password is left alone); an unset
 // variable is an error rather than a silent empty credential. The variable
 // NAME (never a value) appears in the error.
-func expandEnv(s string) (string, error) {
+func ExpandEnv(s string) (string, error) {
 	var missing string
 	out := envRefRe.ReplaceAllStringFunc(s, func(m string) string {
 		name := envRefRe.FindStringSubmatch(m)[1]

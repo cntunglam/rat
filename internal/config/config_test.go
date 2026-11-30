@@ -30,6 +30,29 @@ func TestPasswordResetFlow_OmittedIsZero(t *testing.T) {
 	require.Empty(t, e.PasswordResetFlow.URL)
 }
 
+func TestLoad_RegistrationFlow(t *testing.T) {
+	// A registration_flow block round-trips through Load (KnownFields(true) is on,
+	// so the yaml tags must match exactly or the whole config fails to parse).
+	e, err := Load("testdata/registration_flow.yaml")
+	require.NoError(t, err)
+	require.Equal(t, RegistrationFlow{
+		URL:           "https://staging.example.com/register",
+		IdentityField: "#email",
+		Fields: []RegistrationField{
+			{Selector: "#password", Value: "Passw0rd!benign"},
+			{Selector: "#confirm", Value: "Passw0rd!benign"},
+		},
+		SubmitField: "#signup",
+	}, e.RegistrationFlow)
+
+	// An omitted registration_flow block yields a zero-value spec (URL==""), which
+	// the registration rate-limit check reads as "no registration flow configured".
+	noneLoaded, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.Equal(t, RegistrationFlow{}, noneLoaded.RegistrationFlow)
+	require.Empty(t, noneLoaded.RegistrationFlow.URL)
+}
+
 func TestLoginSpec_NeverPrintsCredentials(t *testing.T) {
 	e := Engagement{BrowserLogin: LoginSpec{URL: "https://x.test/login", Username: "alice-user", Password: "hunter2-pw"}}
 	for _, s := range []string{fmt.Sprintf("%v", e), fmt.Sprintf("%+v", e), fmt.Sprintf("%#v", e), fmt.Sprint(e.BrowserLogin)} {
