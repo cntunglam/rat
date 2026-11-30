@@ -184,6 +184,7 @@ func TestUnauthenticatedAccess_NoFindingOnNonDataResponses(t *testing.T) {
 		"error envelope": `{"error":"unauthenticated"}`,
 		"message denial": `{"message":"Unauthorized"}`,
 		"spa shell":      `<!doctype html><html><body><div id="root"></div><script src="/app.js"></script></body></html>`,
+		"angular shell":  `<!doctype html><html><body><app-root></app-root><script src="/main.js"></script></body></html>`,
 		"sso login":      `<html><body><a href="/sso">Sign in with SSO</a></body></html>`,
 	}
 	for name, body := range bodies {

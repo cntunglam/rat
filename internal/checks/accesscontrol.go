@@ -166,7 +166,11 @@ func jsonHasOwner(v any, key, owner string) bool {
 var (
 	denialRe = regexp.MustCompile(`(?i)unauthori[sz]ed|unauthenticated|not authenticated|forbidden|access denied|permission denied|login required|please (log|sign) ?in|invalid token|token expired|session expired`)
 	loginRe  = regexp.MustCompile(`(?i)sign[ -]?in|log[ -]?in|single sign-on|\bsso\b`)
-	spaRe    = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']`)
+	// SPA bootstrap shells: a div mount point (React/Vue/Next/Nuxt) OR a
+	// framework custom-element root (Angular's <app-root>, and renamed variants
+	// like <my-app-root>). A soft-404 SPA serves this same shell for unknown
+	// paths, so treating it as data would flag every probed path as exposed.
+	spaRe    = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']|<[a-z][a-z0-9]*-root[\s/>]`)
 )
 
 // notData reports whether a 2xx body is clearly not application data: a login
