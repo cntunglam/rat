@@ -37,6 +37,13 @@ type Engagement struct {
 	// capture an authenticated session. Credentials are never logged.
 	BrowserLogin LoginSpec `yaml:"browser_login,omitempty"`
 
+	// PasswordResetFlow optionally tells the execute-phase password-reset
+	// rate-limit check how to reach and fill the "forgot password" form. It
+	// carries no credentials (just a URL and field selectors), so no masking is
+	// needed. A zero value (URL == "") means no reset flow is configured and the
+	// check no-ops; the replay count reuses RateLimitAttempts.
+	PasswordResetFlow PasswordResetFlow `yaml:"password_reset_flow,omitempty"`
+
 	// BrowserRecon turns on the opt-in headless-browser recon pass in discover
 	// (default false). It is off by default because it accepts a known scope
 	// residual (WebSocket/preconnect cannot be interceptor-gated). ChromePath is
@@ -142,6 +149,17 @@ func (l LoginSpec) String() string {
 
 // GoString implements fmt.GoStringer; see String.
 func (l LoginSpec) GoString() string { return l.String() }
+
+// PasswordResetFlow describes the "forgot password" form the execute-phase
+// reset rate-limit check replays against. The selector fields are optional; when
+// empty the form fields are located heuristically. It carries no credentials, so
+// no masking is needed. A zero value (URL == "") means no reset flow is
+// configured.
+type PasswordResetFlow struct {
+	URL         string `yaml:"url"`
+	EmailField  string `yaml:"email_field,omitempty"`
+	SubmitField string `yaml:"submit_field,omitempty"`
+}
 
 // Account is a test identity used during the engagement.
 type Account struct {

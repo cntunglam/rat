@@ -3,6 +3,7 @@ package browserrecon
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -24,6 +25,21 @@ type FakePage struct {
 	// CapturedLoginRequest (loginCapturer); when nil a deterministic default is
 	// synthesised so downstream tests have input without a real browser.
 	CapturedLogin *LoginRequest
+
+	// Generalized form-flow capture (formFlowCapturer). FlowCapture, when
+	// non-nil, is the exact set of requests CaptureFormFlow returns (so a test
+	// can script a GET-only / no-marker "no match"); when nil a deterministic
+	// canned POST carrying every filled field value is synthesised. FlowFields
+	// and FlowSubmitSel, when non-nil, receive the resolved fields and submit
+	// selector so a test can assert selector resolution.
+	FlowCapture   []capturedReq
+	FlowFields    *[]FormFlowField
+	FlowSubmitSel *string
+	// FlowCaptureURL, when non-empty, overrides the URL of the DEFAULT canned
+	// capture (the synthesised POST) so a test can point the captured reset request
+	// at an in-scope endpoint it controls while still letting the runtime-random
+	// marker flow through the field values. It is ignored when FlowCapture is set.
+	FlowCaptureURL string
 
 	FormList []Form // forms on the page (Page.Forms)
 }
@@ -116,6 +132,42 @@ func (p FakePage) CapturedLoginRequest(username string) *LoginRequest {
 		UserField:   "username",
 		HasCSRF:     false,
 	}
+}
+
+// CaptureFormFlow makes FakePage a formFlowCapturer so CaptureFormRequest drives
+// a generic form (e.g. a password-reset email submit) without a real browser. It
+// records the resolved fields/submit selector when asked, then returns
+// FlowCapture verbatim when set, else a deterministic canned form-urlencoded
+// POST carrying every filled field value (so selectLoginRequest finds the
+// marker). The body holds only the test's filled values, so it is safe for tests.
+func (p FakePage) CaptureFormFlow(_ context.Context, fields []FormFlowField, submitSelector string) ([]capturedReq, error) {
+	if p.FlowFields != nil {
+		*p.FlowFields = fields
+	}
+	if p.FlowSubmitSel != nil {
+		*p.FlowSubmitSel = submitSelector
+	}
+	if p.FlowCapture != nil {
+		return p.FlowCapture, nil
+	}
+	var b strings.Builder
+	for i, f := range fields {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		fmt.Fprintf(&b, "f%d=%s", i, f.Value)
+	}
+	capURL := "https://app.example.test/api/reset"
+	if p.FlowCaptureURL != "" {
+		capURL = p.FlowCaptureURL
+	}
+	return []capturedReq{{
+		Method:      "POST",
+		URL:         capURL,
+		ContentType: "application/x-www-form-urlencoded",
+		Body:        b.String(),
+		Headers:     map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+	}}, nil
 }
 
 // SetSession makes FakeBrowser a SessionInjector; the value is kept in Injected.

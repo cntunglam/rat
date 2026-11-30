@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lamcao/aipentest/internal/audit"
 	"github.com/lamcao/aipentest/internal/browserrecon"
@@ -124,6 +126,14 @@ const (
 // steer the gate or the recorded class to a different, separately-approved class.
 const rateLimitClass = "missing-rate-limit"
 
+// resetRateLimitClass is the tool-derived vulnerability class for the
+// test_reset_rate_limit check. It is DISTINCT from rateLimitClass: because
+// plan.CanonTarget strips a hash-routed SPA's fragment, the login and reset pages
+// can canonicalise to the same target, so a shared class would let an approved
+// login item arm this tool (and let plan.Merge drop the reset proposal). The gate
+// and the recorded finding always use this constant, never a model argument.
+const resetRateLimitClass = "missing-rate-limit-reset"
+
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
 // hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
@@ -171,6 +181,26 @@ func testRateLimitDef() llm.ToolDef {
 		Schema:      json.RawMessage(`{"type":"object","properties":{}}`)}
 }
 
+// testResetRateLimitDef is the execute-phase tool the model uses to RUN the
+// approved password-reset rate-limit check. It submits the configured
+// "forgot password" form ONCE with a freshly-generated NON-EXISTENT email (so no
+// real reset email is sent to anyone) to capture the reset request, then replays
+// a bounded burst of same-shape reset requests (each a different non-existent
+// email) to see whether the endpoint brakes. Like test_rate_limit it is
+// DESTRUCTIVE-CAPABLE (a request burst), so it runs only when allow_destructive
+// is enabled AND an approved missing-rate-limit-reset plan item covers the
+// configured reset page. The vulnerability class is fixed to
+// missing-rate-limit-reset (distinct from the login check's missing-rate-limit)
+// and the target is the configured reset page, regardless of any argument. It is
+// advertised ONLY in execute and ONLY when the execute browser exists (that
+// browser is itself gated behind allow_destructive), so it lives outside the
+// always-on toolDefs set.
+func testResetRateLimitDef() llm.ToolDef {
+	return llm.ToolDef{Name: "test_reset_rate_limit",
+		Description: "Run the approved password-reset rate-limit check against the engagement's configured password-reset page (execute phase): it submits the forgot-password form once with a freshly-generated NON-EXISTENT email (so no real reset email is sent) to capture the reset request, then replays a bounded burst of same-shape reset requests (each a non-existent email) and reports whether the endpoint enforces a brake. DESTRUCTIVE-CAPABLE: it runs only when allow_destructive is enabled AND an approved missing-rate-limit-reset plan item covers the reset page; the class is fixed to missing-rate-limit-reset and the target is the configured reset page regardless of any argument.",
+		Schema:      json.RawMessage(`{"type":"object","properties":{}}`)}
+}
+
 // discoverTools and executeTools name the tools each phase exposes. discover is
 // propose-only plus passive detection; execute offers the intrusive checks (each
 // still hard-gated in dispatch against the approved plan) plus the plumbing they
@@ -213,7 +243,7 @@ func toolDefsFor(phase string) []llm.ToolDef {
 func (a *Agent) toolDefsForPhase() []llm.ToolDef {
 	defs := toolDefsFor(a.phase)
 	if a.phase == "execute" && a.browser != nil {
-		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef())
+		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef(), testResetRateLimitDef())
 	}
 	return defs
 }
@@ -268,6 +298,12 @@ const jwtGateRefusalPrefix = "refused: test_jwt"
 // counts as unproductive for stall detection, and dispatch classifies it as
 // "refused", so it must stay in sync with that handling.
 const rateLimitGateRefusalPrefix = "refused: test_rate_limit"
+
+// resetRateLimitGateRefusalPrefix begins the test_reset_rate_limit
+// destructive-switch refusal. Like rateLimitGateRefusalPrefix the loop matches it
+// so a switch-off refusal counts as unproductive for stall detection, and
+// dispatch classifies it as "refused", so it must stay in sync with that handling.
+const resetRateLimitGateRefusalPrefix = "refused: test_reset_rate_limit"
 
 // safeMethod normalizes an HTTP method the way the engine does (trim, upper, an
 // empty method defaults to GET), so the gate decides on the exact method that
@@ -466,7 +502,7 @@ func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
 	switch {
 	case err != nil:
 		outcome = "error"
-	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix), strings.HasPrefix(out, rateLimitGateRefusalPrefix):
+	case strings.HasPrefix(out, gateRefusalPrefix), strings.HasPrefix(out, httpGateRefusalPrefix), strings.HasPrefix(out, jwtGateRefusalPrefix), strings.HasPrefix(out, rateLimitGateRefusalPrefix), strings.HasPrefix(out, resetRateLimitGateRefusalPrefix):
 		outcome = "refused"
 	}
 	a.audit.Log(audit.Event{
@@ -500,9 +536,9 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
 	case "test_jwt", "test_session":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
-	case "test_rate_limit":
-		// The target is the configured login page (tool-derived), not a model arg,
-		// so no URL is available here; the tool name alone is logged.
+	case "test_rate_limit", "test_reset_rate_limit":
+		// The target is the configured login/reset page (tool-derived), not a model
+		// arg, so no URL is available here; the tool name alone is logged.
 		return "", tc.Name, ""
 	case "run_dom_xss":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), paramDetail(p.Param)
@@ -1008,6 +1044,80 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		}
 		id := a.recordRateLimitFinding(ctx, f, a.loginSpec.URL)
 		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
+	case "test_reset_rate_limit":
+		// The class and target are tool-derived: the args carry nothing the gate or
+		// the recorded finding reads, so a class/target field in the model args can
+		// never steer either off the resetRateLimitClass literal or the configured
+		// reset page. Unmarshal only to reject malformed JSON.
+		var args struct{}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		// No-op (nil, no finding, no crash) unless BOTH a browser and a configured
+		// reset flow are present: without a reset flow there is no request to capture
+		// and replay.
+		if a.browser == nil || a.resetFlow.URL == "" {
+			return `{"result":"reset rate-limit check skipped: no browser or configured password-reset flow"}`, nil
+		}
+		// Master kill-switch FIRST, before any browser action and before the plan
+		// gate: the check replays a burst of reset requests, so it is refused outright
+		// when allow_destructive is off, spending zero requests and driving no
+		// browser.
+		if !a.allowDestructive {
+			return fmt.Sprintf("%s: allow_destructive is not enabled for this engagement", resetRateLimitGateRefusalPrefix), nil
+		}
+		// Hard gate: the class is the tool-derived resetRateLimitClass constant
+		// (NEVER from model args) and the target is the configured reset page (NEVER a
+		// model-supplied URL). Refuse unless an approved missing-rate-limit-reset plan
+		// item covers the reset page — fail-closed: no capture is driven on refusal.
+		// The distinct reset class means an approved LOGIN item never arms this tool.
+		if ref := a.executeGate(resetRateLimitClass, a.resetFlow.URL, ""); ref != "" {
+			return ref, nil
+		}
+		// The capture submit (RenderLive resets the jar) clobbers the identity
+		// run_dom_xss relies on, so restore it afterwards. Registered BEFORE the
+		// capture so every return path below still restores.
+		if a.reauthBrowser != nil {
+			defer a.reauthBrowser(ctx)
+		}
+		// Build the capture spec: fill the email field with a FRESHLY-GENERATED
+		// NON-EXISTENT email (and use it as the marker), so submitting the form sends
+		// no real password-reset email to anyone. CheckResetRateLimit re-randomizes to
+		// another nonexistent email for the replays.
+		probeEmail := nonexistentEmail(a.resetFlow.URL)
+		spec := browserrecon.FormFlowSpec{
+			URL:            a.resetFlow.URL,
+			Fields:         []browserrecon.FormFlowField{{Selector: a.resetFlow.EmailField, Value: probeEmail}},
+			SubmitSelector: a.resetFlow.SubmitField,
+			MarkerValue:    probeEmail,
+		}
+		// ONE form submit captures the reset request to replay. The capture is
+		// best-effort: a capture error, or a nil capture (NOT an error) when nothing
+		// carrying the marker was observed, is a benign no-op — never a probe or a claim.
+		capd, err := browserrecon.CaptureFormRequest(ctx, a.browser, spec)
+		if err != nil || capd == nil {
+			return `{"result":"reset rate-limit check skipped: the reset form could not be submitted or no reset request was captured"}`, nil
+		}
+		// Build the replay options: the default N (12) unless the engagement set a
+		// positive override.
+		opts := checks.DefaultRateLimitOptions()
+		if a.rateLimitN > 0 {
+			opts.N = a.rateLimitN
+		}
+		f, err := checks.CheckResetRateLimit(ctx, a.eng, *capd, opts)
+		if err != nil {
+			return "", err
+		}
+		// CheckResetRateLimit returns a value Finding; a zero Class means no finding
+		// and no concern (a brake is present or an expected degrade). Record when
+		// Class is set — this covers BOTH a proven missing-rate-limit-reset finding
+		// and an Unverified "concern" — storing it directly so the natively built
+		// Verification/Unverified is preserved and routed correctly by the report.
+		if f.Class == "" {
+			return `{"result":"password-reset rate-limiting appears to be enforced, or the check could not be completed conclusively; absence of a signal is not proof"}`, nil
+		}
+		id := a.recordRateLimitFinding(ctx, f, a.resetFlow.URL)
+		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
 		for _, f := range sensitive {
@@ -1183,6 +1293,30 @@ func (a *Agent) recordRateLimitFinding(ctx context.Context, f finding.Finding, t
 	}
 	f.Active = true
 	return a.store.Add(ctx, f)
+}
+
+// nonexistentEmail returns a format-valid email with a random local part that is
+// overwhelmingly unlikely to exist, so submitting the password-reset form with it
+// sends no real reset email to anyone. The domain is the reset URL's host under
+// the reserved, never-resolvable .invalid TLD (RFC 2606) when a host is parseable,
+// else a generic literal — either way clearly nonexistent, never a real mailbox.
+func nonexistentEmail(resetURL string) string {
+	domain := "nonexistent.invalid"
+	if u, err := url.Parse(resetURL); err == nil && u.Hostname() != "" {
+		domain = u.Hostname() + ".invalid"
+	}
+	return "reset-probe-" + randHexToken() + "@" + domain
+}
+
+// randHexToken returns a short random hex token for building a nonexistent email.
+// A crypto/rand failure (practically impossible) falls back to a time-based value
+// so the token is still unique enough.
+func randHexToken() string {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%x", b[:])
 }
 
 // stackFindingMeta returns human-readable title/consequence/remediation text for

@@ -36,7 +36,7 @@ func selectLoginRequest(cands []capturedReq, username string) *LoginRequest {
 		if strings.EqualFold(c.Method, "GET") {
 			continue
 		}
-		if username == "" || !strings.Contains(c.Body, username) {
+		if username == "" || !bodyContainsMarker(c.Body, username) {
 			continue
 		}
 		ct := c.ContentType
@@ -55,6 +55,23 @@ func selectLoginRequest(cands []capturedReq, username string) *LoginRequest {
 		}
 	}
 	return nil
+}
+
+// bodyContainsMarker reports whether body carries the marker value (the
+// submitted username or reset email). It matches the raw marker and, as a
+// fallback, its form-urlencoded form: a form-urlencoded body percent-encodes
+// special characters (a reset email's '@' becomes %40), which a raw substring
+// scan would miss. For a marker with no special characters QueryEscape returns
+// the marker unchanged, so this never changes which request a plain login
+// matches; it only additionally recognises percent-encoded markers.
+func bodyContainsMarker(body, marker string) bool {
+	if strings.Contains(body, marker) {
+		return true
+	}
+	if esc := neturl.QueryEscape(marker); esc != marker && strings.Contains(body, esc) {
+		return true
+	}
+	return false
 }
 
 // headerValue looks a header up case-insensitively (captured header maps are not

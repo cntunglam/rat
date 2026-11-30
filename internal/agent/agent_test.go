@@ -2451,3 +2451,228 @@ func TestTestRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
 	assert.Equal(t, replayN+1, badCredsHits, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard bad-creds probe)")
 	mu.Unlock()
 }
+
+// --- test_reset_rate_limit ---------------------------------------------------
+
+// resetFlowPage returns a FakePage for a password-reset form (email + submit),
+// so test_reset_rate_limit's capture path has a drivable page. The refusal and
+// no-op guards fire before any capture, so its exact contents do not matter for
+// the gate tests.
+func resetFlowPage() browserrecon.FakePage {
+	return browserrecon.FakePage{
+		Form: []browserrecon.FormField{{Selector: "#email", Name: "email", Type: "email"}},
+	}
+}
+
+// newResetRateLimitAgent builds an execute-phase agent wired to a FakeBrowser
+// with a drivable reset page and a configured PasswordResetFlow, so
+// test_reset_rate_limit's no-op and gate guards can be exercised. The server
+// rejects everything (401) and the engine is fresh so RequestsUsed() proves a
+// refusal sent nothing. It returns the agent, the fake browser, the engine, and
+// the configured reset URL (the tool-derived gate/record target).
+func newResetRateLimitAgent(t *testing.T, items []plan.Item, allowDestructive bool) (*Agent, *browserrecon.FakeBrowser, *httpengine.Engine, string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("invalid"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+	resetURL := srv.URL + "/forgot"
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{
+		resetURL: resetFlowPage(),
+	})
+	eng := httpengine.New(nil, pol, 100)
+	reset := config.PasswordResetFlow{URL: resetURL, EmailField: "#email", SubmitField: "#go"}
+	ag := New(nil, eng, finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: items, Browser: fb, ResetFlow: reset, AllowDestructive: allowDestructive})
+	return ag, fb, eng, resetURL
+}
+
+// With allow_destructive OFF, test_reset_rate_limit is refused BEFORE any
+// browser action even though an approved missing-rate-limit item is present: the
+// master switch dominates. The refusal names allow_destructive and spends zero
+// requests, driving no browser.
+func TestTestResetRateLimit_RefusesWhenSwitchOff(t *testing.T) {
+	ag, fb, eng, resetURL := newResetRateLimitAgent(t, nil, false)
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit-reset", Target: resetURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_reset_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, resetRateLimitGateRefusalPrefix)
+	assert.Contains(t, out, "allow_destructive")
+	assert.Equal(t, 0, eng.RequestsUsed(), "a switch-off refusal must send no request")
+	assert.Empty(t, fb.Rendered, "no browser action on a switch-off refusal")
+	assert.Empty(t, ag.store.List(), "no finding may be recorded on refusal")
+}
+
+// With the switch ON but NO approved missing-rate-limit item, the execute gate
+// refuses before any capture: no browser action, zero requests, nothing recorded.
+func TestTestResetRateLimit_RefusesWithoutApprovedItem(t *testing.T) {
+	ag, fb, eng, _ := newResetRateLimitAgent(t, nil, true)
+	ag.approvedPlan = nil // nothing approved
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_reset_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "missing-rate-limit-reset", "the gate refuses for the tool-derived reset class")
+	assert.Empty(t, fb.Rendered, "no capture may be driven on a gate refusal")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
+	assert.Empty(t, ag.store.List())
+}
+
+// With a browser present but NO configured reset flow (empty ResetFlow.URL),
+// test_reset_rate_limit is a benign no-op: it skips without a refusal, drives no
+// browser action, and records nothing — mirroring test_rate_limit.
+func TestTestResetRateLimit_NoopWithoutBrowserOrResetFlow(t *testing.T) {
+	ag, fb, _, _ := newResetRateLimitAgent(t, nil, true)
+	ag.resetFlow = config.PasswordResetFlow{} // clear the configured reset flow
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit-reset", Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_reset_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.NotContains(t, out, "refused")
+	assert.Empty(t, fb.Rendered, "no browser action without a configured reset flow")
+	assert.Empty(t, ag.store.List(), "no finding without a configured reset flow")
+}
+
+// The gate's class is the tool-derived "missing-rate-limit-reset" literal and the
+// target is the configured reset URL: a class (or target) field in the model's
+// args can neither steer the gate nor borrow a different class's approval. Here
+// only a broken-access-control item is approved for the reset page, so a
+// test_reset_rate_limit call claiming class=broken-access-control is still
+// refused for missing-rate-limit-reset, fail-closed with no capture.
+func TestTestResetRateLimit_ClassIsToolDerived(t *testing.T) {
+	ag, fb, eng, resetURL := newResetRateLimitAgent(t, nil, true)
+	// Only a DIFFERENT class is approved for the reset page.
+	ag.approvedPlan = []plan.Item{{Class: "broken-access-control", Target: resetURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_reset_rate_limit", map[string]string{
+		"class": "broken-access-control", "target": resetURL,
+	}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "missing-rate-limit-reset", "the gate must refuse for the tool-derived missing-rate-limit-reset class, not the model's class arg")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent on a gate refusal")
+	assert.Empty(t, fb.Rendered, "no capture on a gate refusal")
+}
+
+// The CanonTarget-collision fix at the TOOL boundary: with allow_destructive ON
+// and an approved LOGIN-class item (missing-rate-limit) whose target IS the reset
+// page, test_reset_rate_limit must STILL refuse — the reset gate keys on the
+// distinct missing-rate-limit-reset class, so an approved login item never arms
+// it. Fail-closed: zero requests, no capture, nothing recorded. This proves the
+// no-collision invariant at the tool, not only in plan.Matches.
+func TestTestResetRateLimit_LoginItemDoesNotArmReset(t *testing.T) {
+	ag, fb, eng, resetURL := newResetRateLimitAgent(t, nil, true)
+	// A login-class item approved for the very reset URL the reset tool gates on.
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit", Target: resetURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_reset_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, gateRefusalPrefix)
+	assert.Contains(t, out, "missing-rate-limit-reset", "the reset gate refuses for its own class despite an approved login item at the same URL")
+	assert.Equal(t, 0, eng.RequestsUsed(), "no probe may be sent: an approved login item must not arm the reset check")
+	assert.Empty(t, fb.Rendered, "no capture may be driven when only a login item is approved")
+	assert.Empty(t, ag.store.List(), "nothing recorded: approving login does not arm reset")
+}
+
+// End-to-end success path for the reset tool glue (mirrors
+// TestTestRateLimit_RecordsFindingOnMissingBrake): allow_destructive on, an
+// approved missing-rate-limit-RESET item for the reset page, a FakeBrowser whose
+// reset-flow capture (carrying the runtime marker) points at an in-scope API
+// endpoint that never throttles. test_reset_rate_limit must
+// capture -> CheckResetRateLimit -> recordRateLimitFinding, record exactly one
+// proven (not concern) missing-rate-limit-reset finding whose Endpoint is the
+// replayed API URL, and NO login-class finding. The PhaseOptions.RateLimitN
+// override must reach opts.N.
+func TestTestResetRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
+	const replayN = 3
+	var mu sync.Mutex
+	var wellFormed int // reset requests carrying the email field (the account-lookup path)
+	writeJSON := func(w http.ResponseWriter, status int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+	// The canned capture body is form-urlencoded f0=<email>; the malformed probe
+	// drops f0 entirely (empty body). So a missing email -> 400 (malformed shape)
+	// and a present email -> 404 (bad-email shape): distinct, so the guard passes,
+	// and the endpoint NEVER throttles, so a missing brake is proven. The 5ms delay
+	// keeps the baseline deterministic so the 3x latency brake cannot trip.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			writeJSON(w, http.StatusBadRequest, `{"error":"bad request"}`)
+			return
+		}
+		if r.PostFormValue("f0") == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		wellFormed++
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		writeJSON(w, http.StatusNotFound, `{"error":"no account with that email"}`)
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	pol := policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{})
+
+	resetURL := srv.URL + "/forgot"             // the browser reset PAGE (the gate/record target)
+	resetAPIURL := srv.URL + "/rest/user/reset" // the captured request the check replays (distinct from the page)
+	// The reset page is drivable (an email field + submit) and its canned capture is
+	// pointed at the in-scope API endpoint; the runtime-random probe email still
+	// flows through the field value, so selectLoginRequest matches the marker.
+	page := browserrecon.FakePage{
+		Form:           []browserrecon.FormField{{Selector: "#email", Name: "email", Type: "email"}},
+		FlowCaptureURL: resetAPIURL,
+	}
+	fb := browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{resetURL: page})
+	eng := httpengine.New(nil, pol, 100)
+	reset := config.PasswordResetFlow{URL: resetURL, EmailField: "#email", SubmitField: "#go"}
+	ag := New(nil, eng, finding.NewStore(), recon.Surface{},
+		[]config.Account{{ID: "alice"}}, config.Budgets{}, pol, []string{srv.URL}, "", nil, NetworkOptions{},
+		PhaseOptions{Phase: "execute", Plan: nil, Browser: fb, ResetFlow: reset, AllowDestructive: true, RateLimitN: replayN})
+	ag.approvedPlan = []plan.Item{{Class: "missing-rate-limit-reset", Target: resetURL, Status: plan.StatusApproved}}
+
+	out, err := ag.dispatch(context.Background(), call("1", "test_reset_rate_limit", map[string]string{}))
+	require.NoError(t, err)
+	assert.Contains(t, out, "recorded")
+	assert.Contains(t, out, "missing-rate-limit-reset")
+
+	// Exactly one reset finding, and NO login-class finding (filter with ==, not a
+	// substring, since "missing-rate-limit" is a prefix of the reset class).
+	var reset_, login int
+	var rec finding.Finding
+	for _, f := range ag.store.List() {
+		switch f.Class {
+		case "missing-rate-limit-reset":
+			reset_++
+			rec = f
+		case "missing-rate-limit":
+			login++
+		}
+	}
+	require.Equal(t, 1, reset_, "exactly one missing-rate-limit-reset finding must be recorded")
+	assert.Equal(t, 0, login, "no login-class finding may be recorded by the reset tool")
+	require.False(t, rec.Unverified, "the proven finding must not be marked unverified (concern note: %v)", rec.Evidence)
+	assert.Empty(t, rec.Verification, "a proven finding carries no concern verification")
+	assert.True(t, rec.Active, "a finding produced by executing an approved plan item is active")
+	// Endpoint is the replayed API URL (redacted), discriminable from the reset page.
+	assert.Equal(t, llm.RedactURL(resetAPIURL), rec.Endpoint)
+	// The Title/Consequence name the password-reset endpoint, with no login wording.
+	assert.Equal(t, "Missing rate-limiting on the password-reset endpoint", rec.Title)
+	assert.NotContains(t, strings.ToLower(rec.Title+" "+rec.Consequence), "login")
+
+	// The RateLimitN override reached opts.N: replayN proof items, and the server
+	// saw exactly 1 guard bad-email probe + replayN loop attempts past the guard.
+	assert.Len(t, rec.Evidence, replayN, "proof must hold exactly RateLimitN attempts")
+	mu.Lock()
+	assert.Equal(t, replayN+1, wellFormed, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard bad-email probe)")
+	mu.Unlock()
+}

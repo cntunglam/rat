@@ -16,6 +16,15 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
+// requestSubmitJS submits the element's form programmatically (requestSubmit)
+// rather than with a synthetic mouse click: a real pointer event lets Chrome's
+// navigation predictor open a speculative preconnect to the form action, a
+// connection the Fetch gate cannot pause. It falls back to a click only when the
+// form lacks requestSubmit. Shared by the login submit (SubmitForm) and the
+// generalized form-flow submit (CaptureFormFlow) so both keep the same
+// preconnect-safe behavior.
+const requestSubmitJS = `() => { if (this.form && this.form.requestSubmit) { this.form.requestSubmit(this.type === 'submit' ? this : undefined); } else { this.click(); } }`
+
 // formFieldsJS lists the page's inputs and buttons with a selector for each.
 const formFieldsJS = `() => {
 	const sel = (el) => {
@@ -197,7 +206,7 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (SubmitRe
 		// real pointer event lets Chrome's navigation predictor open a
 		// speculative preconnect to the form action, a connection the Fetch
 		// gate cannot pause.
-		if _, err := btn.Eval(`() => { if (this.form && this.form.requestSubmit) { this.form.requestSubmit(this.type === 'submit' ? this : undefined); } else { this.click(); } }`); err != nil {
+		if _, err := btn.Eval(requestSubmitJS); err != nil {
 			p.captured = p.r.disarmLoginCapture()
 			return SubmitResult{}, fmt.Errorf("submit form: %w", err)
 		}
@@ -409,6 +418,65 @@ func (r *rodBrowser) SetSession(s Session) error {
 	r.bearer = s.BearerToken
 	r.mu.Unlock()
 	return nil
+}
+
+// CaptureFormFlow fills the given (already selector-resolved) fields, submits the
+// form programmatically with the login-capture buffer armed, and returns the
+// requests observed around the submit. It makes livePage a formFlowCapturer so
+// CaptureFormRequest can drive a generic form (e.g. a password-reset email
+// submit) with the same preconnect-safe submit and capture arming SubmitForm
+// uses, but WITHOUT the login path's password/session requirements. It never
+// reads or returns a Session, so it is safe for a form that creates no session.
+//
+// The returned bodies may carry a CSRF token or the filled value; callers keep
+// them local and never log them. The capture is always disarmed on every path.
+func (p *livePage) CaptureFormFlow(ctx context.Context, fields []FormFlowField, submitSelector string) ([]capturedReq, error) {
+	pg := p.page.Context(ctx).Timeout(30 * time.Second)
+	var anchor *rod.Element
+	for _, f := range fields {
+		el, err := pg.Element(f.Selector)
+		if err != nil {
+			return nil, fmt.Errorf("form field %q: %w", f.Selector, err)
+		}
+		if anchor == nil {
+			anchor = el
+		}
+		if err := el.Input(f.Value); err != nil {
+			return nil, fmt.Errorf("fill field %q: %w", f.Selector, err)
+		}
+	}
+	if anchor == nil {
+		return nil, errors.New("form flow: no fields to fill")
+	}
+	// Pre-submit scope check on the form's real target, same preconnect safety as
+	// SubmitForm (the Fetch gate aborts an off-scope POST, but Chrome preconnects
+	// to a navigation target before the request is interceptable). The anchor is
+	// any element inside the form, used only to resolve the form's action.
+	if err := p.checkFormAction(pg, anchor, submitSelector); err != nil {
+		return nil, err
+	}
+	wait := pg.WaitRequestIdle(500*time.Millisecond, nil, nil, nil)
+	// Arm capture ONLY around the submit->settle window, exactly as SubmitForm.
+	p.r.armLoginCapture()
+	if submitSelector != "" {
+		btn, err := pg.Element(submitSelector)
+		if err != nil {
+			p.captured = p.r.disarmLoginCapture()
+			return nil, fmt.Errorf("submit element %q: %w", submitSelector, err)
+		}
+		if _, err := btn.Eval(requestSubmitJS); err != nil {
+			p.captured = p.r.disarmLoginCapture()
+			return nil, fmt.Errorf("submit form: %w", err)
+		}
+	} else if err := pg.Keyboard.Type(input.Enter); err != nil {
+		p.captured = p.r.disarmLoginCapture()
+		return nil, fmt.Errorf("press enter: %w", err)
+	}
+	wait()
+	captured := p.r.disarmLoginCapture()
+	p.captured = captured
+	_ = pg.WaitLoad() // best effort: an SPA reset may not navigate
+	return captured, nil
 }
 
 // Forms queries the live page's forms (same index space as SubmitFormByIndex).

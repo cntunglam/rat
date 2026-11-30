@@ -108,6 +108,14 @@ var switchGatedClasses = map[string]bool{
 	// auth endpoint is sensitive enough to stay behind allow_destructive, so like
 	// jwt-forgery it is kept out of the `approve --all-safe` sweep.
 	"missing-rate-limit": true,
+	// "missing-rate-limit-reset": the password-reset rate-limit check is the reset
+	// sibling of missing-rate-limit. It has its OWN class because plan.CanonTarget
+	// strips the URL fragment+query, so on a hash-routed SPA the login (/#/login)
+	// and reset (/#/forgot-password) pages canonicalise to the same key; sharing a
+	// class would let plan.Merge silently drop the reset proposal and let an
+	// approved login item arm the reset tool (and vice versa). It is switch-gated
+	// and kept out of the safe sweep exactly like missing-rate-limit.
+	"missing-rate-limit-reset": true,
 }
 
 // IsSwitchGated reports whether class is governed by the allow_destructive
@@ -189,6 +197,10 @@ func CanonClass(s string) string {
 		return "jwt-forgery"
 	case "rate-limit", "rate-limiting", "missing-rate-limit", "missing-rate-limiting", "no-rate-limit":
 		return "missing-rate-limit"
+	// The password-reset rate-limit class is distinct from the login class so the
+	// two never collide after CanonTarget drops a hash-routed SPA's fragment.
+	case "missing-rate-limit-reset", "reset-rate-limit", "missing-reset-rate-limit", "password-reset-rate-limit":
+		return "missing-rate-limit-reset"
 	// The underscore spellings are already normalised to hyphens above; the
 	// explicit cases document the two canonical session-lifecycle classes.
 	case "session-fixation", "session-fixation-attack":

@@ -344,6 +344,283 @@ func TestRewriteBody_RawAndEscaped(t *testing.T) {
 	assert.NotContains(t, form, "a%40b.com")
 }
 
+// assertResetWording fails if a reset finding/concern reads with login language.
+// The whole blob (Title, Consequence, Remediation, every Evidence Note),
+// lowercased, must carry neither "login" nor "brute-force" — a reset finding is
+// about reset flooding / enumeration amplification, not password brute-force.
+// "password" is allowed because the reset endpoint noun contains it.
+func assertResetWording(t *testing.T, f finding.Finding) {
+	t.Helper()
+	blob := strings.ToLower(f.Title + " " + f.Consequence + " " + f.Remediation)
+	for _, ev := range f.Evidence {
+		blob += " " + strings.ToLower(ev.Note)
+	}
+	assert.NotContains(t, blob, "login", "reset wording must not read as login language")
+	assert.NotContains(t, blob, "brute-force", "reset wording must not claim password brute-force")
+}
+
+// --- password-reset rate-limit tests -----------------------------------------
+
+// jsonReset builds a captured JSON password-reset request (email + CSRF, no
+// password — a reset form has none).
+func jsonReset(url, email, csrf string) browserrecon.LoginRequest {
+	body := `{"email":"` + email + `","_csrf":"` + csrf + `"}`
+	return browserrecon.LoginRequest{
+		URL:           url,
+		Method:        "POST",
+		ContentType:   "application/json",
+		Body:          body,
+		Headers:       map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf, "Cookie": "sid=abc123"},
+		UserField:     "email",
+		SubmittedUser: email,
+		HasCSRF:       true,
+	}
+}
+
+// resetEmail reads the email from a JSON reset body and returns the raw wire body
+// so a test can assert what was actually sent.
+func resetEmail(r *http.Request) (email string, parsed bool, raw string) {
+	b, _ := io.ReadAll(r.Body)
+	raw = string(b)
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return "", false, raw
+	}
+	email, _ = m["email"].(string)
+	return email, true, raw
+}
+
+// resetEnumerates models a reset endpoint that leaks account existence: a
+// well-formed request for an unknown email returns 404, a missing email returns
+// 400 (distinct shapes ⇒ the guard provably reaches the account lookup), and
+// neither is a 2xx success. It records every raw request body for wire assertions.
+func resetEnumerates(bodies *[]string, mu *sync.Mutex) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		email, ok, raw := resetEmail(r)
+		mu.Lock()
+		*bodies = append(*bodies, raw)
+		mu.Unlock()
+		if !ok || email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		writeJSON(w, http.StatusNotFound, `{"error":"no account with that email"}`)
+	}
+}
+
+func TestCheckResetRateLimit_NoThrottle_Finding(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, resetEnumerates(&bodies, &mu))
+	cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok-xyz")
+
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit-reset", f.Class, "the reset finding carries its OWN class, distinct from login")
+	assert.Equal(t, "medium", f.Severity)
+	assert.False(t, f.Unverified)
+	assert.Empty(t, f.Verification)
+	assert.Equal(t, base+"/account/reset", f.Endpoint)
+	// The Title/Consequence name the password-reset endpoint, with no login wording.
+	assert.Equal(t, "Missing rate-limiting on the password-reset endpoint", f.Title)
+	assert.Contains(t, f.Consequence, "password-reset endpoint")
+	assertResetWording(t, f)
+	assert.Len(t, f.Evidence, DefaultRateLimitOptions().N)
+	for i, ev := range f.Evidence {
+		assert.Equal(t, "POST", ev.Request.Method, "proof %d must show the real replay method", i)
+		assert.Empty(t, ev.Request.Body, "proof %d must drop the request body", i)
+		assert.Empty(t, ev.Request.Headers, "proof %d must keep no request headers", i)
+	}
+	// Non-destructive on the WIRE: no request ever carried the captured real email
+	// (raw or percent-encoded) — only a nonexistent same-domain address was sent.
+	mu.Lock()
+	defer mu.Unlock()
+	for _, b := range bodies {
+		assert.NotContains(t, b, "alice@shop.test", "the real email must never be sent")
+		assert.NotContains(t, b, url.QueryEscape("alice@shop.test"), "the real email must never be sent (encoded)")
+	}
+	assertNoSecrets(t, f, "alice@shop.test", "tok-xyz")
+}
+
+func TestCheckResetRateLimit_429_NoFinding(t *testing.T) {
+	var mu sync.Mutex
+	var wellFormed int
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		email, ok, _ := resetEmail(r)
+		if !ok || email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		mu.Lock()
+		wellFormed++
+		n := wellFormed
+		mu.Unlock()
+		if n >= 3 { // throttle mid-run
+			writeJSON(w, http.StatusTooManyRequests, `{"error":"too many requests"}`)
+			return
+		}
+		writeJSON(w, http.StatusNotFound, `{"error":"no account with that email"}`)
+	})
+	cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok-xyz")
+
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Empty(t, f.Class) // zero Finding: a brake is present
+	assert.Empty(t, f.Verification)
+	mu.Lock()
+	assert.Less(t, wellFormed, DefaultRateLimitOptions().N+1) // stopped before N
+	mu.Unlock()
+}
+
+func TestCheckResetRateLimit_AntiEnumeration_Concern(t *testing.T) {
+	cases := []struct {
+		name     string
+		handler  func(reqs *int, mu *sync.Mutex) http.HandlerFunc
+		wantReqs int // the N-burst must never run
+	}{
+		{
+			// Generic 2xx for everything: the bad probe looks like a success, so the
+			// core bails at the isSuccess guard after a single request.
+			name: "generic-2xx-for-all",
+			handler: func(reqs *int, mu *sync.Mutex) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					*reqs++
+					mu.Unlock()
+					writeJSON(w, http.StatusOK, `{"message":"if that account exists, a reset link was sent"}`)
+				}
+			},
+			wantReqs: 1,
+		},
+		{
+			// Uniform non-success (422) for bad AND malformed: the two probe shapes
+			// are equivalent, so the guard cannot prove it reached the lookup. The
+			// core bails after exactly the two guard probes.
+			name: "uniform-422-bad-and-malformed",
+			handler: func(reqs *int, mu *sync.Mutex) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					*reqs++
+					mu.Unlock()
+					writeJSON(w, http.StatusUnprocessableEntity, `{"error":"unprocessable"}`)
+				}
+			},
+			wantReqs: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var reqs int
+			eng, base := rlEngine(t, 100, config.PolicyConfig{}, tc.handler(&reqs, &mu))
+			cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok-xyz")
+
+			f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+			require.NoError(t, err)
+			assert.Equal(t, "missing-rate-limit-reset", f.Class)
+			assert.True(t, f.Unverified)
+			assert.Equal(t, "concern", f.Verification)
+			assert.Equal(t, "Password-reset rate-limiting could not be verified", f.Title)
+			assertResetWording(t, f) // exercises the reset guard-reason strings (lines ~164/171)
+			mu.Lock()
+			assert.Equal(t, tc.wantReqs, reqs, "the N-replay burst must not run on an ambiguous endpoint")
+			mu.Unlock()
+		})
+	}
+}
+
+func TestCheckResetRateLimit_EmptyCapture_Concern(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, resetEnumerates(&bodies, &mu))
+
+	t.Run("submitted-email-absent", func(t *testing.T) {
+		cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok")
+		cap.SubmittedUser = ""
+		f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+		require.NoError(t, err)
+		assert.Equal(t, "missing-rate-limit-reset", f.Class)
+		assert.True(t, f.Unverified)
+		assert.Equal(t, "concern", f.Verification)
+	})
+	t.Run("submitted-email-not-in-body", func(t *testing.T) {
+		cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok")
+		cap.SubmittedUser = "someone-else@shop.test" // not present in Body
+		f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+		require.NoError(t, err)
+		assert.True(t, f.Unverified)
+		assert.Equal(t, "concern", f.Verification)
+	})
+	mu.Lock()
+	assert.Empty(t, bodies, "no request may be sent when the capture cannot be safely rewritten")
+	mu.Unlock()
+}
+
+func TestCheckResetRateLimit_EvidenceNoEmail(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, resetEnumerates(&bodies, &mu))
+	cap := jsonReset(base+"/account/reset", "alice@shop.test", "csrf-TOKEN-9f3a")
+
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	require.Equal(t, "missing-rate-limit-reset", f.Class)
+	require.False(t, f.Unverified)
+
+	// The evidence must carry no email address at all: not the captured real one,
+	// not the generated nonexistent one, and not even its domain.
+	blob := f.Title + " " + f.Consequence + " " + f.Remediation + " " + f.Endpoint
+	for _, ev := range f.Evidence {
+		blob += " " + ev.Note + " " + ev.Request.URL + " " + ev.Request.Body + " " + ev.Response.Body
+	}
+	assert.NotContains(t, blob, "@shop.test", "evidence must carry no email on the captured domain")
+	assert.NotContains(t, blob, "zz-nonexistent-", "evidence must not leak the generated nonexistent local-part")
+	assertNoSecrets(t, f, "alice@shop.test", "csrf-TOKEN-9f3a")
+}
+
+// TestCheckResetRateLimit_EmptyBody2xx_Hole documents a known boundary: a reset
+// endpoint that returns an EMPTY 2xx (204) for a well-formed request is not caught
+// by the isSuccess guard (which requires a non-empty body), so with a distinct
+// malformed shape the guard passes and a Medium finding fires. This is a true
+// missing-rate-limit on such an endpoint, but it is also the widest the reset
+// check reaches into 2xx territory; captured here so the behaviour is explicit.
+func TestCheckResetRateLimit_EmptyBody2xx_Hole(t *testing.T) {
+	eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		email, ok, _ := resetEmail(r)
+		if !ok || email == "" {
+			writeJSON(w, http.StatusBadRequest, `{"error":"email is required"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent) // 204, empty body
+	})
+	cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok-xyz")
+
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "missing-rate-limit-reset", f.Class)
+	assert.False(t, f.Unverified, "204 body is not a success-shape, so the guard passes and the finding fires")
+}
+
+func TestDropIdentityField(t *testing.T) {
+	// JSON, identified by field name.
+	got := dropIdentityField(`{"email":"a@b.com","_csrf":"t"}`, "email", "a@b.com")
+	assert.NotContains(t, got, "a@b.com")
+	assert.Contains(t, got, "_csrf")
+
+	// JSON, identified by value when the field name is unknown/stale.
+	got = dropIdentityField(`{"login":"a@b.com","_csrf":"t"}`, "email", "a@b.com")
+	assert.NotContains(t, got, "a@b.com")
+	assert.Contains(t, got, "_csrf")
+
+	// Form-urlencoded, value carried as a%40b.com (ParseQuery decodes it).
+	got = dropIdentityField("email=a%40b.com&_csrf=t", "", "a@b.com")
+	assert.NotContains(t, got, "a%40b.com")
+	assert.Contains(t, got, "_csrf=t")
+
+	// Unidentifiable ⇒ empty body (reliably pre-processing-rejected).
+	assert.Equal(t, "", dropIdentityField(`{"foo":"bar"}`, "email", "a@b.com"))
+}
+
 func TestThrottleSignal(t *testing.T) {
 	ev429 := finding.Evidence{Response: finding.CapturedResponse{Status: 429}}
 	ok, _ := throttleSignal(ev429, time.Millisecond, time.Millisecond, 3.0)

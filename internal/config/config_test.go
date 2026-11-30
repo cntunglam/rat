@@ -14,6 +14,22 @@ func TestLoginSpec_YAML(t *testing.T) {
 	require.Equal(t, LoginSpec{URL: "https://x.test/login", Username: "u", Password: "p", UserField: "#u"}, e.BrowserLogin)
 }
 
+func TestPasswordResetFlow_YAML(t *testing.T) {
+	// A password_reset_flow block decodes its URL and field selectors.
+	var e Engagement
+	require.NoError(t, yaml.Unmarshal([]byte("password_reset_flow:\n  url: https://x.test/forgot\n  email_field: '#email'\n  submit_field: '#go'\n"), &e))
+	require.Equal(t, PasswordResetFlow{URL: "https://x.test/forgot", EmailField: "#email", SubmitField: "#go"}, e.PasswordResetFlow)
+}
+
+func TestPasswordResetFlow_OmittedIsZero(t *testing.T) {
+	// An omitted password_reset_flow block yields a zero-value spec (URL==""),
+	// which the reset rate-limit check reads as "no reset flow configured".
+	var e Engagement
+	require.NoError(t, yaml.Unmarshal([]byte("name: x\n"), &e))
+	require.Equal(t, PasswordResetFlow{}, e.PasswordResetFlow)
+	require.Empty(t, e.PasswordResetFlow.URL)
+}
+
 func TestLoginSpec_NeverPrintsCredentials(t *testing.T) {
 	e := Engagement{BrowserLogin: LoginSpec{URL: "https://x.test/login", Username: "alice-user", Password: "hunter2-pw"}}
 	for _, s := range []string{fmt.Sprintf("%v", e), fmt.Sprintf("%+v", e), fmt.Sprintf("%#v", e), fmt.Sprint(e.BrowserLogin)} {

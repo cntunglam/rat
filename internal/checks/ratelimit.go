@@ -37,6 +37,79 @@ func DefaultRateLimitOptions() RateLimitOptions {
 // credentials.
 var lockoutPhrases = []string{"too many", "rate limit", "locked", "try again later", "captcha"}
 
+// rateLimitKind parameterizes the shared rate-limit replay core by endpoint
+// variety: the plan/finding class plus every piece of report wording, so a login
+// replay and a password-reset replay produce endpoint-appropriate findings and
+// concerns from one code path. loginRateLimitKind reproduces the historical login
+// wording and the "missing-rate-limit" class byte-for-byte (the v1.1a login
+// output must never change); resetRateLimitKind carries password-reset wording and
+// the distinct "missing-rate-limit-reset" class.
+type rateLimitKind struct {
+	class string
+	// rateLimitConcern (an inconclusive outcome).
+	concernTitle       string
+	concernConsequence string
+	concernRemediation string
+	// rateLimitFinding (a proven Medium finding).
+	findingTitle       string
+	findingConsequence func(n int) string
+	findingRemediation string
+	// Per-situation reason/evidence strings woven through rateLimitReplay.
+	budgetReason    string                              // insufficient-budget concern reason
+	badProbeSendErr string                              // bad guard probe could not be sent (prefix before " (reason)")
+	badProbeSuccess string                              // bad guard probe unexpectedly succeeded
+	guardIndistinct string                              // bad vs malformed shapes equivalent: guard could not prove it reached the check
+	replaySuccess   string                              // a replayed attempt unexpectedly succeeded
+	evidenceNote    func(attempt, n, status int) string // per-attempt proof note
+}
+
+// loginRateLimitKind reproduces the v1.1a login wording and class EXACTLY; every
+// string here must stay byte-identical so the login check's report output never
+// changes.
+var loginRateLimitKind = rateLimitKind{
+	class:              "missing-rate-limit",
+	concernTitle:       "Login rate-limiting could not be verified",
+	concernConsequence: "Whether the login endpoint throttles repeated failed authentication attempts could not be proven, so a brute-force / credential-stuffing exposure cannot be ruled out.",
+	concernRemediation: "Manually confirm that repeated failed logins are rate-limited per account and per source IP (e.g. backoff, temporary lockout, or CAPTCHA), returning a throttling response such as 429 once a small threshold is exceeded.",
+	findingTitle:       "Missing rate-limiting on the login endpoint",
+	findingConsequence: func(n int) string {
+		return fmt.Sprintf("The login endpoint accepted %d consecutive failed authentication attempts with no throttling, lockout, or slowdown, so an attacker can brute-force passwords or stuff leaked credentials at full speed.", n)
+	},
+	findingRemediation: "Rate-limit failed login attempts per account and per source IP (e.g. exponential backoff, a temporary lockout, or a CAPTCHA after a few failures) and return a throttling response (429 with Retry-After) once the threshold is exceeded.",
+	budgetReason:       "insufficient request budget to run the login rate-limit replay without exhausting the engagement budget",
+	badProbeSendErr:    "the bad-credentials guard probe could not be sent",
+	badProbeSuccess:    "the bad-credentials guard probe unexpectedly succeeded, so failed-login rate-limiting cannot be assessed here",
+	guardIndistinct:    "the probe did not provably reach the auth check: the bad-credentials and malformed requests returned the same response shape",
+	replaySuccess:      "a replayed failed-login attempt unexpectedly succeeded, so the replay outcome is inconsistent and cannot prove missing rate-limiting",
+	evidenceNote: func(attempt, n, status int) string {
+		return fmt.Sprintf("attempt %d/%d: failed login rejected with no throttle signal (status %d)", attempt, n, status)
+	},
+}
+
+// resetRateLimitKind carries the password-reset wording (reset flooding /
+// account-enumeration amplification, NOT password brute-force) and the distinct
+// "missing-rate-limit-reset" class, so a reset finding never reads with login
+// language nor collides with the login class in the plan.
+var resetRateLimitKind = rateLimitKind{
+	class:              "missing-rate-limit-reset",
+	concernTitle:       "Password-reset rate-limiting could not be verified",
+	concernConsequence: "Whether the password-reset endpoint throttles repeated reset requests could not be proven, so a reset-flooding / account-enumeration-amplification exposure cannot be ruled out.",
+	concernRemediation: "Manually confirm that repeated password-reset requests are rate-limited per account and per source IP (e.g. backoff, temporary lockout, or CAPTCHA), returning a throttling response such as 429 once a small threshold is exceeded.",
+	findingTitle:       "Missing rate-limiting on the password-reset endpoint",
+	findingConsequence: func(n int) string {
+		return fmt.Sprintf("The password-reset endpoint accepted %d consecutive reset requests with no throttling, lockout, or slowdown, so an attacker can flood password-reset emails and amplify account enumeration at full speed.", n)
+	},
+	findingRemediation: "Rate-limit password-reset requests per account and per source IP (e.g. exponential backoff, a temporary lockout, or a CAPTCHA after a few requests) and return a throttling response (429 with Retry-After) once the threshold is exceeded.",
+	budgetReason:       "insufficient request budget to run the password-reset rate-limit replay without exhausting the engagement budget",
+	badProbeSendErr:    "the bad-email guard probe could not be sent",
+	badProbeSuccess:    "the bad-email guard probe unexpectedly succeeded, so password-reset rate-limiting cannot be assessed here",
+	guardIndistinct:    "the probe did not provably reach the account lookup: the bad-email and malformed requests returned the same response shape",
+	replaySuccess:      "a replayed password-reset request unexpectedly succeeded, so the replay outcome is inconsistent and cannot prove missing rate-limiting",
+	evidenceNote: func(attempt, n, status int) string {
+		return fmt.Sprintf("attempt %d/%d: password-reset request rejected with no throttle signal (status %d)", attempt, n, status)
+	},
+}
+
 // CheckRateLimit probes whether a login endpoint enforces rate-limiting on
 // failed authentication, by replaying the captured login request N times with a
 // deliberately NON-EXISTENT (same-shape) username so no real account is touched
@@ -59,17 +132,11 @@ var lockoutPhrases = []string{"too many", "rate limit", "locked", "try again lat
 func CheckRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserrecon.LoginRequest, opts RateLimitOptions) (finding.Finding, error) {
 	red := llm.RedactURL(cap.URL)
 
-	// 1. Budget pre-reserve: guard (2) + N attempts must fit, or we must not
-	//    start a replay burst we cannot finish.
-	if eng.RequestsRemaining() < opts.N+2 {
-		return rateLimitConcern(red, "insufficient request budget to run the login rate-limit replay without exhausting the engagement budget"), nil
-	}
-
-	// 2. Build the same-shape nonexistent-user bodies. Without the submitted
-	//    username value we cannot rewrite the body robustly, so we degrade.
+	// Build the same-shape nonexistent-user bodies. Without the submitted
+	// username value we cannot rewrite the body robustly, so we degrade.
 	realUser := cap.SubmittedUser
 	if realUser == "" || !bodyContainsUser(cap.Body, realUser) {
-		return rateLimitConcern(red, "the submitted username is unknown or not present in the captured login body, so a safe non-destructive replay cannot be built"), nil
+		return rateLimitConcern(loginRateLimitKind, red, "the submitted username is unknown or not present in the captured login body, so a safe non-destructive replay cannot be built"), nil
 	}
 	newUser := nonexistentUsername(realUser)
 	badBody := rewriteBody(cap.Body, realUser, newUser)
@@ -84,39 +151,112 @@ func CheckRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserreco
 		method = "POST"
 	}
 
-	// 3. Reach-the-auth-check guard. A bad-credentials probe (well-formed,
+	return rateLimitReplay(ctx, eng, method, cap.URL, headers, badBody, malformedBody, loginRateLimitKind, opts)
+}
+
+// CheckResetRateLimit probes whether a password-reset endpoint enforces
+// rate-limiting, by replaying the captured reset request N times. It is the reset
+// sibling of CheckRateLimit, delegating to the same rateLimitReplay core but
+// passing resetRateLimitKind — the distinct "missing-rate-limit-reset" class and
+// password-reset-specific wording — so a reset finding never collides with the
+// login class in the plan nor reads with login language.
+//
+// It is FULLY non-destructive: the replayed ("bad") body carries a NON-EXISTENT
+// email (nonexistentUsername preserves the captured address's domain), so no real
+// account is touched and no reset email is sent to any real user. The malformed
+// guard probe drops the email-bearing field entirely, so it too carries no real
+// address. The captured Body (the real submitted email) is used only to build the
+// replay bodies locally; it is never logged nor placed in a finding or error.
+//
+// It is deliberately conservative — like CheckRateLimit it NEVER raises a false
+// finding. In particular, anti-enumeration reset endpoints that return an
+// identical generic 2xx ("if that account exists, a link was sent") for existent
+// and nonexistent emails make the bad probe look like a success (or make the
+// bad-vs-malformed probes look equivalent), so the shared core degrades to a
+// concern rather than claiming a finding. A reset endpoint that returns a 2xx body
+// for a well-formed request can therefore only ever yield a concern here.
+func CheckResetRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserrecon.LoginRequest, opts RateLimitOptions) (finding.Finding, error) {
+	red := llm.RedactURL(cap.URL)
+
+	// Without the submitted email value we cannot rewrite the body robustly, so
+	// we degrade — mirrors CheckRateLimit.
+	realUser := cap.SubmittedUser
+	if realUser == "" || !bodyContainsUser(cap.Body, realUser) {
+		return rateLimitConcern(resetRateLimitKind, red, "the submitted email is unknown or not present in the captured password-reset body, so a safe non-destructive replay cannot be built"), nil
+	}
+	newUser := nonexistentUsername(realUser)
+	badBody := rewriteBody(cap.Body, realUser, newUser)
+	// Drop the email field from the already-rewritten badBody (not the captured
+	// body): if the real address also sits in a second field, this guarantees the
+	// malformed probe carries no real email either, and it mirrors
+	// dropPasswordField(badBody) in CheckRateLimit.
+	malformedBody := dropIdentityField(badBody, cap.UserField, newUser)
+
+	headers := replayHeaders(cap.Headers)
+	if cap.ContentType != "" && mapValueCI(headers, "Content-Type") == "" {
+		headers["Content-Type"] = cap.ContentType
+	}
+	method := cap.Method
+	if method == "" {
+		method = "POST"
+	}
+
+	return rateLimitReplay(ctx, eng, method, cap.URL, headers, badBody, malformedBody, resetRateLimitKind, opts)
+}
+
+// rateLimitReplay is the endpoint-agnostic rate-limit replay core: given a method,
+// URL, headers, and the two guard bodies (a well-formed bad-credentials body and a
+// malformed body), it reserves budget, runs the reach-the-auth-check guard, and
+// replays badBody N times watching for a throttle signal. It returns a zero
+// Finding{} on the first throttle signal (a brake is present), an Unverified
+// rateLimitConcern on any ambiguity (insufficient budget, a blocked/budget/
+// transport error, a guard that cannot prove the probe reaches the auth check, or
+// an unexpected success), or a Medium rateLimitFinding only when all N attempts
+// complete cleanly and the guard passed. It is deliberately conservative — it
+// NEVER raises a false finding. It computes the redacted URL internally and sends
+// requests to rawURL; rawURL is never logged nor placed in a finding or error.
+func rateLimitReplay(ctx context.Context, eng *httpengine.Engine, method, rawURL string, headers map[string]string, badBody, malformedBody string, kind rateLimitKind, opts RateLimitOptions) (finding.Finding, error) {
+	red := llm.RedactURL(rawURL)
+
+	// 1. Budget pre-reserve: guard (2) + N attempts must fit, or we must not
+	//    start a replay burst we cannot finish.
+	if eng.RequestsRemaining() < opts.N+2 {
+		return rateLimitConcern(kind, red, kind.budgetReason), nil
+	}
+
+	// 2. Reach-the-auth-check guard. A bad-credentials probe (well-formed,
 	//    nonexistent user) and a malformed probe (same body, password field
 	//    dropped) must produce DIFFERENT response shapes — proof the server
 	//    distinguishes wrong-password from malformed, i.e. the probe reaches the
 	//    auth check. If it cannot (stale CSRF bounce, WAF, generic validation
 	//    wall), we fail safe to a concern.
-	bad, err := replayLogin(ctx, eng, method, cap.URL, headers, badBody)
+	bad, err := replayLogin(ctx, eng, method, rawURL, headers, badBody)
 	if err != nil {
-		return rateLimitConcern(red, "the bad-credentials guard probe could not be sent ("+concernReason(err)+")"), nil
+		return rateLimitConcern(kind, red, kind.badProbeSendErr+" ("+concernReason(err)+")"), nil
 	}
 	if isSuccess(bad) {
-		return rateLimitConcern(red, "the bad-credentials guard probe unexpectedly succeeded, so failed-login rate-limiting cannot be assessed here"), nil
+		return rateLimitConcern(kind, red, kind.badProbeSuccess), nil
 	}
-	mal, err := replayLogin(ctx, eng, method, cap.URL, headers, malformedBody)
+	mal, err := replayLogin(ctx, eng, method, rawURL, headers, malformedBody)
 	if err != nil {
-		return rateLimitConcern(red, "the malformed guard probe could not be sent ("+concernReason(err)+")"), nil
+		return rateLimitConcern(kind, red, "the malformed guard probe could not be sent ("+concernReason(err)+")"), nil
 	}
 	if bodyShapeEquivalent(bad.Response, mal.Response) {
-		return rateLimitConcern(red, "the probe did not provably reach the auth check: the bad-credentials and malformed requests returned the same response shape"), nil
+		return rateLimitConcern(kind, red, kind.guardIndistinct), nil
 	}
 
-	// 4. Replay N failed logins, watching for the first throttle signal.
+	// 3. Replay N failed logins, watching for the first throttle signal.
 	var baseline time.Duration
 	proof := make([]finding.Evidence, 0, opts.N)
 	for i := 0; i < opts.N; i++ {
 		start := time.Now()
-		ev, err := replayLogin(ctx, eng, method, cap.URL, headers, badBody)
+		ev, err := replayLogin(ctx, eng, method, rawURL, headers, badBody)
 		elapsed := time.Since(start)
 		if err != nil {
-			return rateLimitConcern(red, "the replay was aborted before completing all attempts ("+concernReason(err)+"), so the absence of rate-limiting is unproven"), nil
+			return rateLimitConcern(kind, red, "the replay was aborted before completing all attempts ("+concernReason(err)+"), so the absence of rate-limiting is unproven"), nil
 		}
 		if isSuccess(ev) {
-			return rateLimitConcern(red, "a replayed failed-login attempt unexpectedly succeeded, so the replay outcome is inconsistent and cannot prove missing rate-limiting"), nil
+			return rateLimitConcern(kind, red, kind.replaySuccess), nil
 		}
 		if i == 0 {
 			baseline = elapsed
@@ -125,11 +265,11 @@ func CheckRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserreco
 			_ = why
 			return finding.Finding{}, nil // a brake is present; stop early, no finding
 		}
-		proof = append(proof, rateLimitEvidence(fmt.Sprintf("attempt %d/%d: failed login rejected with no throttle signal (status %d)", i+1, opts.N, ev.Response.Status), method, red, elapsed, ev))
+		proof = append(proof, rateLimitEvidence(kind.evidenceNote(i+1, opts.N, ev.Response.Status), method, red, elapsed, ev))
 	}
 
-	// 5. N clean attempts, guard passed: the login endpoint has no brake.
-	return rateLimitFinding(red, opts.N, proof), nil
+	// 4. N clean attempts, guard passed: the endpoint has no brake.
+	return rateLimitFinding(kind, red, opts.N, proof), nil
 }
 
 // replayLogin sends one login replay. Like jwtforgery's probe, an authentication
@@ -253,6 +393,75 @@ func isPasswordField(name string) bool {
 	return strings.Contains(n, "pass") || strings.Contains(n, "pwd")
 }
 
+// dropIdentityField builds the malformed guard probe for a password-reset request
+// (which has no password field) by removing the field that carries the email
+// address, yielding a request that parses but fails input validation BEFORE any
+// account lookup. The field is identified by fieldName when non-empty (an
+// case-insensitive exact match on the captured UserField); otherwise it is the
+// field whose value equals value. It handles a flat JSON object and a
+// form-urlencoded body; when the field cannot be identified it falls back to an
+// empty body (a reliably pre-processing-rejected reset request). dropPasswordField
+// is left untouched for the login check.
+func dropIdentityField(body, fieldName, value string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(body), &m) == nil {
+		if k, ok := identityKeyJSON(m, fieldName, value); ok {
+			delete(m, k)
+			if b, err := json.Marshal(m); err == nil {
+				return string(b)
+			}
+		}
+		return ""
+	}
+	if vals, err := url.ParseQuery(body); err == nil && len(vals) > 0 {
+		if k, ok := identityKeyForm(vals, fieldName, value); ok {
+			vals.Del(k)
+			return vals.Encode()
+		}
+	}
+	return ""
+}
+
+// identityKeyJSON picks the email-bearing key of a decoded JSON object: first a
+// key matching fieldName (case-insensitive), else a key whose string value equals
+// value. The two deterministic passes avoid any dependence on map iteration order.
+func identityKeyJSON(m map[string]any, fieldName, value string) (string, bool) {
+	if fieldName != "" {
+		for k := range m {
+			if strings.EqualFold(k, fieldName) {
+				return k, true
+			}
+		}
+	}
+	for k, v := range m {
+		if s, ok := v.(string); ok && s == value {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+// identityKeyForm is identityKeyJSON for a form-urlencoded body. url.ParseQuery
+// has already percent-decoded the values, so the value comparison matches the raw
+// email even when the wire form carried it as a%40b.com.
+func identityKeyForm(vals url.Values, fieldName, value string) (string, bool) {
+	if fieldName != "" {
+		for k := range vals {
+			if strings.EqualFold(k, fieldName) {
+				return k, true
+			}
+		}
+	}
+	for k, vs := range vals {
+		for _, v := range vs {
+			if v == value {
+				return k, true
+			}
+		}
+	}
+	return "", false
+}
+
 // replayHeaders returns a new header map safe to replay: it keeps the full
 // captured set (including the pre-auth Cookie, any CSRF token, and Content-Type —
 // dropping the cookie would make the check dead on cookie-CSRF stacks) and strips
@@ -308,30 +517,32 @@ func throttleSignal(ev finding.Evidence, elapsed, baseline time.Duration, factor
 // rateLimitConcern builds an Unverified concern: an inconclusive outcome that must
 // never be reported as a proven weakness. The reason is a static, non-leaking
 // string joined to the already-redacted URL.
-func rateLimitConcern(redactedURL, reason string) finding.Finding {
+func rateLimitConcern(kind rateLimitKind, redactedURL, reason string) finding.Finding {
 	return finding.Finding{
-		Title:        "Login rate-limiting could not be verified",
-		Class:        "missing-rate-limit",
+		Title:        kind.concernTitle,
+		Class:        kind.class,
 		Severity:     "medium",
 		Endpoint:     redactedURL,
 		Unverified:   true,
 		Verification: "concern",
-		Consequence:  "Whether the login endpoint throttles repeated failed authentication attempts could not be proven, so a brute-force / credential-stuffing exposure cannot be ruled out.",
-		Remediation:  "Manually confirm that repeated failed logins are rate-limited per account and per source IP (e.g. backoff, temporary lockout, or CAPTCHA), returning a throttling response such as 429 once a small threshold is exceeded.",
+		Consequence:  kind.concernConsequence,
+		Remediation:  kind.concernRemediation,
 		Evidence:     []finding.Evidence{{Note: reason + " at " + redactedURL}},
 	}
 }
 
-// rateLimitFinding builds the proven Medium finding: N failed logins completed
-// with no throttle signal and the reach-the-auth-check guard passed.
-func rateLimitFinding(redactedURL string, n int, proof []finding.Evidence) finding.Finding {
+// rateLimitFinding builds the proven Medium finding: N attempts completed with no
+// throttle signal and the reach-the-auth-check guard passed. Its class and wording
+// come from kind, so the login and reset variants carry distinct, endpoint-correct
+// text and classes.
+func rateLimitFinding(kind rateLimitKind, redactedURL string, n int, proof []finding.Evidence) finding.Finding {
 	return finding.Finding{
-		Title:       "Missing rate-limiting on the login endpoint",
-		Class:       "missing-rate-limit",
+		Title:       kind.findingTitle,
+		Class:       kind.class,
 		Severity:    "medium",
 		Endpoint:    redactedURL,
-		Consequence: fmt.Sprintf("The login endpoint accepted %d consecutive failed authentication attempts with no throttling, lockout, or slowdown, so an attacker can brute-force passwords or stuff leaked credentials at full speed.", n),
-		Remediation: "Rate-limit failed login attempts per account and per source IP (e.g. exponential backoff, a temporary lockout, or a CAPTCHA after a few failures) and return a throttling response (429 with Retry-After) once the threshold is exceeded.",
+		Consequence: kind.findingConsequence(n),
+		Remediation: kind.findingRemediation,
 		Evidence:    proof,
 	}
 }

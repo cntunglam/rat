@@ -100,6 +100,56 @@ func TestMissingRateLimit_SwitchGatedNotAutoApprovable(t *testing.T) {
 	}
 }
 
+// Task 2 (A07 v1.1b): the password-reset rate-limit synonyms canonicalise to the
+// DISTINCT "missing-rate-limit-reset" class — never to the login class — so the
+// switch gate, CanonTarget-based dedup and the recorded class all agree and never
+// collide with the login rate-limit class.
+func TestCanonClass_ResetRateLimitAliases(t *testing.T) {
+	for _, s := range []string{"missing-rate-limit-reset", "reset-rate-limit", "missing-reset-rate-limit", "password-reset-rate-limit", "Missing_Reset_Rate_Limit", " PASSWORD-RESET-RATE-LIMIT "} {
+		assert.Equal(t, "missing-rate-limit-reset", CanonClass(s), s)
+	}
+	// The reset class is a strict sibling of the login class, never equal to it.
+	assert.NotEqual(t, CanonClass("missing-rate-limit"), CanonClass("missing-rate-limit-reset"))
+}
+
+// missing-rate-limit-reset is switch-gated and NOT auto-approvable, exactly like
+// missing-rate-limit: it runs only on an explicitly approved item with the switch
+// on, never via the `approve --all-safe` sweep.
+func TestMissingRateLimitReset_SwitchGatedNotAutoApprovable(t *testing.T) {
+	it := Item{Class: "missing-rate-limit-reset", Status: StatusProposed}
+	if AutoApprovable(it) {
+		t.Fatal("switch-gated reset class must not be auto-approvable")
+	}
+	if !IsSwitchGated("missing-rate-limit-reset") {
+		t.Fatal("expected the reset class to be switch-gated")
+	}
+	// A synonym spelling is excluded just the same (CanonClass-normalised).
+	assert.False(t, AutoApprovable(Item{Class: "reset-rate-limit", Status: StatusProposed}))
+}
+
+// CanonTarget strips a hash-routed SPA's fragment, so the login (/#/login) and
+// reset (/#/forgot-password) pages canonicalise to the SAME target. The distinct
+// class is what keeps the two rate-limit items apart: Matches must be false in
+// BOTH directions, so an approved login item never arms the reset gate (and vice
+// versa) even though their canonical targets are identical.
+func TestMatches_LoginAndResetRateLimitDoNotCollide(t *testing.T) {
+	const loginURL = "http://localhost:3000/#/login"
+	const resetURL = "http://localhost:3000/#/forgot-password"
+	assert.Equal(t, CanonTarget(loginURL), CanonTarget(resetURL), "precondition: the two SPA routes canonicalise identically")
+
+	loginItem := Item{Class: "missing-rate-limit", Target: loginURL, Status: StatusApproved}
+	resetItem := Item{Class: "missing-rate-limit-reset", Target: resetURL, Status: StatusApproved}
+
+	// An approved login item does NOT satisfy the reset gate's request, nor vice versa.
+	assert.False(t, Matches(loginItem, "missing-rate-limit-reset", resetURL, "", ""),
+		"an approved login item must not arm the reset gate")
+	assert.False(t, Matches(resetItem, "missing-rate-limit", loginURL, "", ""),
+		"an approved reset item must not arm the login gate")
+	// Each still matches its own gate request.
+	assert.True(t, Matches(loginItem, "missing-rate-limit", loginURL, "", ""))
+	assert.True(t, Matches(resetItem, "missing-rate-limit-reset", resetURL, "", ""))
+}
+
 // The two session-lifecycle classes are non-mutating (GET-replay checks) and
 // NOT switch-gated, so they classify non-mutating and ride the `approve
 // --all-safe` sweep (AutoApprovable true) exactly like any other read class.
