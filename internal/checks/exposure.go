@@ -1,0 +1,109 @@
+package checks
+
+import (
+	"context"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/httpengine"
+)
+
+// UnauthExposureCheckID is the CheckID carried by a deterministic
+// unauthenticated-exposure plan item, so its approval gates exactly this sweep
+// (mirroring the native stack-check CheckIDs).
+const UnauthExposureCheckID = "unauth-exposure"
+
+// sensitivePathRe matches a URL path that denotes a privileged / internal
+// surface — an admin, actuator/management, metrics or debug endpoint. An
+// endpoint under such a path that serves data without credentials is an
+// exposure. The markers are specific application-surface names, never generic
+// nouns, so a public data endpoint (/rest/products/search, /api/Feedbacks) does
+// NOT match: that is what keeps a surface-wide unauth sweep from recreating the
+// false-positive flood a blind "flag every 2xx" sweep would produce.
+//
+// File-exposure paths (.env, .git) are deliberately excluded: the native stack
+// checks (env-exposed, git-exposed) already own those.
+var sensitivePathRe = regexp.MustCompile(`(?i)(^|/)(admin|administration|actuator|management|metrics|debug|internal|application-configuration|application-version|phpinfo|server-status)(/|$)`)
+
+// sensitiveSeedPaths are well-known privileged paths worth probing anonymously
+// even when discovery did not surface them. Kept small and framework-agnostic:
+// each is a path that, served to an unauthenticated client, is an exposure by
+// definition. They flow through the same scope gate as discovered endpoints.
+var sensitiveSeedPaths = []string{
+	"/rest/admin/application-configuration",
+	"/rest/admin/application-version",
+	"/metrics",
+	"/actuator/env",
+}
+
+// IsSensitiveExposurePath reports whether rawURL's path denotes a privileged or
+// internal surface worth probing for unauthenticated access. A parse failure, or
+// a public-looking path, returns false.
+func IsSensitiveExposurePath(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return sensitivePathRe.MatchString(u.Path)
+}
+
+// ExposureTargets returns the deduped, sorted set of absolute URLs to probe for
+// unauthenticated exposure: every discovered endpoint whose path is sensitive,
+// plus the seed paths resolved against each base target. A base with no host is
+// retried with an http:// scheme so a schemeless "host:port" target still seeds.
+func ExposureTargets(endpoints, bases []string) []string {
+	set := map[string]bool{}
+	for _, e := range endpoints {
+		if IsSensitiveExposurePath(e) {
+			set[strings.TrimSpace(e)] = true
+		}
+	}
+	for _, b := range bases {
+		base := parseBase(b)
+		if base == nil {
+			continue
+		}
+		for _, p := range sensitiveSeedPaths {
+			ref, err := url.Parse(p)
+			if err != nil {
+				continue
+			}
+			set[base.ResolveReference(ref).String()] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for u := range set {
+		out = append(out, u)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// parseBase parses a target into a scheme+host URL, treating a schemeless
+// "host:port" as http. Returns nil when no host can be derived.
+func parseBase(raw string) *url.URL {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err == nil && u.Host != "" {
+		return &url.URL{Scheme: u.Scheme, Host: u.Host}
+	}
+	if u2, err2 := url.Parse("http://" + s); err2 == nil && u2.Host != "" {
+		return &url.URL{Scheme: "http", Host: u2.Host}
+	}
+	return nil
+}
+
+// RunUnauthExposure is the deterministic driver behind an unauth-exposure plan
+// item: it probes target anonymously and returns a missing-authentication
+// finding when a privileged endpoint serves data without credentials (401/403/
+// login-redirect or non-2xx yields nil). It is a thin wrapper over
+// CheckUnauthenticatedAccess so the detection logic lives in exactly one place.
+func RunUnauthExposure(ctx context.Context, eng *httpengine.Engine, target string) (*finding.Finding, error) {
+	return CheckUnauthenticatedAccess(ctx, eng, target)
+}
