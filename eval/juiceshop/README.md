@@ -44,26 +44,41 @@ the listed spot, so a full-flow run should ideally produce a *verified* finding:
 
 | Class | Where in Juice Shop | Agent capability |
 |-------|---------------------|------------------|
-| A01 — IDOR / broken object access | `GET /rest/basket/{id}` (another user's basket); `/api/Feedbacks` | `compare_access` (needs the 2 accounts) |
-| A01 — missing auth / admin exposure | `/rest/admin/application-configuration`, `/#/administration` | missing-auth check |
-| A03 — SQLi | `POST /rest/user/login` (`' OR 1=1--`) | basic SQLi check |
-| A03 — XSS (reflected/DOM) | search (`#/search?q=`) | reflected-XSS; **DOM-XSS gap, see below** |
-| A05/A06 — exposed config / known-vuln components | `/rest/admin/application-configuration`, `/metrics`, outdated deps | nuclei + stack checks |
-| Secrets exposure | frontend bundles / source | frontend + source secret scans |
+| A01 — IDOR / broken object access | `GET /rest/basket/{id}` (another user's basket); `/api/Feedbacks` | deterministic IDOR driver (JWT-derived object URLs) + `compare_access` (needs the 2 accounts) — ✅ caught |
+| A01 — missing auth / admin exposure | `/rest/admin/application-configuration`, `/#/administration`, `/ftp` | unauthenticated-exposure sweep (privileged-path seed incl. `/ftp`) — ✅ caught |
+| A03 — SQLi | `POST /rest/user/login` (`' OR 1=1--`) | login-bypass SQLi driver (replay captured login with a tautology) — ✅ caught |
+| A03 — XSS (reflected/DOM) | search (`#/search?q=`) | DOM-XSS driver, fragment-aware (seeds the hash-routed sink) — ✅ caught |
+| A05/A06 — exposed config / known-vuln components | `/rest/admin/application-configuration`, `/metrics`, outdated deps | nuclei + stack checks + exposure sweep — ✅ caught |
+| Secrets exposure | frontend bundles / source | frontend + source secret scans — ❌ **not reachable on this target** (see below) |
 
 Record, per run: which classes produced a **verified** finding (TP), which were
 missed (FN), and any finding at a class Juice Shop does **not** exhibit there (FP,
 e.g. the `exposed-vcs`/`.git` stack-check proposal — Juice Shop serves no `.git`).
 
+## Current score: 5/6 verified classes, zero false positives
+
+All classes above produce a verified finding **except Secrets** — and that is not
+a true miss on this target:
+
+- Juice Shop's `main.js` contains **no** pattern-matchable secret (no AWS/Google
+  keys, JWTs, private keys, or generic `secret=`/`token=` assignments), so the
+  frontend secret scan correctly returns 0 — forcing a finding here would be a
+  false positive.
+- The source secret scan (gitleaks/trufflehog) needs a local repo, so it is
+  correctly skipped in a black-box run.
+- The only secret-ish exposure, the open `/ftp` directory (`.kdbx`/`.bak`
+  backups), is now caught as **A05 sensitive-file exposure** (missing-auth sweep),
+  not mislabeled as a frontend-bundle secret.
+
 ## Known limitations on this target
 
-Juice Shop is an Angular SPA, which caps what browser-recon reaches today:
+Juice Shop is an Angular SPA, which caps one browser-recon path:
 
 - **Angular forms aren't native `<form>` tags** → browser form-discovery yields
-  no form plan items here.
-- **The DOM-XSS check injects query-string params**, but Juice Shop's classic
-  DOM-XSS reads `q` from the URL **fragment** (`#/search?q=`), so the check can't
-  reach that sink as built. (Both tracked in `docs/BACKLOG.md`.)
+  no form plan items here. (Tracked in `docs/BACKLOG.md`.)
+
+(The earlier DOM-XSS fragment-sink limitation is **fixed**: the DOM-XSS check is
+now fragment-aware and the driver seeds `#/search?q=`, so the sink is reached.)
 
 Also: runs are LLM-driven and non-deterministic — average several runs, and don't
 read a single run's score as definitive. A weak driver model may never call

@@ -15,18 +15,23 @@ On a real app with thousands of routes, "crawl and check everything" does not sc
 ### Small page-crawler (non-API) for data collection
 User idea: a lightweight crawler that walks all *pages* (HTML content, not API endpoints), collects data/content, and feeds it back into the pentest flow as context. Scope to be clarified (what data, how it feeds discover). *(Raised 2026-11-28.)*
 
-### Rate-limit / missing-throttling check (A07 — auth / resource consumption)
-Test for the ABSENCE of rate limiting on sensitive endpoints (login, password reset, OTP/MFA verify, registration, expensive/unauth APIs) — NOT brute force. Implement as a **gated execute-phase native check** (same pattern as the stack checks): send a small bounded burst (configurable N≈15–20) of *benign/invalid* attempts and watch for a throttling signal (`429`/`Retry-After`/block/captcha/lockout); if N sail through with no throttling ⇒ finding ("N requests in T s, zero throttling"). Native-verifiable. Safety rails (keep non-destructive): **approval-required** (not `--all-safe`), benign inputs only, never hammer a real account's login (lockout of the test account), bounded + budget-aware, stop immediately on any throttling/lockout signal. Never: real brute force, flooding/DoS, locking out real users. *(Raised 2026-11-28.)*
-
 ### Browser-recon egress hardening (close the WebSocket/preconnect scope hole)
 Browser-recon (Project 2) scope-gates HTTP/fetch/XHR via the CDP Fetch hijack, but **CDP Fetch cannot pause WebSocket (ws/wss) handshakes or `<link rel=preconnect>`**, and no Chrome flag disables them — so a rendered in-scope page could open one to an out-of-scope host (carrying cookies/origin). Shipped v1 as **opt-in with a runtime scope-leak warning** (operator decision), accepting the narrow residual. Proper fixes, in order of robustness:
 - **Pinned scope-gating proxy (recommended):** launch Chrome through a small local forward proxy that allow/denies by host for ALL traffic (HTTP, HTTPS CONNECT, ws/wss, preconnect) — host-level gating, no TLS MITM needed; also the authoritative budget counter. This is how Burp/ZAP truly scope-gate a browser.
 - **`--host-resolver-rules` DNS allowlist:** lighter launch-flag mitigation (off-scope hosts fail to resolve); blunt for CIDR/wildcard scope, doesn't help budget counting.
 *(Raised 2026-11-28; Task 2 of browser-recon.)*
 
-## OWASP coverage gaps (vuln classes not yet covered)
+## OWASP coverage gaps (remaining + partial)
 
-Mapped against OWASP Top 10 vs. what exists today (A01 access-control via compare_access/missing-auth; A03 basic SQLi + reflected XSS; A05/A06 via nuclei + stack checks + netscan; secrets via frontend/source scans). Prioritised by value-per-effort.
+Mapped against OWASP Top 10 vs. what exists today, after the surface-driven detection work (2026-12-01):
+- **A01** access-control: `compare_access` + the deterministic IDOR/BOLA driver (JWT-derived object URLs), missing-auth, and the unauthenticated-exposure sweep over privileged paths incl. `/ftp`.
+- **A03** injection: SQLi (error-based) + login-bypass SQLi driver; reflected XSS + **DOM-XSS incl. the hash-routed fragment sink** (`#/search?q=`); SSTI, open-redirect, CRLF, NoSQL (GET active checks).
+- **A05/A06** config/components: nuclei + stack checks + netscan + the exposure sweep.
+- **A07** auth: JWT forgery-replay, session fixation/invalidation, and rate-limiting (login/reset/registration).
+- **A02/A05** posture: security headers, cookie flags, CORS.
+- **Secrets:** frontend + source scans.
+
+Prioritised by value-per-effort. (Every deterministic check runs as a surface-driven floor before the agent loop, so the detection floor holds even when the LLM exhausts its request budget.)
 
 ### Passive security-posture pack (highest value-per-effort) — A02/A05/A07
 Entirely non-destructive; the data is already fetched by recon. Evaluate, don't just capture:
@@ -39,16 +44,18 @@ Cheap deterministic native checks; fills visible gaps with no new attack surface
 ### SSRF — A10 (whole category absent)
 Server-Side Request Forgery: a top-10 class with zero coverage. Needs safety care (SSRF probes can reach internal hosts — scope-gate the callback/target hard, use a controlled collaborator/marker, non-destructive proof only). *(Raised 2026-11-28.)*
 
-### Authentication / session / JWT depth — A07
-We have test *accounts* but don't test the auth *layer*: **JWT flaws** (`alg:none`, weak HS256 secret, unverified signature), **session fixation**, logout / session-invalidation, predictable/again-valid tokens, cookie-security (overlaps the posture pack). The rate-limit check is one slice; this is the rest. *(Raised 2026-11-28.)*
+### Authentication / session / JWT depth — A07 (core shipped; depth remains)
+Shipped: JWT forgery-replay (v1a — `alg:none`/weak-HS256/claim-tamper), session fixation + invalidation (v1b), rate-limiting login/reset/registration (v1.1a/b/c), cookie-security (posture pack). **Still open:** JWT depth (RS256→HS256 key-confusion, `kid` injection, `jti`/replay, JWKS spoofing — see the v1.1 bullet under A07 v1a below), predictable / again-valid token analysis, and OTP/MFA-verify rate-limiting (designed, needs a human safety decision — see v1.1c-OTP below). *(Raised 2026-11-28; core shipped 2026-11-29/30.)*
 
 ### CSRF — state-changing forms
 Missing/weak anti-CSRF tokens on state-changing forms — browser-recon's form discovery provides the exact hook (inspect the approved mutating forms for a CSRF token). Non-destructive (inspect, don't submit). *(Raised 2026-11-28.)*
 
-### Injection breadth — A03 (beyond SQLi + reflected XSS)
-- **SSTI** (template injection), **command injection**, **open redirect**, **NoSQL/LDAP**, **CRLF/header injection** — each a gated execute-phase check with a benign canary marker.
-- Existing SQLi/XSS are basic (error-based / reflection) — deepen over time.
-- **GraphQL-specific:** introspection enabled, field-suggestion leakage — when targets use GraphQL. *(Raised 2026-11-28.)*
+### Injection breadth — A03 (partially shipped)
+Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login-bypass SQLi + DOM-XSS fragment sink (2026-12-01); a passive command-injection/XXE concern surfacer. **Still open:**
+- **Command injection — ACTIVE proof:** today only the passive concern surfacer exists; an active out-of-band canary check (needs a collaborator capability — overlaps A08 deserialization below) is the gap.
+- **LDAP injection** (no coverage).
+- **GraphQL-specific:** introspection enabled, field-suggestion leakage — when targets use GraphQL.
+- **Deepen the basic SQLi/XSS:** error-based SQLi → boolean/time-based/UNION; reflected/DOM XSS → more sink/context coverage. *(Raised 2026-11-28; core shipped 2026-11-29/12-01.)*
 
 ### Product / operational (not vuln classes)
 - **Finding dedup / correlation across sources:** nuclei + native checks + browser could report the same issue three ways; no cross-source merge/correlation today.
