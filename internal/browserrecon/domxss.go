@@ -126,12 +126,33 @@ func domXSSMarker() (string, error) {
 }
 
 // injectParam returns target with param set to payload, leaving every other
-// query parameter intact. The payload is URL-encoded by Values.Encode; the
-// browser decodes it before the page's own JS reaches the sink.
+// query parameter intact. The payload is URL-encoded; the browser decodes it
+// before the page's own JS reaches the sink.
+//
+// A hash-routed single-page app (Angular's #/search?q=, and SPAs like it) reads
+// the parameter from the URL FRAGMENT's query string, not the top-level query.
+// When the fragment carries a ?query and the top-level query does not already
+// hold param, the payload is injected into the FRAGMENT — otherwise it would land
+// in the server query and never reach the client-side sink. (This is the gap the
+// Juice Shop eval documented: the DOM-XSS check only injected query-string params
+// and so could not reach `#/search?q=`.)
 func injectParam(target, param, payload string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(target))
 	if err != nil {
 		return "", fmt.Errorf("browserrecon: dom-xss: invalid target %q: %w", target, err)
+	}
+	if base, rawFragQuery, ok := strings.Cut(u.Fragment, "?"); ok {
+		if _, inTop := u.Query()[param]; !inTop {
+			fq, _ := url.ParseQuery(rawFragQuery)
+			fq.Set(param, payload)
+			// Assemble the fragment ourselves so url.String() does not re-escape (and
+			// so double-encode) it, and emit %20 rather than + for spaces so a
+			// fragment parser that does not treat + as a space still decodes the
+			// payload intact.
+			enc := strings.ReplaceAll(fq.Encode(), "+", "%20")
+			u.Fragment = ""
+			return u.String() + "#" + base + "?" + enc, nil
+		}
 	}
 	q := u.Query()
 	q.Set(param, payload)

@@ -95,6 +95,39 @@ func TestProbeDOMXSS_Live(t *testing.T) {
 		}
 	})
 
+	// 1b. Hit via the URL FRAGMENT: a hash-routed SPA sink reads q from
+	// location.hash (#/search?q=...), the way Angular's DOM-XSS sink does. This is
+	// the path the Juice Shop eval documented as unreachable before the fragment-
+	// aware injectParam fix; it must now inject into the fragment and fire.
+	t.Run("hit_fragment_hashroute", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<!doctype html><html><body><div id=sink></div><script>
+var h=location.hash||'';var i=h.indexOf('?');
+var q=i<0?'':(new URLSearchParams(h.slice(i+1)).get('q')||'');
+document.getElementById('sink').innerHTML=q;
+</script></body></html>`)
+		}))
+		defer srv.Close()
+		b, err := NewRodBrowser(liveOptions(t, hostOf(t, srv.URL)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		// The driver's own seeded target shape: param q lives in the fragment query.
+		hit, ev, err := CheckDOMXSS(context.Background(), b, srv.URL+"/#/search?q=", "q")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hit {
+			t.Fatal("expected a DOM-XSS hit on a fragment-fed innerHTML sink")
+		}
+		if !strings.Contains(ev.Request.URL, "#") || !strings.Contains(ev.Request.URL, "q=") {
+			t.Fatalf("the PoC URL must inject into the fragment query: %q", ev.Request.URL)
+		}
+	})
+
 	// 2. No-hit, safe sink: textContent never executes; absence is not an error.
 	t.Run("no_hit_textContent", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
