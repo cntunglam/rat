@@ -275,7 +275,7 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	cookies, err := page.Cookies([]string{url})
 	if err == nil {
 		for _, c := range cookies {
-			out.sess.Cookies = append(out.sess.Cookies, &http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path})
+			out.sess.Cookies = append(out.sess.Cookies, &http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, SameSite: cdpSameSite(c.SameSite)})
 		}
 	}
 	// Snapshot the requests the interceptor allowed during this render.

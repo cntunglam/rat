@@ -327,7 +327,7 @@ func (p *livePage) capture() (sess Session, stillPassword, ok bool) {
 			seen[key] = true
 			sess.Cookies = append(sess.Cookies, &http.Cookie{
 				Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path,
-				Secure: c.Secure, HttpOnly: c.HTTPOnly,
+				Secure: c.Secure, HttpOnly: c.HTTPOnly, SameSite: cdpSameSite(c.SameSite),
 			})
 		}
 	}
