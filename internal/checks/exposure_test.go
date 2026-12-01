@@ -50,6 +50,7 @@ func TestExposureTargets(t *testing.T) {
 		"http://localhost:3000/rest/admin/application-configuration",
 		"http://localhost:3000/rest/admin/application-version", // from seed
 		"http://localhost:3000/metrics",
+		"http://localhost:3000/ftp", // from seed: open server file area
 	}
 	for _, m := range mustHave {
 		if !contains(got, m) {

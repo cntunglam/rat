@@ -37,6 +37,12 @@ var sensitiveSeedPaths = []string{
 	"/rest/admin/application-version",
 	"/metrics",
 	"/actuator/env",
+	// An open "/ftp" file area (a served directory of server-side files — backups,
+	// key stores, config dumps) is a sensitive exposure by definition: a public
+	// client should never be able to browse the server's file store. A path that
+	// 401/403s or does not exist yields no finding (CheckUnauthenticatedAccess only
+	// fires on 2xx-with-data), so seeding it is false-positive-safe.
+	"/ftp",
 }
 
 // IsSensitiveExposurePath reports whether rawURL's path denotes a privileged or
