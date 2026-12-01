@@ -120,12 +120,12 @@ type FormValues struct {
 	Fields         map[string]string
 }
 
-// FormReader is an optional extension (type-asserted, like DOMXSSProber) that
-// reads one form's CURRENT field values from the live DOM by document.forms
-// index. It is read-only: implementations MUST NOT submit, click or otherwise
+// FormReader is an optional Browser extension (type-asserted, like DOMXSSProber)
+// that renders pageURL and reads one form's CURRENT field values from the DOM by
+// document.forms index. It is read-only: implementations MUST NOT submit, click or otherwise
 // mutate the form or page.
 type FormReader interface {
-	ReadFormValues(ctx context.Context, index int) (FormValues, error)
+	ReadFormValues(ctx context.Context, pageURL string, index int) (FormValues, error)
 }
 
 // formValuesJS reads document.forms[i].elements as name -> value. It returns

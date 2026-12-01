@@ -523,25 +523,3 @@ func (p *livePage) SubmitFormByIndex(ctx context.Context, index int) error {
 	_ = pg.WaitLoad()
 	return nil
 }
-
-// ReadFormValues reads document.forms[index]'s current field values (hidden
-// inputs included) from the live page. READ-ONLY: it evaluates a pure DOM read
-// and never submits, clicks or navigates.
-func (p *livePage) ReadFormValues(ctx context.Context, index int) (FormValues, error) {
-	res, err := p.page.Context(ctx).Timeout(30*time.Second).Eval(formValuesJS, index)
-	if err != nil {
-		return FormValues{}, fmt.Errorf("read form %d: %w", index, err)
-	}
-	if res.Value.Nil() {
-		return FormValues{}, fmt.Errorf("form %d not found", index)
-	}
-	out := FormValues{
-		Action: res.Value.Get("action").Str(),
-		Method: res.Value.Get("method").Str(),
-		Fields: map[string]string{},
-	}
-	for k, v := range res.Value.Get("fields").Map() {
-		out.Fields[k] = v.Str()
-	}
-	return out, nil
-}

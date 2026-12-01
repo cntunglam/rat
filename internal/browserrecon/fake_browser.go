@@ -79,7 +79,7 @@ type FakeBrowser struct {
 
 // ReadFormValues makes FakeBrowser a FormReader, returning the scripted values
 // for index. It takes no action.
-func (f *FakeBrowser) ReadFormValues(_ context.Context, index int) (FormValues, error) {
+func (f *FakeBrowser) ReadFormValues(_ context.Context, _ string, index int) (FormValues, error) {
 	fv, ok := f.FormValuesByIndex[index]
 	if !ok {
 		return FormValues{}, fmt.Errorf("fake browser: form %d not found", index)

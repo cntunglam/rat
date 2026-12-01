@@ -349,3 +349,54 @@ func (r *rodBrowser) ProbeDOMXSS(ctx context.Context, injectedURL, param, marker
 	}
 	return obs, nil
 }
+
+// ReadFormValues renders pageURL in a gated page and reads
+// document.forms[index]'s current field values (hidden inputs included). It is
+// READ-ONLY: it navigates and evaluates a pure DOM read, and never submits,
+// clicks or requestSubmits. Scope-checked and serialized like ProbeDOMXSS.
+func (r *rodBrowser) ReadFormValues(ctx context.Context, pageURL string, index int) (FormValues, error) {
+	if d := r.pol.CheckScope(pageURL); !d.Allowed {
+		r.abortedScope.Add(1)
+		return FormValues{}, fmt.Errorf("browserrecon: read form: refusing out-of-scope target (%s)", d.Reason)
+	}
+	r.renderMu.Lock()
+	defer r.renderMu.Unlock()
+
+	var reqs []Request
+	r.mu.Lock()
+	r.collector = &reqs
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.collector = nil
+		r.mu.Unlock()
+	}()
+
+	page, err := r.newGatedPage(ctx)
+	if err != nil {
+		return FormValues{}, err
+	}
+	defer page.Close()
+	if err := page.Navigate(pageURL); err != nil {
+		return FormValues{}, err
+	}
+	if err := page.WaitLoad(); err != nil {
+		return FormValues{}, err
+	}
+	res, err := page.Context(ctx).Eval(formValuesJS, index)
+	if err != nil {
+		return FormValues{}, fmt.Errorf("read form %d: %w", index, err)
+	}
+	if res.Value.Nil() {
+		return FormValues{}, fmt.Errorf("form %d not found", index)
+	}
+	out := FormValues{
+		Action: res.Value.Get("action").Str(),
+		Method: res.Value.Get("method").Str(),
+		Fields: map[string]string{},
+	}
+	for k, v := range res.Value.Get("fields").Map() {
+		out.Fields[k] = v.Str()
+	}
+	return out, nil
+}

@@ -79,14 +79,14 @@ func TestReadFormValues_Fake(t *testing.T) {
 		0: {Action: "/save", Method: "post", Fields: map[string]string{"_csrf": "abc", "email": "a@b.test"}},
 	}}
 	var fr FormReader = fb
-	got, err := fr.ReadFormValues(context.Background(), 0)
+	got, err := fr.ReadFormValues(context.Background(), "https://x.test/p", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Action != "/save" || got.Method != "post" || got.Fields["_csrf"] != "abc" || got.Fields["email"] != "a@b.test" {
 		t.Fatalf("got %+v", got)
 	}
-	if _, err := fr.ReadFormValues(context.Background(), 1); err == nil {
+	if _, err := fr.ReadFormValues(context.Background(), "https://x.test/p", 1); err == nil {
 		t.Fatal("unscripted index should error")
 	}
 }

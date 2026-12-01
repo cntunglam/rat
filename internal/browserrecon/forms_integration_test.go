@@ -103,20 +103,11 @@ func TestReadFormValues_Live(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rb.Close()
-	lr, ok := rb.(LiveRenderer)
+	fr, ok := rb.(FormReader)
 	if !ok {
-		t.Fatal("rod browser is not a LiveRenderer")
+		t.Fatal("rod browser is not a FormReader")
 	}
-	live, err := lr.RenderLive(context.Background(), srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer live.Close()
-	fr, ok := live.(FormReader)
-	if !ok {
-		t.Fatal("live page is not a FormReader")
-	}
-	fv, err := fr.ReadFormValues(context.Background(), 0)
+	fv, err := fr.ReadFormValues(context.Background(), srv.URL, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
