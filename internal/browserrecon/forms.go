@@ -112,3 +112,35 @@ func DriveForms(ctx context.Context, page Page, pageURL string) ([]plan.Item, er
 	}
 	return items, nil
 }
+
+// FormValues is a form's current field values as the DOM holds them (hidden
+// inputs, such as a CSRF token, included), plus its raw action and method.
+type FormValues struct {
+	Action, Method string
+	Fields         map[string]string
+}
+
+// FormReader is an optional extension (type-asserted, like DOMXSSProber) that
+// reads one form's CURRENT field values from the live DOM by document.forms
+// index. It is read-only: implementations MUST NOT submit, click or otherwise
+// mutate the form or page.
+type FormReader interface {
+	ReadFormValues(ctx context.Context, index int) (FormValues, error)
+}
+
+// formValuesJS reads document.forms[i].elements as name -> value. It returns
+// null when the form does not exist. Unchecked checkboxes/radios and unnamed
+// or button-like elements are skipped (they would not be submitted).
+const formValuesJS = `(i) => {
+	const f = document.forms[i];
+	if (!f) return null;
+	const fields = {};
+	for (const e of Array.from(f.elements)) {
+		if (!e.name) continue;
+		const t = (e.type || '').toLowerCase();
+		if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image' || t === 'file') continue;
+		if ((t === 'checkbox' || t === 'radio') && !e.checked) continue;
+		fields[e.name] = e.value;
+	}
+	return {action: f.getAttribute('action') || '', method: f.getAttribute('method') || 'get', fields: fields};
+}`

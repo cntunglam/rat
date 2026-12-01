@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 // A GET and a POST form share action="/search". Discovery must submit only the
@@ -70,5 +71,65 @@ func TestRodBrowser_FormsDriveGetOnly(t *testing.T) {
 	}
 	if gets != 1 {
 		t.Fatalf("GET form submissions = %d, want 1", gets)
+	}
+}
+
+// ReadFormValues returns the hidden token and typed field and submits nothing.
+func TestReadFormValues_Live(t *testing.T) {
+	if !ChromeAvailable() {
+		t.Skip("no local Chrome")
+	}
+	var mu sync.Mutex
+	var extra int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/save" || r.Method == http.MethodPost {
+			mu.Lock()
+			extra++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`submitted`))
+			return
+		}
+		if r.URL.Path != "/" {
+			http.NotFound(w, r) // e.g. favicon: not a submission
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<form method="post" action="/save"><input type="hidden" name="_csrf" value="abc">` +
+			`<input name="email" value="a@b.test"><input type="submit" name="go" value="Go"></form>`))
+	}))
+	defer srv.Close()
+	rb, err := NewRodBrowser(liveOptions(t, hostOf(t, srv.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Close()
+	lr, ok := rb.(LiveRenderer)
+	if !ok {
+		t.Fatal("rod browser is not a LiveRenderer")
+	}
+	live, err := lr.RenderLive(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	fr, ok := live.(FormReader)
+	if !ok {
+		t.Fatal("live page is not a FormReader")
+	}
+	fv, err := fr.ReadFormValues(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fv.Fields["_csrf"] != "abc" || fv.Fields["email"] != "a@b.test" || fv.Method != "post" || fv.Action != "/save" {
+		t.Fatalf("fv = %+v", fv)
+	}
+	if _, ok := fv.Fields["go"]; ok {
+		t.Fatalf("submit button should be skipped: %+v", fv)
+	}
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if extra != 0 {
+		t.Fatalf("form was submitted: %d extra request(s)", extra)
 	}
 }

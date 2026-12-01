@@ -71,6 +71,20 @@ type FakeBrowser struct {
 	// Aborted is the out-of-scope abort tally reported by AbortedOutOfScope, so a
 	// test can assert the execute browser's aborts are surfaced into the state.
 	Aborted int
+
+	// FormValuesByIndex scripts ReadFormValues: the FormValues returned for a
+	// document.forms index. An unscripted index is an error ("form not found").
+	FormValuesByIndex map[int]FormValues
+}
+
+// ReadFormValues makes FakeBrowser a FormReader, returning the scripted values
+// for index. It takes no action.
+func (f *FakeBrowser) ReadFormValues(_ context.Context, index int) (FormValues, error) {
+	fv, ok := f.FormValuesByIndex[index]
+	if !ok {
+		return FormValues{}, fmt.Errorf("fake browser: form %d not found", index)
+	}
+	return fv, nil
 }
 
 // AbortedOutOfScope reports the scripted out-of-scope abort tally, matching the

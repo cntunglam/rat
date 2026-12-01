@@ -73,3 +73,20 @@ func TestForms_SameActionDifferentMethod(t *testing.T) {
 		t.Fatalf("submitted indices = %v, want [1 3]", idx)
 	}
 }
+
+func TestReadFormValues_Fake(t *testing.T) {
+	fb := &FakeBrowser{FormValuesByIndex: map[int]FormValues{
+		0: {Action: "/save", Method: "post", Fields: map[string]string{"_csrf": "abc", "email": "a@b.test"}},
+	}}
+	var fr FormReader = fb
+	got, err := fr.ReadFormValues(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Action != "/save" || got.Method != "post" || got.Fields["_csrf"] != "abc" || got.Fields["email"] != "a@b.test" {
+		t.Fatalf("got %+v", got)
+	}
+	if _, err := fr.ReadFormValues(context.Background(), 1); err == nil {
+		t.Fatal("unscripted index should error")
+	}
+}
