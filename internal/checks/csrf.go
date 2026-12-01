@@ -131,17 +131,20 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		return isSuccess(ev) && !notData(ev.Response.Body)
 	}
 
-	send := func(origin string, body string) (finding.Evidence, error) {
+	send := func(origin, body string, withCookie bool) (finding.Evidence, error) {
+		hdrs := map[string]string{
+			"Origin":       origin,
+			"Referer":      origin,
+			"Content-Type": "application/x-www-form-urlencoded",
+		}
+		if withCookie {
+			hdrs["Cookie"] = cookieHdr
+		}
 		ev, err := eng.DoAnonymous(ctx, httpengine.Request{
-			Method: method,
-			URL:    fv.Action,
-			Headers: map[string]string{
-				"Cookie":       cookieHdr,
-				"Origin":       origin,
-				"Referer":      origin,
-				"Content-Type": "application/x-www-form-urlencoded",
-			},
-			Body: body,
+			Method:  method,
+			URL:     fv.Action,
+			Headers: hdrs,
+			Body:    body,
 		})
 		// A 401 / login redirect is a "not accepted" signal, not a failure.
 		if errors.Is(err, httpengine.ErrAuthFailed) {
@@ -150,14 +153,25 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		return ev, err
 	}
 
-	control, err := send(sameOrigin, full.Encode())
+	// Up to 3 requests: real-cookie control, no-cookie control, forged.
+	control, err := send(sameOrigin, full.Encode(), true)
 	if err != nil {
 		return finding.Finding{}, err
 	}
 	if !accepted(control) {
 		return finding.Finding{}, nil
 	}
-	forged, err := send(forgedOrigin, stripped.Encode())
+	// The session cookie must be load-bearing: the identical request WITHOUT it
+	// must not be accepted equivalently, else the endpoint is auth-independent
+	// (e.g. a public contact form) and forging it proves nothing.
+	noCookie, err := send(sameOrigin, full.Encode(), false)
+	if err != nil {
+		return finding.Finding{}, err
+	}
+	if accepted(noCookie) && equivalent(control, noCookie) {
+		return finding.Finding{}, nil
+	}
+	forged, err := send(forgedOrigin, stripped.Encode(), true)
 	if err != nil {
 		return finding.Finding{}, err
 	}
@@ -165,7 +179,31 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		return finding.Finding{}, nil
 	}
 
-	// Captured requests carry the session cookie and form values; never keep them.
+	// Captured evidence carries the session cookie, form values and possibly
+	// Set-Cookie / echoed secrets; never keep them.
+	var secrets []string
+	addSecret := func(v string) {
+		if v == "" {
+			return
+		}
+		secrets = append(secrets, v, url.QueryEscape(v), url.PathEscape(v))
+	}
+	for _, c := range cookies {
+		if c != nil {
+			addSecret(c.Value)
+		}
+	}
+	for k, v := range fv.Fields {
+		if isCSRFTokenName(k) {
+			addSecret(v)
+		}
+	}
+	redact := func(in string) string {
+		for _, sec := range secrets {
+			in = strings.ReplaceAll(in, sec, "[REDACTED]")
+		}
+		return in
+	}
 	scrub := func(ev finding.Evidence) finding.Evidence {
 		h := map[string]string{}
 		for k, v := range ev.Request.Headers {
@@ -175,17 +213,15 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		}
 		ev.Request.Headers = h
 		ev.Request.Body = ""
-		body := ev.Response.Body
-		for _, c := range cookies {
-			if c != nil && len(c.Value) >= 4 {
-				body = strings.ReplaceAll(body, c.Value, "[REDACTED]")
+		rh := map[string]string{}
+		for k, v := range ev.Response.Headers {
+			if strings.EqualFold(k, "Set-Cookie") {
+				continue
 			}
+			rh[k] = redact(v)
 		}
-		for k, v := range fv.Fields {
-			if isCSRFTokenName(k) && len(v) >= 4 {
-				body = strings.ReplaceAll(body, v, "[REDACTED]")
-			}
-		}
+		ev.Response.Headers = rh
+		body := redact(ev.Response.Body)
 		if len(body) > 500 {
 			body = body[:500] + "...[truncated]"
 		}
@@ -193,7 +229,9 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		return ev
 	}
 	control = scrub(control)
+	noCookie = scrub(noCookie)
 	forged = scrub(forged)
+	noCookie.Note = "control without the session cookie: not accepted, so the cookie is what authorizes the action"
 	control.Note = "control: same-origin request as captured, full form body: accepted"
 	stripNote := "no anti-CSRF token field present to strip"
 	if tokenField != "" {
@@ -208,6 +246,6 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		Endpoint:    fv.Action,
 		Consequence: "A malicious site can make a victim's browser submit this form with the victim's session, performing the action on their behalf without their consent.",
 		Remediation: "Require an unpredictable per-session anti-CSRF token validated server-side, validate Origin/Referer, and set session cookies SameSite=Lax or Strict.",
-		Evidence:    []finding.Evidence{control, forged},
+		Evidence:    []finding.Evidence{control, noCookie, forged},
 	}, nil
 }

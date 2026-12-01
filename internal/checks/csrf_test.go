@@ -150,6 +150,17 @@ func TestCheckCSRF(t *testing.T) {
 				_, _ = w.Write([]byte(`{"status":"ok","saved":true}`))
 			}
 		}, false},
+		{"public form (no cookie needed)", csrfSess, func(string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"status":"ok","saved":true}`)) }
+		}, false},
+		{"set-cookie and token echo in headers", csrfSess, func(string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				w.Header().Set("Set-Cookie", "sessionid=SECRETVALUE; Path=/")
+				w.Header().Set("X-Echo", "t="+r.PostForm.Get("csrf_token")+" c="+r.Header.Get("Cookie"))
+				_, _ = w.Write([]byte(`{"status":"ok","saved":true}`))
+			}
+		}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,6 +168,10 @@ func TestCheckCSRF(t *testing.T) {
 			var got rec
 			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
+				if !strings.HasPrefix(tc.name, "public") && !strings.Contains(r.Header.Get("Cookie"), "sessionid=SECRETVALUE") {
+					http.Error(w, "login required", 401)
+					return
+				}
 				got.bodies = append(got.bodies, string(b))
 				r.Body = io.NopCloser(strings.NewReader(string(b)))
 				tc.handler(srv.URL)(w, r)
@@ -190,6 +205,12 @@ func TestCheckCSRF(t *testing.T) {
 				all := f.Title + f.Consequence
 				for _, e := range f.Evidence {
 					all += e.Note + e.Request.Body + e.Request.Headers["Cookie"] + e.Response.Body
+					for k, v := range e.Response.Headers {
+						all += k + v
+						if strings.EqualFold(k, "Set-Cookie") {
+							t.Errorf("Set-Cookie kept in evidence: %s", v)
+						}
+					}
 				}
 				if !strings.Contains(all, evil) || !strings.Contains(all, "csrf_token") {
 					t.Errorf("evidence should name origin and token field: %s", all)
