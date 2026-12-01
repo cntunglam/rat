@@ -1,6 +1,8 @@
 # CSRF detection — design
 
-**Status:** design (awaiting approval). **Date:** 2026-12-01. **Class:** `csrf` (A01/A05, OWASP cross-site request forgery).
+**Status:** design (awaiting approval; builder review incorporated 2026-12-01). **Date:** 2026-12-01. **Class:** `csrf` (A01/A05, OWASP cross-site request forgery).
+
+**Builder-review resolutions (2026-12-01):** (1) CSRF is a **browser-gated dev/staging check** in both tiers — the "run-anywhere floor" framing was wrong (decision 1a). (2) The browser cookie capture must be extended to carry `SameSite` (currently dropped), else the gate never fires. (3) The active replay must be **authenticated** (session cookie attached), not anonymous like the login-SQLi pattern it mirrors.
 
 ## Intent & why
 
@@ -11,7 +13,7 @@ The guiding decision (operator, 2026-12-01): **tight / exploitable-only**, not a
 ## Goals
 
 - Detect CSRF on an authenticated, state-changing **native `<form>` POST** when it is genuinely exploitable.
-- Non-destructive **floor** (a review-tier *concern*) by default; a switch-gated **active proof** that promotes a concern to a *proven* finding.
+- An **auto-emitted concern** (review-tier, no explicit per-item approval and no forging request) + a **switch-gated active proof** that promotes a concern to a *proven* finding. Both tiers run under the execute browser, which is `allow_destructive`-gated — so **CSRF is a dev/staging/local check, never production** (decision 1a, builder review 2026-12-01). The concern's value over the proof is that it is auto-emitted and sends no forging request; it is not "run anywhere."
 - Zero false positives on the observable conditions: the check stays silent on bearer/custom-header-authed requests, `SameSite=Lax/Strict` session cookies, preflight-protected (JSON) requests, and token-bearing forms.
 
 ## Non-goals
@@ -56,25 +58,27 @@ Even with 1–5, **passive inspection cannot see server-side `Origin`/`Referer` 
 - Anti-CSRF token detection: a field whose name matches a case-insensitive set — exact names (`csrf_token`, `authenticity_token`, `__requestverificationtoken`, `csrfmiddlewaretoken`, `_csrf`, `xsrf_token`, `_token`) plus substrings (`csrf`, `xsrf`, `authenticity`, `requestverification`). Builder finalizes the list; it is deny-by-presence (a match ⇒ "token present" ⇒ not a candidate), so over-inclusion only *suppresses* findings (fails safe toward no-FP).
 
 ### Session cookie / auth (the FP-safety gate)
-- From the post-login `Session.Cookies` (available in discover when `browserRan` + a `browser_login` is configured). Reuse `checks.parseSetCookie` / `sessionCookieNames` and `http.Cookie.SameSite`.
-- The passive concern fires only when: a **session cookie exists** (ambient auth present) **and** its `SameSite == None` (explicit). No session cookie, or Lax/Strict/absent ⇒ no concern. (An unauthenticated form has no ambient credential to forge ⇒ correctly no finding.)
+- From the post-login `Session.Cookies` (available when `browserRan` + a `browser_login` is configured — i.e. under `allow_destructive`). Identify the session cookie via `checks.sessionCookieNames`.
+- **Required capture fix (builder review 2026-12-01, Issue 2):** the current CDP→`http.Cookie` conversion drops `SameSite` — `rod_browser.go:278` builds `{Name,Value,Domain,Path}` and `rod_auth.go:328` adds only `{Secure,HTTPOnly}`. So `http.Cookie.SameSite` always reads `SameSiteDefaultMode` (absent), and by our "absent ⇒ Lax ⇒ no concern" rule the gate would **never fire**. The build must map CDP's `proto.NetworkCookie.SameSite` ("None"/"Lax"/"Strict"/absent) onto `http.Cookie.SameSite`, preserving **explicit `None`** distinctly from absent. (Note: `parseSetCookie` in posture.go records only a Lax/Strict boolean and cannot distinguish `None` from absent — so the browser-session cookie, with the capture fix above, is the source of truth, not `parseSetCookie`.)
+- The passive concern fires only when: a **session cookie exists** (ambient auth present) **and** its `SameSite == SameSiteNoneMode` (explicit `None`). No session cookie, or Lax/Strict/absent ⇒ no concern. (An unauthenticated form has no ambient credential to forge ⇒ correctly no finding.)
 
-### Passive concern (the floor) — deterministic, discover-phase
-- A new deterministic emitter (mirrors `InjectionConcernCandidates` in shape, but **no LLM** — every input is an observable fact): for each discovered mutating native form, if conditions 1–5 hold, emit a `csrf` concern finding (`Unverified=true`, `Verification="concern"`, severity medium, deterministic rationale naming the form action, the `SameSite=None` session cookie, and the absent token). Makes **no** new request.
-- Runs in discover alongside the other passive surfacing; needs no plan item and no budget.
+### Passive concern (the auto-emitted floor) — deterministic, browser-gated
+- **Availability (builder review 2026-12-01, Issue 1 → decision 1a):** both inputs — the discovered native forms and the session cookie — come from the browser pass, which runs only under `allow_destructive` (`phases.go:1161` skips the browser on a non-destructive run). So the concern is **not** "run anywhere": it auto-emits whenever the browser pass ran (dev/staging/local), exactly like the other browser-dependent checks (session-lifecycle, DOM-XSS). Its value over the active proof is that it needs **no explicit per-item approval** and sends **no forging request** — not that it runs without the browser.
+- A new deterministic emitter (mirrors `InjectionConcernCandidates` in shape, but **no LLM** — every input is an observable fact): for each discovered mutating native form, if conditions 1–5 hold, emit a `csrf` concern finding (`Unverified=true`, `Verification="concern"`, severity medium, deterministic rationale naming the form action, the `SameSite=None` session cookie, and the absent token). Makes **no** new request; needs no plan item and no budget.
 
 ### Active proof (the promotion) — switch-gated, execute-phase
 - Add `"csrf"` to `plan.switchGatedClasses` (never auto-approved; runs only on an explicitly approved item with `allow_destructive`), matching jwt-forgery / rate-limit.
 - Discover proposes ONE `csrf` plan item per candidate form **only when** `browserRan && AllowDestructive` and a passive candidate exists (mirrors `loginSQLiProposals` gating). Target = the form's resolved action URL.
-- Execute (armed = approved `csrf` item + browser + `allow_destructive`): drive the form via a `CaptureFormRequest`-style capture to get the real POST (body+headers), then **replay it twice through the shared engine**:
-  - **Control:** the request as captured (token + same-origin) → must be **accepted** (2xx). If it is *not* accepted, the oracle is unclean → concern, no proven finding.
-  - **Forged:** the same request with `Origin`/`Referer` set to an off-target attacker origin **and the token field stripped** → if it is **accepted** (2xx, same success shape as the control), CSRF is **proven**; if **rejected** (403 / CSRF error / redirect to login) → protected → no finding.
+- Execute (armed = approved `csrf` item + browser + `allow_destructive`): drive the form via a `CaptureFormRequest`-style capture to get the real POST (body+headers), then replay it twice. **The replay MUST be authenticated (builder review 2026-12-01, Issue 3):** CSRF's premise is that the session cookie rides along, so — unlike login-SQLi, which replays via `DoAnonymous` (a pre-auth probe) — both replays carry the engagement's authenticated session cookie (attach the execute browser's logged-in session; reuse the `authenticateExecuteBrowser` restore dance login-SQLi already does so the agent run that follows stays authenticated). An anonymous replay would be rejected for *lack of auth*, not a CSRF defense, and would silently make every control fail → every target a clean-oracle miss.
+  - **Control:** the request as captured — **authenticated**, token present, same-origin → must be **accepted** (2xx). If it is *not* accepted, the oracle is unclean → concern, no proven finding.
+  - **Forged:** the same **authenticated** request with `Origin`/`Referer` set to an off-target attacker origin **and the token field stripped** → if **accepted** (2xx, same success shape as the control), CSRF is **proven**; if **rejected** (403 / CSRF error / redirect to login) → protected → no finding.
   - **Destructiveness note:** the state change happens exactly once, and **only on a truly-vulnerable target** (a protected server rejects the forged request, so no mutation). It is the operator-approved form, on dev/staging, under `allow_destructive`. Bound: ≤2 submissions (control + forged).
 - A proven hit records via a direct-store path (like `recordJWTFinding`) so it reaches the proven tier; it must **supersede** the passive concern at the same `class+endpoint` (see risk below).
 
 ### Gating summary
-- Passive concern: no gate (deterministic discover emission, no request) — always available.
+- Passive concern: no plan item and no explicit approval, but **browser-gated** — it auto-emits only when the browser pass ran (i.e. under `allow_destructive`), so dev/staging/local only. It sends no request.
 - Active proof: `csrf` is switch-gated ⇒ excluded from `--all-safe` and the model-verifier; armed only by explicit `approve --item` + `allow_destructive`. Browser-gated ⇒ dev/staging/local only, never production.
+- Net: **CSRF is a dev/staging/local check in both tiers** (decision 1a). The concern/proof distinction is auto-emitted-no-request vs. explicitly-approved-active-replay, not gated vs. ungated.
 
 ### Redaction
 - Deterministic path ⇒ no provider exposure of form/cookie values. Evidence stores the form action, the session-cookie name + `SameSite=None` (never the cookie value), the stripped token field name (never its value), and the forged `Origin`. Reuse the existing redaction helpers for any stored URL.
@@ -89,4 +93,4 @@ Even with 1–5, **passive inspection cannot see server-side `Origin`/`Referer` 
 
 ## What this does NOT change
 
-The `allow_destructive` kill-switch, the gating model, the no-FP ethos, and the surface-driven-floor pattern are all reused as-is. CSRF adds one class, one deterministic passive emitter, and one switch-gated active driver.
+The `allow_destructive` kill-switch, the gating model, the no-FP ethos, and the surface-driven-floor pattern are all reused as-is. CSRF adds one class, one deterministic passive emitter, one switch-gated active driver, and one small infrastructure fix — mapping CDP `SameSite` onto the captured `http.Cookie` (Issue 2), which the `SameSite` posture check also benefits from.
