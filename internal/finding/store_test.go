@@ -196,3 +196,19 @@ func TestStore_Supersede(t *testing.T) {
 	require.NotEqual(t, id, id2)
 	require.Len(t, s.List(), 2)
 }
+
+func TestStore_SupersedeMiddleKeepsOthers(t *testing.T) {
+	s := NewStore()
+	ctx := context.Background()
+	a := s.Add(ctx, Finding{Title: "a", Class: "csrf", Endpoint: "e1"})
+	b := s.Add(ctx, Finding{Title: "b", Class: "csrf", Endpoint: "e2"})
+	c := s.Add(ctx, Finding{Title: "c", Class: "csrf", Endpoint: "e3"})
+	require.Equal(t, b, s.Supersede(ctx, Finding{Title: "b2", Class: "csrf", Endpoint: "e2", Active: true}))
+	l := s.List()
+	require.Len(t, l, 3)
+	require.Equal(t, []string{a, b, c}, []string{l[0].ID, l[1].ID, l[2].ID})
+	require.Equal(t, []string{"a", "b2", "c"}, []string{l[0].Title, l[1].Title, l[2].Title})
+	require.False(t, l[0].Active)
+	require.True(t, l[1].Active)
+	require.False(t, l[2].Active)
+}
