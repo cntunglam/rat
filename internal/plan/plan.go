@@ -125,6 +125,9 @@ var switchGatedClasses = map[string]bool{
 	// approved login/reset item arm the registration tool (and vice versa). It is
 	// switch-gated and kept out of the safe sweep exactly like missing-rate-limit.
 	"missing-rate-limit-registration": true,
+	// "csrf": the active CSRF proof performs a state-changing cross-origin replay,
+	// so it is gated like jwt-forgery/rate-limit and kept out of the safe sweep.
+	"csrf": true,
 }
 
 // IsSwitchGated reports whether class is governed by the allow_destructive

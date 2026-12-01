@@ -181,6 +181,13 @@ func TestRegistrationRateLimit_SwitchGated_NotAutoApprovable(t *testing.T) {
 	assert.False(t, AutoApprovable(Item{Class: "registration-rate-limit", Status: StatusProposed}))
 }
 
+// The active CSRF proof replays a state-changing cross-origin request, so the
+// csrf class must be switch-gated and never swept up by `approve --all-safe`.
+func TestCSRF_SwitchGated(t *testing.T) {
+	assert.True(t, IsSwitchGated("csrf"))
+	assert.False(t, AutoApprovable(Item{Class: "csrf"}))
+}
+
 // CanonTarget strips a hash-routed SPA's fragment, so the login (/#/login), reset
 // (/#/forgot-password) and registration (/#/register) pages all canonicalise to the
 // SAME target. The distinct classes are what keep the three rate-limit proposals
