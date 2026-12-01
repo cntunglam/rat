@@ -62,6 +62,32 @@ func (s *Store) Add(ctx context.Context, f Finding) string {
 	return f.ID
 }
 
+// Supersede stores f, REPLACING any existing finding with the same
+// Class+Endpoint (keeping its ID and position); otherwise it adds f. Used to
+// promote a review concern to a proven finding. Returns the ID.
+func (s *Store) Supersede(ctx context.Context, f Finding) string {
+	s.mu.Lock()
+	key := f.Class + "|" + f.Endpoint
+	id, ok := s.byKey[key]
+	if !ok {
+		s.mu.Unlock()
+		return s.Add(ctx, f)
+	}
+	f.ID = id
+	for i := range s.findings {
+		if s.findings[i].ID == id {
+			s.findings[i] = f
+			break
+		}
+	}
+	sink := s.audit
+	s.mu.Unlock()
+	if sink != nil {
+		s.logFinding(ctx, sink, f)
+	}
+	return id
+}
+
 // logFinding emits one "finding" audit event. The raw endpoint goes only in
 // Target (audit.Log redacts it). It falls back to a fresh span with phase
 // "unknown" when ctx carries none, so the event is never dropped — the same

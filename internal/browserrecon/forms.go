@@ -18,6 +18,9 @@ type Form struct {
 	// Index is the form's position in document.forms in the snapshot that
 	// produced it; DriveForms submits by this index, never by selector.
 	Index int
+	// PageURL is the page the form was rendered from; the active CSRF proof
+	// re-renders it to read the form's live values. FormItems ignores it.
+	PageURL string
 }
 
 // formsJS collects every form on the page: raw action attribute (resolved

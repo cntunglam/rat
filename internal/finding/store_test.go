@@ -180,3 +180,19 @@ func TestStore_AddNoSinkUnchanged(t *testing.T) {
 	require.Equal(t, "F-002", s.Add(ctx, other))
 	require.Len(t, s.List(), 2)
 }
+
+func TestStore_Supersede(t *testing.T) {
+	s := NewStore()
+	ctx := context.Background()
+	id := s.Add(ctx, Finding{Title: "concern", Class: "csrf", Endpoint: "https://a/x", Verification: "concern"})
+
+	require.Equal(t, id, s.Supersede(ctx, Finding{Title: "proven", Class: "csrf", Endpoint: "https://a/x"}))
+	list := s.List()
+	require.Len(t, list, 1)
+	require.Equal(t, "proven", list[0].Title)
+	require.Equal(t, id, list[0].ID)
+
+	id2 := s.Supersede(ctx, Finding{Title: "other", Class: "csrf", Endpoint: "https://a/y"})
+	require.NotEqual(t, id, id2)
+	require.Len(t, s.List(), 2)
+}
