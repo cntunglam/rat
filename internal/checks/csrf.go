@@ -122,7 +122,14 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 			parts = append(parts, c.Name+"="+c.Value)
 		}
 	}
+	if len(parts) == 0 {
+		// CSRF needs an ambient credential; without one nothing can be attributed.
+		return finding.Finding{}, nil
+	}
 	cookieHdr := strings.Join(parts, "; ")
+	accepted := func(ev finding.Evidence) bool {
+		return isSuccess(ev) && !notData(ev.Response.Body)
+	}
 
 	send := func(origin string, body string) (finding.Evidence, error) {
 		ev, err := eng.DoAnonymous(ctx, httpengine.Request{
@@ -147,14 +154,14 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 	if err != nil {
 		return finding.Finding{}, err
 	}
-	if !isSuccess(control) {
+	if !accepted(control) {
 		return finding.Finding{}, nil
 	}
 	forged, err := send(forgedOrigin, stripped.Encode())
 	if err != nil {
 		return finding.Finding{}, err
 	}
-	if !isSuccess(forged) || !equivalent(control, forged) {
+	if !accepted(forged) || !equivalent(control, forged) {
 		return finding.Finding{}, nil
 	}
 
@@ -168,6 +175,21 @@ func CheckCSRF(ctx context.Context, eng *httpengine.Engine, fv browserrecon.Form
 		}
 		ev.Request.Headers = h
 		ev.Request.Body = ""
+		body := ev.Response.Body
+		for _, c := range cookies {
+			if c != nil && len(c.Value) >= 4 {
+				body = strings.ReplaceAll(body, c.Value, "[REDACTED]")
+			}
+		}
+		for k, v := range fv.Fields {
+			if isCSRFTokenName(k) && len(v) >= 4 {
+				body = strings.ReplaceAll(body, v, "[REDACTED]")
+			}
+		}
+		if len(body) > 500 {
+			body = body[:500] + "...[truncated]"
+		}
+		ev.Response.Body = body
 		return ev
 	}
 	control = scrub(control)
