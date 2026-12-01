@@ -33,13 +33,9 @@ Mapped against OWASP Top 10 vs. what exists today, after the surface-driven dete
 
 Prioritised by value-per-effort. (Every deterministic check runs as a surface-driven floor before the agent loop, so the detection floor holds even when the LLM exhausts its request budget.)
 
-### Passive security-posture pack (highest value-per-effort) — A02/A05/A07
-Entirely non-destructive; the data is already fetched by recon. Evaluate, don't just capture:
-- **Security headers:** HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy — missing/weak ⇒ finding.
-- **Cookie flags:** `Secure` / `HttpOnly` / `SameSite` on session cookies (we already capture `Set-Cookie` in the tech-stack signals — just don't evaluate it).
-- **TLS/transport:** weak TLS version, missing HTTP→HTTPS redirect.
-- **CORS misconfiguration:** `Access-Control-Allow-Origin: *` with credentials, or origin-reflection.
-Cheap deterministic native checks; fills visible gaps with no new attack surface. *Recommended first.*
+### Passive security-posture pack — A02/A05/A07 (mostly shipped)
+Shipped as deterministic gated native checks: **security headers** (HSTS/CSP/X-Frame-Options/X-Content-Type-Options/Referrer-Policy), **cookie flags** (`Secure`/`HttpOnly`/`SameSite`, anon + authenticated), **CORS misconfiguration** — with the v1.1 residuals listed under "posture pack" below. **Still open:**
+- **TLS/transport:** weak TLS version, missing HTTP→HTTPS redirect (the one posture slice not yet built).
 
 ### SSRF — A10 (whole category absent)
 Server-Side Request Forgery: a top-10 class with zero coverage. Needs safety care (SSRF probes can reach internal hosts — scope-gate the callback/target hard, use a controlled collaborator/marker, non-destructive proof only). *(Raised 2026-11-28.)*
