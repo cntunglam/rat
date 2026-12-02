@@ -4,3 +4,6 @@
 
 # SDD workspace (git-ignored scratch)
 /.superpowers/
+
+# Local Claude Code state
+.claude
