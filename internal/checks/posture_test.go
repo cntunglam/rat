@@ -50,8 +50,9 @@ func TestIsHTTPS(t *testing.T) {
 
 func TestSecurityHeaders_FlagsMissing(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(200)
-		_, _ = w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("<html>ok</html>"))
 	})
 	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base+"/some/path?q=1", "", false)
 	require.NoError(t, err)
@@ -126,6 +127,68 @@ func TestSecurityHeaders_Non2xxIsNA(t *testing.T) {
 	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.Empty(t, fs)
+}
+
+// TestSecurityHeaders_NonHTMLResponse_NoDocumentFindings pins posture-D: a 2xx
+// whose Content-Type is not a document (JSON API root) must not accrue the
+// document-only header gaps (CSP, X-Frame-Options, Permissions-Policy), which do
+// not apply to a non-rendered response. nosniff/HSTS still apply broadly.
+func TestSecurityHeaders_NonHTMLResponse_NoDocumentFindings(t *testing.T) {
+	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"Content-Type": "application/json; charset=utf-8"}}}
+	got := classesOf(gradeSecurityHeaders("https://api.test/", ev))
+	for _, c := range []string{"missing-csp", "missing-x-frame-options", "missing-permissions-policy"} {
+		_, ok := got[c]
+		assert.False(t, ok, "%s must not fire on a non-HTML response", c)
+	}
+	// Transport/sniffing headers still apply to any response.
+	_, hasHSTS := got["missing-hsts"]
+	assert.True(t, hasHSTS, "HSTS applies to any HTTPS response")
+	_, hasNosniff := got["missing-x-content-type-options"]
+	assert.True(t, hasNosniff, "nosniff applies to any response")
+}
+
+// TestSecurityHeaders_CSPFrameAncestorsSuppressesXFO pins posture-E: CSP
+// frame-ancestors is an equivalent (stronger) clickjacking defense, so a missing
+// X-Frame-Options is not a gap when CSP carries frame-ancestors.
+func TestSecurityHeaders_CSPFrameAncestorsSuppressesXFO(t *testing.T) {
+	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{
+			"Content-Type":            "text/html",
+			"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+		}}}
+	got := classesOf(gradeSecurityHeaders("https://app.test/", ev))
+	_, ok := got["missing-x-frame-options"]
+	assert.False(t, ok, "CSP frame-ancestors covers clickjacking; XFO is not a separate gap")
+	_, csp := got["missing-csp"]
+	assert.False(t, csp, "CSP is present")
+}
+
+// TestSecurityHeaders_HSTSKeyedOnFinalScheme pins posture-F: an http:// target
+// the engine followed to https:// must be graded for HSTS on the final (https)
+// scheme, not skipped because the original target was http.
+func TestSecurityHeaders_HSTSKeyedOnFinalScheme(t *testing.T) {
+	ev := finding.Evidence{
+		Note:     "final URL after redirects: https://app.test/home",
+		Response: finding.CapturedResponse{Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+	}
+	got := classesOf(gradeSecurityHeaders("http://app.test/", ev))
+	_, ok := got["missing-hsts"]
+	assert.True(t, ok, "an http->https redirect root is graded for HSTS on the final scheme")
+}
+
+// TestCookieSecurity_SecureKeyedOnFinalScheme pins posture-F for cookies: a
+// Secure-less session cookie set on a response that ended on https (via redirect
+// from http) is a missing-Secure gap.
+func TestCookieSecurity_SecureKeyedOnFinalScheme(t *testing.T) {
+	ev := finding.Evidence{
+		Note: "final URL after redirects: https://app.test/",
+		Response: finding.CapturedResponse{Status: 200,
+			Headers: map[string]string{"Set-Cookie": "sid=x; HttpOnly; SameSite=Lax"}},
+	}
+	fs := gradeCookies("http://app.test/", ev)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cookie-no-secure", fs[0].Class)
 }
 
 // --- cookie-security ---

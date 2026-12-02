@@ -227,12 +227,27 @@ func (e *Engine) do(ctx context.Context, acct *config.Account, req Request) (ev 
 	}
 	ev.Response = finding.CapturedResponse{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(body)}
 	if final := resp.Request.URL.String(); final != req.URL {
-		ev.Note = "final URL after redirects: " + final
+		ev.Note = finalURLNotePrefix + final
 	}
 	if looksLikeAuthFailure(resp) {
 		return ev, ErrAuthFailed
 	}
 	return ev, nil
+}
+
+// finalURLNotePrefix labels the post-redirect URL recorded in an evidence Note
+// when the request was redirected. FinalURL is its only reader.
+const finalURLNotePrefix = "final URL after redirects: "
+
+// FinalURL returns the post-redirect URL the engine recorded in ev.Note, or ""
+// when the request was not redirected. A caller that must grade a transport-level
+// property (HSTS, cookie Secure) on the scheme the browser actually ended on reads
+// it here instead of re-parsing the note format.
+func FinalURL(ev finding.Evidence) string {
+	if i := strings.Index(ev.Note, finalURLNotePrefix); i >= 0 {
+		return strings.TrimSpace(ev.Note[i+len(finalURLNotePrefix):])
+	}
+	return ""
 }
 
 func flatten(h http.Header) map[string]string {

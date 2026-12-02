@@ -74,6 +74,50 @@ func isHTTPS(target string) bool {
 	return strings.EqualFold(u.Scheme, "https")
 }
 
+// gradedScheme returns the scheme of the response that was actually graded: the
+// final URL after redirects when the engine recorded one (an http root that
+// upgrades to https is common), else the target's scheme. HSTS and cookie-Secure
+// are HTTPS-only controls, so they must key on the scheme the browser ended on,
+// not the originally-requested target scheme.
+func gradedScheme(target string, ev finding.Evidence) string {
+	if final := httpengine.FinalURL(ev); final != "" {
+		if u, err := url.Parse(final); err == nil && u.Scheme != "" {
+			return strings.ToLower(u.Scheme)
+		}
+	}
+	if u, err := url.Parse(strings.TrimSpace(target)); err == nil {
+		return strings.ToLower(u.Scheme)
+	}
+	return ""
+}
+
+// isDocumentResponse reports whether the graded response is a rendered document,
+// i.e. one to which the document-only security headers (CSP, X-Frame-Options,
+// Permissions-Policy) apply. A non-document 2xx (a JSON/XML/binary API response)
+// is not framed or script-executed, so those headers are not gaps there. An
+// absent Content-Type is treated as a document (browsers may sniff it as HTML),
+// so the check never under-reports on a genuine HTML root lacking the header.
+func isDocumentResponse(h map[string]string) bool {
+	ct, ok := headerValue(h, "Content-Type")
+	if !ok || strings.TrimSpace(ct) == "" {
+		return true
+	}
+	ct = strings.ToLower(ct)
+	return strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml+xml")
+}
+
+// cspHasFrameAncestors reports whether a Content-Security-Policy value carries a
+// frame-ancestors directive, which is an equivalent (stronger) clickjacking
+// defense that makes a missing X-Frame-Options not a gap.
+func cspHasFrameAncestors(csp string) bool {
+	for _, directive := range strings.Split(csp, ";") {
+		if strings.EqualFold(strings.TrimSpace(strings.SplitN(strings.TrimSpace(directive), " ", 2)[0]), "frame-ancestors") {
+			return true
+		}
+	}
+	return false
+}
+
 // headerValue looks up a response header case-insensitively.
 func headerValue(h map[string]string, name string) (string, bool) {
 	for k, v := range h {
@@ -153,14 +197,21 @@ func gradeSecurityHeaders(target string, ev finding.Evidence) []finding.Finding 
 		_, ok := headerValue(h, name)
 		return ok
 	}
+	csp, hasCSP := headerValue(h, "Content-Security-Policy")
+	doc := isDocumentResponse(h) // CSP/X-Frame-Options/Permissions-Policy apply only to documents (posture-D)
+
 	var classes []string
-	if !has("Content-Security-Policy") {
+	if doc && !hasCSP {
 		classes = append(classes, "missing-csp")
 	}
-	if isHTTPS(target) && !has("Strict-Transport-Security") {
+	// HSTS is a transport control: key on the scheme the response ended on, so an
+	// http root that upgrades to https is still graded (posture-F).
+	if gradedScheme(target, ev) == "https" && !has("Strict-Transport-Security") {
 		classes = append(classes, "missing-hsts")
 	}
-	if !has("X-Frame-Options") {
+	// X-Frame-Options is a document control (posture-D) and is satisfied by a CSP
+	// frame-ancestors directive (posture-E), an equivalent clickjacking defense.
+	if doc && !has("X-Frame-Options") && !(hasCSP && cspHasFrameAncestors(csp)) {
 		classes = append(classes, "missing-x-frame-options")
 	}
 	if v, _ := headerValue(h, "X-Content-Type-Options"); !strings.EqualFold(strings.TrimSpace(v), "nosniff") {
@@ -169,7 +220,7 @@ func gradeSecurityHeaders(target string, ev finding.Evidence) []finding.Finding 
 	if !has("Referrer-Policy") {
 		classes = append(classes, "missing-referrer-policy")
 	}
-	if !has("Permissions-Policy") {
+	if doc && !has("Permissions-Policy") {
 		classes = append(classes, "missing-permissions-policy")
 	}
 
@@ -300,6 +351,7 @@ func gradeCookies(target string, ev finding.Evidence) []finding.Finding {
 	if !ok {
 		return nil
 	}
+	https := gradedScheme(target, ev) == "https" // key Secure on the final scheme (posture-F)
 	var out []finding.Finding
 	for _, c := range parseSetCookie(v) {
 		if !sessionCookieNames[strings.ToLower(c.name)] {
@@ -309,7 +361,7 @@ func gradeCookies(target string, ev finding.Evidence) []finding.Finding {
 		if !c.httpOnly {
 			classes = append(classes, "cookie-no-httponly")
 		}
-		if isHTTPS(target) && !c.secure {
+		if https && !c.secure {
 			classes = append(classes, "cookie-no-secure")
 		}
 		if !c.sameSite {
