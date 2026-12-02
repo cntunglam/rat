@@ -6,6 +6,7 @@ import (
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/recon"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubresourceHost(t *testing.T) {
@@ -63,4 +64,32 @@ func TestSRIFindings(t *testing.T) {
 
 func TestSRIFindings_Empty(t *testing.T) {
 	assert.Empty(t, SRIFindings(recon.Surface{}))
+}
+
+// TestSRIFindings_DeterministicHostOrder pins SRI-M3: findings are emitted in a
+// stable (host-sorted) order regardless of Go's randomized map iteration, so the
+// report and evidence notes do not reorder between runs.
+func TestSRIFindings_DeterministicHostOrder(t *testing.T) {
+	sub := []recon.Subresource{{URL: "https://cdn.x/a.js", Kind: "script", HasIntegrity: false}}
+	s := recon.Surface{Signals: map[string]recon.HostSignals{
+		"c.test": {Subresources: sub},
+		"a.test": {Subresources: sub},
+		"b.test": {Subresources: sub},
+	}}
+	var want []string
+	for _, f := range SRIFindings(s) {
+		want = append(want, f.Evidence[0].Note)
+	}
+	require.Len(t, want, 3)
+	for i := 0; i < 20; i++ {
+		var got []string
+		for _, f := range SRIFindings(s) {
+			got = append(got, f.Evidence[0].Note)
+		}
+		require.Equal(t, want, got, "finding order must be stable across runs")
+	}
+	// And specifically host-sorted: a.test before b.test before c.test.
+	assert.Contains(t, want[0], "a.test")
+	assert.Contains(t, want[1], "b.test")
+	assert.Contains(t, want[2], "c.test")
 }

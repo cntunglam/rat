@@ -3,6 +3,7 @@ package checks
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
@@ -54,8 +55,15 @@ func isDefaultPort(scheme, port string) bool {
 // integrity-protected subresources are never findings. Deterministic and
 // model-independent (Unverified=false); it issues no requests.
 func SRIFindings(s recon.Surface) []finding.Finding {
+	hosts := make([]string, 0, len(s.Signals))
+	for host := range s.Signals {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts) // deterministic finding order across map iterations (M3)
+
 	var out []finding.Finding
-	for host, hs := range s.Signals {
+	for _, host := range hosts {
+		hs := s.Signals[host]
 		pageHost := strings.ToLower(host)
 		for _, sub := range hs.Subresources {
 			sh := subresourceHost(sub.URL)

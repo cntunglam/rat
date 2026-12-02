@@ -357,3 +357,23 @@ func TestDiscover_HTMLHeadersBeatAssetHeaders(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "nginx", s.Signals[hostOf(t, srv.URL)].Headers["Server"])
 }
+
+// TestAddUniqueSub_MixedIntegrityKeepsWorse pins SRI-M2: when the same
+// URL+Kind appears both with and without an integrity attribute, the deduped
+// entry must be the unprotected one, so a mixed duplicate still reports (the
+// dedup must not hide a vulnerable occurrence behind a protected one).
+func TestAddUniqueSub_MixedIntegrityKeepsWorse(t *testing.T) {
+	cases := [][]bool{{true, false}, {false, true}}
+	for _, order := range cases {
+		var l []Subresource
+		for _, hasInt := range order {
+			l = addUniqueSub(l, Subresource{URL: "https://cdn/x.js", Kind: "script", HasIntegrity: hasInt})
+		}
+		if len(l) != 1 {
+			t.Fatalf("order %v: want 1 deduped entry, got %d", order, len(l))
+		}
+		if l[0].HasIntegrity {
+			t.Errorf("order %v: a duplicate lacking integrity must downgrade the entry to unprotected", order)
+		}
+	}
+}

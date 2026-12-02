@@ -135,8 +135,12 @@ func attrValue(re *regexp.Regexp, tag string) string {
 
 // addUniqueSub appends sub unless an entry with the same URL+Kind already exists.
 func addUniqueSub(list []Subresource, sub Subresource) []Subresource {
-	for _, x := range list {
+	for i, x := range list {
 		if x.URL == sub.URL && x.Kind == sub.Kind {
+			// If any occurrence of this URL+Kind lacks integrity, the resource is
+			// unprotected: keep the worse case so a mixed duplicate (one tag with
+			// integrity, one without) still reports (M2, under-report fix).
+			list[i].HasIntegrity = x.HasIntegrity && sub.HasIntegrity
 			return list
 		}
 	}
