@@ -26,9 +26,10 @@ type PostureCheck struct {
 
 // PostureRegistry holds the built-in posture checks, keyed by CheckID.
 var PostureRegistry = map[string]PostureCheck{
-	"security-headers": {ID: "security-headers", Run: runSecurityHeaders},
-	"cookie-security":  {ID: "cookie-security", Run: runCookieSecurity},
-	"cors":             {ID: "cors", Run: runCORS},
+	"security-headers":   {ID: "security-headers", Run: runSecurityHeaders},
+	"cookie-security":    {ID: "cookie-security", Run: runCookieSecurity},
+	"cors":               {ID: "cors", Run: runCORS},
+	"transport-security": {ID: "transport-security", Run: runTransportSecurity},
 }
 
 // PostureCheckIDs returns the registered posture CheckIDs sorted, so proposal

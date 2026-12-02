@@ -11,9 +11,13 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/lamcao/aipentest/internal/config"
+	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/lamcao/aipentest/internal/policy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -122,17 +126,37 @@ func TestProbeRedirect_PlaintextServed_Missing(t *testing.T) {
 		w.Write([]byte("hello"))
 	}))
 	defer srv.Close()
-	missing, _, _, ok, _ := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	missing, status, _, ok, err := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, 200, status)
 	assert.True(t, ok)
 	assert.True(t, missing)
 }
 
-func TestProbeRedirect_ErrorOrOther_NotOK(t *testing.T) {
+func TestProbeRedirect_3xxToHTTP_NotOK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusFound) // 3xx to http, not https
 	}))
 	defer srv.Close()
 	missing, _, _, ok, _ := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	assert.False(t, ok)
+	assert.False(t, missing)
+}
+
+func TestProbeRedirect_5xxAndTransportError_NotOK(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	missing, status, _, ok, err := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, 500, status)
+	assert.False(t, ok)
+	assert.False(t, missing)
+
+	dead := srv.URL
+	srv.Close()
+	missing, _, _, ok, err = probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), dead)
+	assert.Error(t, err)
 	assert.False(t, ok)
 	assert.False(t, missing)
 }
@@ -143,4 +167,84 @@ func TestHTTPOriginOf(t *testing.T) {
 	assert.Equal(t, "http://ex.test", o)
 	o, _ = httpOriginOf("http://localhost:3000/")
 	assert.Equal(t, "http://localhost:3000", o)
+}
+
+func engineWithBudget(t *testing.T, host string, budget int) *httpengine.Engine {
+	t.Helper()
+	pol := policy.New(config.Scope{InScope: []string{host}}, config.PolicyConfig{})
+	return httpengine.New([]config.Account{{ID: "alice", BearerToken: "a"}}, pol, budget)
+}
+
+// tlsServer starts a TLS server with cfg and returns its https URL and host.
+func tlsServer(t *testing.T, cfg *tls.Config) (httpsURL, host string) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.TLS = cfg
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	return srv.URL, u.Hostname()
+}
+
+func TestTransport_WeakVersionAndExpiredCert_Https(t *testing.T) {
+	cert := selfSignedCert(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	httpsURL, host := tlsServer(t, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11, Certificates: []tls.Certificate{cert}})
+	eng := engineWithBudget(t, host, 100)
+	fs, err := runTransportSecurity(context.Background(), eng, httpsURL, "", false)
+	require.NoError(t, err)
+	cl := classesOf(fs)
+	assert.Contains(t, cl, "weak-tls-version")
+	assert.Contains(t, cl, "tls-cert-expired")
+	assert.Len(t, fs, 2)
+	for _, f := range fs {
+		assert.False(t, f.Unverified)
+		assert.Equal(t, "high", f.Severity)
+		assert.NotEmpty(t, f.Evidence)
+	}
+}
+
+func TestTransport_ModernValidCert_NoFindings(t *testing.T) {
+	cert := selfSignedCert(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	httpsURL, host := tlsServer(t, &tls.Config{Certificates: []tls.Certificate{cert}})
+	fs, err := runTransportSecurity(context.Background(), engineWithBudget(t, host, 100), httpsURL, "", false)
+	require.NoError(t, err)
+	assert.Empty(t, fs)
+}
+
+func TestTransport_PlaintextTarget_NoTLSFindings(t *testing.T) {
+	eng := engineWithBudget(t, "127.0.0.1", 100)
+	fs, err := runTransportSecurity(context.Background(), eng, "http://127.0.0.1:1", "", false)
+	require.NoError(t, err)
+	assert.Empty(t, fs)
+}
+
+func TestTransport_RedirectGatedOnProduction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("hi")) }))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	eng := engineWithBudget(t, u.Hostname(), 100)
+	fsProd, err := runTransportSecurity(context.Background(), eng, srv.URL, "", true)
+	require.NoError(t, err)
+	cl := classesOf(fsProd)
+	require.Contains(t, cl, "missing-https-redirect")
+	assert.Equal(t, "medium", cl["missing-https-redirect"].Severity)
+	assert.False(t, cl["missing-https-redirect"].Unverified)
+	fsDev, err := runTransportSecurity(context.Background(), eng, srv.URL, "", false)
+	require.NoError(t, err)
+	assert.NotContains(t, classesOf(fsDev), "missing-https-redirect")
+}
+
+func TestTransport_BudgetExhausted_NoFatal(t *testing.T) {
+	cert := selfSignedCert(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	httpsURL, host := tlsServer(t, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11, Certificates: []tls.Certificate{cert}})
+	fs, err := runTransportSecurity(context.Background(), engineWithBudget(t, host, 0), httpsURL, "", true)
+	require.NoError(t, err)
+	assert.Empty(t, fs)
+}
+
+func TestTransport_RegisteredInPostureRegistry(t *testing.T) {
+	_, ok := PostureRegistry["transport-security"]
+	assert.True(t, ok)
+	assert.Contains(t, PostureCheckIDs(), "transport-security")
 }
