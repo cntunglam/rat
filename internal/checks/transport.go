@@ -13,6 +13,8 @@ import (
 // version). Any dial/handshake failure returns weak=false with the error. No
 // application data is sent; the connection is closed immediately.
 func probeTLSVersion(ctx context.Context, hostport string) (version uint16, weak bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
 		Config: &tls.Config{
@@ -58,6 +60,8 @@ func tlsVersionName(v uint16) string {
 // only when a leaf cert was actually read; otherwise err is set and no problem
 // is asserted.
 func probeCertValidity(ctx context.Context, hostport string) (problem, subject string, notAfter time.Time, ok bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
 		Config: &tls.Config{

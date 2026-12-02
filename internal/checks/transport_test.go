@@ -93,3 +93,10 @@ func TestProbeCertValidity_InWindow_NoProblem(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "", problem)
 }
+
+func TestProbeCertValidity_Unreachable_NoProblem(t *testing.T) {
+	problem, _, _, ok, err := probeCertValidity(context.Background(), "127.0.0.1:1")
+	assert.False(t, ok)
+	assert.Error(t, err)
+	assert.Equal(t, "", problem)
+}
