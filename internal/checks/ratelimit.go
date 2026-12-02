@@ -317,6 +317,13 @@ func CheckRegistrationRateLimit(ctx context.Context, eng *httpengine.Engine, cap
 	// static string, so this is a no-op there. strings.Replace is allocation-free when
 	// the identity is absent.
 	placeholder := "[identity]"
+	// Defense in depth: an empty identity is already rejected above (concern, no
+	// finding), but guard the scrub too — strings.ReplaceAll with an empty old
+	// string would insert the placeholder between every character and corrupt the
+	// body.
+	if cap.SubmittedUser == "" {
+		return f, err
+	}
 	esc := url.QueryEscape(cap.SubmittedUser)
 	for i := range f.Evidence {
 		b := f.Evidence[i].Response.Body
