@@ -28,14 +28,16 @@ Mapped against OWASP Top 10 vs. what exists today, after the surface-driven dete
 - **A03** injection: SQLi (error-based) + login-bypass SQLi driver; reflected XSS + **DOM-XSS incl. the hash-routed fragment sink** (`#/search?q=`); SSTI, open-redirect, CRLF, NoSQL (GET active checks).
 - **A05/A06** config/components: nuclei + stack checks + netscan + the exposure sweep.
 - **A07** auth: JWT forgery-replay, session fixation/invalidation, and rate-limiting (login/reset/registration).
-- **A02/A05** posture: security headers, cookie flags, CORS.
+- **A02/A05** posture: security headers, cookie flags, CORS, **transport-security** (weak TLS version, missing HTTP→HTTPS redirect, cert validity window).
+- **A08** integrity: **missing-SRI** (cross-origin `<script>`/`<link>` without Subresource Integrity); subdomain-takeover.
+- **CSRF:** active switch-gated cross-origin replay proof on state-changing forms.
 - **Secrets:** frontend + source scans.
 
 Prioritised by value-per-effort. (Every deterministic check runs as a surface-driven floor before the agent loop, so the detection floor holds even when the LLM exhausts its request budget.)
 
 ### Passive security-posture pack — A02/A05/A07 (mostly shipped)
-Shipped as deterministic gated native checks: **security headers** (HSTS/CSP/X-Frame-Options/X-Content-Type-Options/Referrer-Policy), **cookie flags** (`Secure`/`HttpOnly`/`SameSite`, anon + authenticated), **CORS misconfiguration** — with the v1.1 residuals listed under "posture pack" below. **Still open:**
-- **TLS/transport:** weak TLS version, missing HTTP→HTTPS redirect (the one posture slice not yet built).
+Shipped as deterministic gated native checks: **security headers** (HSTS/CSP/X-Frame-Options/X-Content-Type-Options/Referrer-Policy), **cookie flags** (`Secure`/`HttpOnly`/`SameSite`, anon + authenticated), **CORS misconfiguration** — with the v1.1 residuals listed under "posture pack" below.
+- **TLS/transport (shipped 2026-12-02):** `transport-security` registered posture check — `weak-tls-version` (handshake ≤ TLS 1.1), `tls-cert-expired`/`tls-cert-not-yet-valid` (leaf validity window), and `missing-https-redirect` (is_production-gated). Residuals: cipher-suite grading, hostname/chain validation, OCSP/CRL, preload eligibility, multi-hop redirect chains, non-standard-port discovery. Design `docs/superpowers/specs/2026-12-02-tls-transport-posture-design.md`.
 
 ### SSRF — A10 (whole category absent)
 Server-Side Request Forgery: a top-10 class with zero coverage. Needs safety care (SSRF probes can reach internal hosts — scope-gate the callback/target hard, use a controlled collaborator/marker, non-destructive proof only). *(Raised 2026-11-28.)*
@@ -43,8 +45,8 @@ Server-Side Request Forgery: a top-10 class with zero coverage. Needs safety car
 ### Authentication / session / JWT depth — A07 (core shipped; depth remains)
 Shipped: JWT forgery-replay (v1a — `alg:none`/weak-HS256/claim-tamper), session fixation + invalidation (v1b), rate-limiting login/reset/registration (v1.1a/b/c), cookie-security (posture pack). **Still open:** JWT depth (RS256→HS256 key-confusion, `kid` injection, `jti`/replay, JWKS spoofing — see the v1.1 bullet under A07 v1a below), predictable / again-valid token analysis, and OTP/MFA-verify rate-limiting (designed, needs a human safety decision — see v1.1c-OTP below). *(Raised 2026-11-28; core shipped 2026-11-29/30.)*
 
-### CSRF — state-changing forms
-Missing/weak anti-CSRF tokens on state-changing forms — browser-recon's form discovery provides the exact hook (inspect the approved mutating forms for a CSRF token). Non-destructive (inspect, don't submit). *(Raised 2026-11-28.)*
+### CSRF — state-changing forms (SHIPPED)
+`checks.CheckCSRF` + `csrfProposals` (`cmd/aipentest/phases.go`): one switch-gated, mutating active cross-origin replay proof per discovered form, with deny-by-presence token detection (`internal/checks/csrf.go`, never inspects token values) and a passive `csrfConcerns` surfacer for the browser-ran path (SameSite=None session cookie + no token). On `main`. *(Raised 2026-11-28; shipped — this entry was stale.)*
 
 ### Injection breadth — A03 (partially shipped)
 Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login-bypass SQLi + DOM-XSS fragment sink (2026-12-01); a passive command-injection/XXE concern surfacer. **Still open:**
@@ -169,7 +171,7 @@ Insecure deserialization of attacker-controlled data is a common, high-impact, o
 - **Switch ON (dev/staging/local; forced off on production) → active proof:** send a crafted deserialization payload carrying a **benign out-of-band canary** (collaborator DNS/HTTP callback, or a timing marker) to PROVE code execution **non-destructively** — never a real destructive/exfil gadget. Gated behind `allow_destructive` because deserializing a gadget chain is code-execution-capable and can crash the app. Same conservative, benign-marker, proof-based discipline as the other active checks. Needs an out-of-band collaborator capability (new infra) for the active path.
 
 ### Supply-chain / integrity — passive checks (non-destructive)
-- **Missing Subresource Integrity (SRI)** on third-party `<script>`/`<link>` (frontend recon already has the hook).
+- **Missing Subresource Integrity (SRI) — SHIPPED 2026-12-03.** Deterministic `missing-sri` floor (`internal/checks/sri.go` + `recon.Subresource` capture): a cross-origin `<script src>` or `<link rel=stylesheet>` served without a non-empty `integrity` attribute → medium finding, graded from already-captured recon markup (no requests), recorded in the discover floor. Residuals: `integrity`-without-`crossorigin`, `<link rel=preload/modulepreload>`, full-origin (scheme+host+port) compare vs host-string compare, rendered-DOM subresources, weak-hash-algorithm grading. Design `docs/superpowers/specs/2026-12-03-sri-subresource-integrity-design.md`.
 - **Vulnerable component versions** (overlaps nuclei + tech fingerprinting).
 - **Exposed CI/build config / `.git`** (overlaps source-secret scan).
 True build-pipeline / dependency integrity (SBOM, signatures, provenance) stays a **source-side SAST/SCA** concern, out of a black-box runtime agent's reach. *(Raised 2026-11-29.)*
