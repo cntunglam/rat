@@ -562,7 +562,7 @@ func TestCheckResetRateLimit_EvidenceNoEmail(t *testing.T) {
 	eng, base := rlEngine(t, 100, config.PolicyConfig{}, resetEnumerates(&bodies, &mu))
 	cap := jsonReset(base+"/account/reset", "alice@shop.test", "csrf-TOKEN-9f3a")
 
-	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, findingOpts())
 	require.NoError(t, err)
 	require.Equal(t, "missing-rate-limit-reset", f.Class)
 	require.False(t, f.Unverified)
@@ -595,7 +595,7 @@ func TestCheckResetRateLimit_EmptyBody2xx_Hole(t *testing.T) {
 	})
 	cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok-xyz")
 
-	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, findingOpts())
 	require.NoError(t, err)
 	assert.Equal(t, "missing-rate-limit-reset", f.Class)
 	assert.False(t, f.Unverified, "204 body is not a success-shape, so the guard passes and the finding fires")
@@ -745,7 +745,7 @@ func TestCheckRegistrationRateLimit_EmptyCreated2xx_ConcernMax1Creation(t *testi
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var mu sync.Mutex
 			var reached int
-			opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+			opts := RateLimitOptions{N: 5, LatencyFactor: 3.0, now: flatClock()}
 			eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
 				email, _, _ := resetEmail(r)
 				if email == "" {
@@ -817,7 +817,7 @@ func TestAbortOnAnySuccess_OnlyRegistration(t *testing.T) {
 func TestCheckRegistrationRateLimit_EvidenceNoIdentity(t *testing.T) {
 	var mu sync.Mutex
 	var reached int
-	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0, now: flatClock()}
 	eng, base := rlEngine(t, 100, config.PolicyConfig{}, regUniqueness(&reached, &mu))
 	cap := regCapture(base+"/register", "alice@shop.test")
 
@@ -916,7 +916,7 @@ func TestCheckRegistrationRateLimit_EvidenceScrubsIdentity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var mu sync.Mutex
 			var reached int
-			opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+			opts := RateLimitOptions{N: 5, LatencyFactor: 3.0, now: flatClock()}
 			eng, base := rlEngine(t, 100, config.PolicyConfig{}, func(w http.ResponseWriter, r *http.Request) {
 				email, _, _ := resetEmail(r)
 				if email == "" {
