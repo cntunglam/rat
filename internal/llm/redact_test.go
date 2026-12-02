@@ -87,3 +87,19 @@ func TestRedactURL_NonURLStripsTail(t *testing.T) {
 	require.NotContains(t, got, "token")
 	require.Equal(t, "not a url", got)
 }
+
+// TestRedact_BareBasicToken closes the pre-existing gap where a Basic/Token
+// credential with no "Authorization:" prefix (reflected in a body, or carried by
+// a non-Authorization header passed through Redact) reached the provider, while a
+// bare Bearer token was already masked. A credential-shaped value is masked;
+// ordinary prose and a WWW-Authenticate challenge are not mangled.
+func TestRedact_BareBasicToken(t *testing.T) {
+	require.Equal(t, "Basic [REDACTED]", Redact("Basic dXNlcjpwYXNzd29yZA=="))
+	require.Equal(t, "Token [REDACTED]", Redact("Token aGVsbG8xMjM0NQ"))
+	require.NotContains(t, Redact("the value was Basic dXNlcjpwYXNz here"), "dXNlcjpwYXNz")
+	// prose / challenge text (no credential-shaped value) is left intact
+	require.Equal(t, "Basic authentication is required", Redact("Basic authentication is required"))
+	require.Equal(t, `WWW-Authenticate: Basic realm="corp"`, Redact(`WWW-Authenticate: Basic realm="corp"`))
+	// the keyed Authorization form still collapses to one [REDACTED]
+	require.Equal(t, "Authorization: Basic [REDACTED]", Redact("Authorization: Basic dXNlcjpwdw=="))
+}

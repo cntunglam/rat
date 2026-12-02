@@ -11,6 +11,11 @@ const redacted = "[REDACTED]"
 var (
 	bearerRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 	authRe   = regexp.MustCompile(`(?i)(\bAuthorization\s*:\s*(?:Basic|Token)\s+)\S+`)
+	// Bare "Basic <cred>" / "Token <cred>" with no Authorization: prefix (a body
+	// reflection, or a non-Authorization header passed through Redact). Only a
+	// credential-SHAPED value is masked (see looksLikeCredential) so prose
+	// ("Basic authentication") and challenges ("Basic realm=\"x\"") survive.
+	basicTokenRe = regexp.MustCompile(`(?i)\b(Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})`)
 	// Key names may be embedded in longer identifiers (AWS_SECRET_ACCESS_KEY).
 	// Values: double-quoted, single-quoted, unterminated quote to end of line,
 	// or an unquoted run up to whitespace/quote (so ';' and ',' are consumed).
@@ -27,9 +32,30 @@ var (
 func Redact(s string) string {
 	s = bearerRe.ReplaceAllString(s, "Bearer "+redacted)
 	s = authRe.ReplaceAllString(s, "${1}"+redacted)
+	s = basicTokenRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := basicTokenRe.FindStringSubmatch(m)
+		if !looksLikeCredential(sub[2]) {
+			return m
+		}
+		return sub[1] + " " + redacted
+	})
 	s = assignRe.ReplaceAllString(s, "${1}"+redacted)
 	s = emailRe.ReplaceAllString(s, redacted)
 	return s
+}
+
+// looksLikeCredential reports whether a value after a bare Basic/Token scheme is
+// shaped like an opaque credential rather than an ordinary word: it carries at
+// least one high-entropy signal character — an uppercase letter, a digit, or a
+// base64 symbol (+ / =). An all-lowercase word (e.g. "authentication") has none,
+// so it is left intact; base64/hex/opaque tokens virtually always have one.
+func looksLikeCredential(v string) bool {
+	for _, r := range v {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '+' || r == '/' || r == '=' {
+			return true
+		}
+	}
+	return false
 }
 
 // RedactURL returns a URL safe to send to a cloud model: scheme, host and path
