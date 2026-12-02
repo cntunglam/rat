@@ -50,3 +50,41 @@ func tlsVersionName(v uint16) string {
 	}
 	return fmt.Sprintf("unknown (0x%04x)", v)
 }
+
+// probeCertValidity reads the server's leaf certificate and reports whether its
+// validity window excludes now. It dials permissively (MinVersion TLS 1.0, no
+// MaxVersion, no verification) so the cert is readable on any server, including
+// weak-version ones. problem is "expired", "not-yet-valid", or "". ok is true
+// only when a leaf cert was actually read; otherwise err is set and no problem
+// is asserted.
+func probeCertValidity(ctx context.Context, hostport string) (problem, subject string, notAfter time.Time, ok bool, err error) {
+	d := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS10,
+			InsecureSkipVerify: true, // posture probe: read the cert, not trust it
+		},
+	}
+	conn, err := d.DialContext(ctx, "tcp", hostport)
+	if err != nil {
+		return "", "", time.Time{}, false, err
+	}
+	defer conn.Close()
+	tc, isTLS := conn.(*tls.Conn)
+	if !isTLS {
+		return "", "", time.Time{}, false, fmt.Errorf("unexpected conn type %T", conn)
+	}
+	certs := tc.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", "", time.Time{}, false, fmt.Errorf("no peer certificate presented")
+	}
+	leaf := certs[0]
+	now := time.Now()
+	switch {
+	case leaf.NotAfter.Before(now):
+		problem = "expired"
+	case leaf.NotBefore.After(now):
+		problem = "not-yet-valid"
+	}
+	return problem, leaf.Subject.String(), leaf.NotAfter, true, nil
+}
