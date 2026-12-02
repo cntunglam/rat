@@ -76,7 +76,6 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 ## Known residuals (from the SQLite audit log — v1)
 
 v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span tree) with an `aipentest log` viewer, default-on (`audit_log` opt-out). Deferred to v1.1 (whole-branch review, 2026-11-29):
-- **Deterministic posture sweep has no per-check child span (RA6 deviation):** `runPostureChecks` passes the phase ctx straight through, so posture findings/http sit flat under the phase instead of a per-check span (stack/DOM checks via `dispatch` do get child spans). Open a child span per posture check.
 - **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`.
 - **`recover()` in `audit.Log` not exercised by a real panic:** both failure tests force a `sql` error (modernc returns an error, not a panic); add a test that forces an actual panic in the write path.
 - **Test gaps:** finding dedupe-no-event, `SpanFrom` `!ok` fallback, viewer parent-cycle drop.
