@@ -62,7 +62,7 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 
 ## Known residuals (from Project 1 — phased engagement pipeline)
 
-- **`redactURL` path-segment token:** a bare unkeyed token in a URL *path* segment (e.g. `/reset/<tok>`) still reaches the provider; query/fragment/userinfo are stripped. Parity with the agent's existing `redactSurface`, so a consistent pre-existing residual — but NDA-sensitive, worth closing. *(Whole-branch review, deferred.)*
+- **`redactURL` path-segment token:** a bare unkeyed token in a URL *path* segment (e.g. `/reset/<tok>`) still reaches the provider; query/fragment/userinfo are stripped. Parity with the agent's existing `redactSurface`, so a consistent pre-existing residual — but NDA-sensitive, worth closing. *(Whole-branch review, deferred. Reviewed 2026-12-03 during backlog cleanup and deliberately NOT fixed: there is no deterministic rule that tells a secret path token from a legitimate long segment — a slug, an encoded id, a filename — so a length/entropy heuristic would over-redact real URLs and is still not deterministic. A future close could target only token-SHAPED segments with a structural rule: a JWT (`eyJ…`.`…`.`…`) or a UUID in the path, where the NDA risk justifies the URL-legibility cost.)*
 
 ## Known residuals (from tech-stack fingerprinting)
 
