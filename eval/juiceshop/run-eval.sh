@@ -13,17 +13,23 @@
 # Usage:
 #   eval/juiceshop/run-eval.sh                      # drive with a local LLM (default)
 #   RUNPOD_API_KEY=rpa_... eval/juiceshop/run-eval.sh --runpod   # drive via Runpod serverless
+#   eval/juiceshop/run-eval.sh --runpod --destructive            # full active-attack coverage
 #
 # --runpod points the agent at the Runpod Serverless endpoint instead of a local
 # LLM. Put your Runpod API key in the RUNPOD_API_KEY environment variable -- never
 # in a file and never committed; the script reads it from the env at runtime and
 # never prints it.
 #
+# --destructive opens the eval's 5 safety gates so active/mutating checks actually
+# run (login-SQLi bypass, DOM-XSS, etc.). It overlays the gate flips onto the
+# RENDERED config in .run/ only -- the committed safe/read-only template is never
+# touched. Refuses to run against a non-local target. Default runs stay read-only.
+#
 # Override via env:
 #   AIPENTEST_BASE_URL   LLM endpoint     (default http://localhost:1234/v1; with --runpod, the Runpod URL)
 #   AIPENTEST_MODEL      model id         (default qwen3.5-9b-...; with --runpod, the deployed GGUF id)
 #   RUNPOD_API_KEY       Runpod API key   (REQUIRED with --runpod; from the env or auto-loaded from the gitignored .run/.env)
-#   RUNPOD_ENDPOINT_ID   Runpod endpoint  (default c61ddfectykynd)
+#   RUNPOD_ENDPOINT_ID   Runpod endpoint  (default umleso1no2jn0y, the 8B abliterated driver)
 #   JUICE_URL            target base URL  (default http://localhost:3000)
 #   JUICE_NAME           container name   (default juiceshop-eval)
 #   JUICE_IMAGE          image            (default bkimminich/juice-shop:latest)
@@ -45,20 +51,36 @@ MODEL="${AIPENTEST_MODEL:-qwen3.5-9b-uncensored-hauhaucs-aggressive}"
 
 # Parse flags.
 RUNPOD=0
+DESTRUCTIVE=0
 for arg in "$@"; do
   case "$arg" in
     --runpod) RUNPOD=1 ;;
-    -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^#\{0,1\} \{0,1\}//'; exit 0 ;;
+    --destructive) DESTRUCTIVE=1 ;;
+    -h|--help) sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^#\{0,1\} \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
+
+# --destructive sends real attack payloads (SQLi login bypass, DOM-XSS sinks, etc.).
+# Only ever run it against the local, authorized, deliberately-vulnerable Juice Shop.
+# Hard-refuse any non-local target so a destructive run can never hit a real host.
+if [ "$DESTRUCTIVE" = 1 ]; then
+  case "$JUICE_URL" in
+    http://localhost:*|http://127.0.0.1:*|http://localhost/*|http://127.0.0.1/*|http://localhost|http://127.0.0.1)
+      : ;;
+    *)
+      echo "error: --destructive refuses a non-local target (JUICE_URL=$JUICE_URL)." >&2
+      echo "       active attack checks run only against the local authorized Juice Shop." >&2
+      exit 1 ;;
+  esac
+fi
 
 # --runpod: drive the eval from the Runpod Serverless endpoint instead of a local
 # LLM. The key is read ONLY from $RUNPOD_API_KEY and handed to the openai-compatible
 # provider via LMSTUDIO_KEY (the var the engagement template's api_key_env names).
 # An explicit AIPENTEST_BASE_URL / AIPENTEST_MODEL still wins, so --runpod can point
 # at a different endpoint or quant.
-RUNPOD_ENDPOINT_ID="${RUNPOD_ENDPOINT_ID:-c61ddfectykynd}"
+RUNPOD_ENDPOINT_ID="${RUNPOD_ENDPOINT_ID:-umleso1no2jn0y}"
 MODE_DESC="local LLM"
 if [ "$RUNPOD" = 1 ]; then
   if [ -z "${RUNPOD_API_KEY:-}" ]; then
@@ -68,7 +90,7 @@ if [ "$RUNPOD" = 1 ]; then
     exit 1
   fi
   BASE_URL="${AIPENTEST_BASE_URL:-https://api.runpod.ai/v2/${RUNPOD_ENDPOINT_ID}/openai/v1}"
-  MODEL="${AIPENTEST_MODEL:-HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_M}"
+  MODEL="${AIPENTEST_MODEL:-bartowski/mlabonne_Qwen3-8B-abliterated-GGUF:Q4_K_M}"
   LMSTUDIO_KEY="$RUNPOD_API_KEY"
   MODE_DESC="Runpod serverless ($RUNPOD_ENDPOINT_ID)"
 fi
@@ -131,6 +153,39 @@ open(sys.argv[1], "w").write(t)
 PY
 log "rendered config -> $CFG"
 
+# 3b) --destructive: open the 5 safety gates on the RENDERED config only (.run/ is
+# gitignored; the committed template stays safe/read-only). Without this overlay the
+# active/mutating checks (login-SQLi bypass, DOM-XSS) are proposed but never armed,
+# rejected by the model gate, or blocked by the read-only policy.
+if [ "$DESTRUCTIVE" = 1 ]; then
+  LOGIN_URL="$JUICE_URL/#/login" EMAIL_A="$EMAIL_A" PASS_A="$PASS_A" \
+  python3 - "$CFG" <<'PY'
+import os, re, sys
+p = sys.argv[1]; t = open(p).read()
+# Flip the gate flags wherever they sit (robust to template line order / values).
+t = re.sub(r'read_only:\s*true',                       'read_only: false',                      t)
+t = re.sub(r'allow_mutations:\s*false',                'allow_mutations: true',                 t)
+t = re.sub(r'allow_model_approved_mutations:\s*false', 'allow_model_approved_mutations: true',  t)
+t = re.sub(r'max_requests:\s*\d+',                     'max_requests: 900',                     t)
+# Arm destructive checks + wire the browser login so the deterministic login-SQLi
+# item is proposed and can be captured/replayed.
+if 'allow_destructive:' not in t:
+    t += '\nallow_destructive: true\n'
+if 'browser_login:' not in t:
+    t += (
+        'browser_login:\n'
+        f'  url: {os.environ["LOGIN_URL"]}\n'
+        f'  username: {os.environ["EMAIL_A"]}\n'
+        f'  password: {os.environ["PASS_A"]}\n'
+        '  user_field: "#email"\n'
+        '  pass_field: "#password"\n'
+        '  submit_field: "#loginButton"\n'
+    )
+open(p, 'w').write(t)
+PY
+  log "DESTRUCTIVE mode: 5 safety gates opened on the rendered config (active attack checks armed)"
+fi
+
 # 4) Build the binary and run the full autonomous pipeline.
 log "building aipentest"
 ( cd "$REPO_ROOT" && go build -o "$RUN_DIR/aipentest" ./cmd/aipentest )
@@ -152,6 +207,7 @@ if [ "$RUNPOD" = 1 ]; then
   fi
 fi
 
+[ "$DESTRUCTIVE" = 1 ] && MODE_DESC="$MODE_DESC, DESTRUCTIVE"
 log "running full pipeline: discover -> approve -> execute -> verify -> report (driver=$MODE_DESC, model=$MODEL)"
 "$RUN_DIR/aipentest" run --auto -workspace "$RUN_DIR/ws" -config "$CFG"
 
