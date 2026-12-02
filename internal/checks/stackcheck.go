@@ -109,6 +109,11 @@ var (
 
 // rootURL reduces target to scheme://host (dropping any path, query and
 // fragment), the web root the path-based probes attach to.
+// RootURL returns target reduced to the web root (scheme://host) that the
+// posture and stack checks probe, so a caller can collapse several targets on one
+// host to a single root. It is the exported form of rootURL.
+func RootURL(target string) string { return rootURL(target) }
+
 func rootURL(target string) string {
 	u, err := url.Parse(strings.TrimSpace(target))
 	if err != nil || u.Host == "" {

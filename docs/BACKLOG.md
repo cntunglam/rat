@@ -72,8 +72,6 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 ## Known residuals (from posture pack — A02/A05/A07 passive checks)
 
 v1 ships security-headers, cookie-security (anon + authenticated), and CORS as deterministic gated native checks. Deferred to v1.1 (whole-branch review D–J, 2026-11-29):
-- **ctx discarded (I):** posture `Run`/engine ignore ctx, so a cancelled execute still issues sweep GETs (bounded by the engine's client timeout). Add a ctx.Err() guard atop the sweep loop.
-- **Per-target not per-host proposals (J):** two targets on one host probe the same root twice (findings dedupe, but budget is spent twice). Collapse to per-host.
 - **cookie-no-samesite wording:** title/consequence say "missing SameSite"; imprecise for `SameSite=None` (present but unsafe). Cosmetic.
 
 ## Known residuals (from the SQLite audit log — v1)
