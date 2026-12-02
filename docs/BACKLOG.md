@@ -67,7 +67,11 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 ## Known residuals (from tech-stack fingerprinting)
 
 - **`kb.OpenMemory` not on-disk `patterns.db`:** the pipeline builds the knowledge base in-memory from the embedded seed; there is no operator-updatable `patterns.db` file (no config KB-path yet). v1 choice; add a config path + `kb.Open(path)` wiring if operator-tunable patterns become a requirement.
-- **Minor polish (M2–M5 from the whole-branch review):** exclusion model doesn't treat a framework as implying its language (php+spring edge); `profileForTarget` host/port fallback nondeterminism if a profile map held both `h` and `h:port` (recon keying avoids it today); stack-check proposals have no confidence floor (a conf-40 match still proposes, noise not risk); spurious "nuclei enrichment failed" warning on tech-less targets. *(Cosmetic, deferred.)*
+- **Minor polish (M2–M5 from the whole-branch review).** Reviewed 2026-12-03 during backlog cleanup:
+  - **M2 (deferred):** the exclusion model (`kb.ExcludePeerTags`) doesn't treat a framework as implying its language (php+spring edge). Deferred — it changes which techs survive and thus which gated checks run (a detection-coverage change), low value for the risk.
+  - **M3 (resolved):** `profileForTarget` host/port fallback nondeterminism — that function was refactored out; recon keying is the only path now, so there is nothing left to fix.
+  - **M4 (won't-fix):** stack-check proposals have no confidence floor. Deliberately NOT added — a floor drops a weakly-detected tech's check, reducing CHECK coverage (the wrong direction for the don't-miss ethos). The cost is bounded wasted GETs, not a false finding.
+  - **M5 (won't-fix):** the "nuclei enrichment failed" warning fires on a non-zero nuclei exit with no detections. nuclei's contract is exit-0-on-success regardless of matches, so a non-zero exit is a real error; suppressing the warning would hide genuine template/network failures. Kept.
 
 ## Known residuals (from posture pack — A02/A05/A07 passive checks)
 
