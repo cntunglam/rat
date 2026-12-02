@@ -29,6 +29,17 @@ const maxDepth = 2
 // this is detection, not logging.
 type SecretCandidate struct{ Value, Kind, SourceURL string }
 
+// Subresource is one external-capable <script src> or <link rel=stylesheet href>
+// tag observed in served HTML. URL is the raw src/href as written; Kind is
+// "script" or "stylesheet"; HasIntegrity is true when the tag carries a
+// non-empty integrity= attribute. The grader (checks.SRIFindings) decides which
+// of these are cross-origin and unprotected.
+type Subresource struct {
+	URL          string
+	Kind         string
+	HasIntegrity bool
+}
+
 // Surface is the discovered attack surface.
 type Surface struct {
 	Endpoints       []string
@@ -45,7 +56,10 @@ type HostSignals struct {
 	Cookies     []string
 	Metas       []string
 	ScriptSrcs  []string
-	FaviconHash string
+	// Subresources are the external-capable script/stylesheet tags seen in the
+	// served HTML, with their integrity-attribute presence; graded by SRIFindings.
+	Subresources []Subresource
+	FaviconHash  string
 	// ProbePaths lists framework-telltale paths that answered 200.
 	ProbePaths []string
 	// Soft404 is true when a random nonexistent path answered 200: the host
@@ -67,7 +81,40 @@ var (
 	metaContent  = regexp.MustCompile(`(?is)\bcontent\s*=\s*["']([^"']*)["']`)
 	scriptSrcRe  = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
 	cookieNameRe = regexp.MustCompile(`(?:^|, )([A-Za-z0-9_.\-]+)=`)
+
+	// SRI subresource capture: whole-tag sweeps plus per-attribute extractors.
+	scriptTagRe   = regexp.MustCompile(`(?is)<script\b[^>]*>`)
+	linkTagRe     = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+	srcAttrRe     = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']*)["']`)
+	hrefAttrRe    = regexp.MustCompile(`(?is)\bhref\s*=\s*["']([^"']*)["']`)
+	relAttrRe     = regexp.MustCompile(`(?is)\brel\s*=\s*["']([^"']*)["']`)
+	integrityRe   = regexp.MustCompile(`(?is)\bintegrity\s*=\s*["']([^"']*)["']`)
 )
+
+// tagHasIntegrity reports whether a tag carries a non-empty integrity attribute.
+// An empty integrity ("") gives no protection, so it counts as absent.
+func tagHasIntegrity(tag string) bool {
+	m := integrityRe.FindStringSubmatch(tag)
+	return m != nil && strings.TrimSpace(m[1]) != ""
+}
+
+// attrValue returns the first capture of re in tag, or "".
+func attrValue(re *regexp.Regexp, tag string) string {
+	if m := re.FindStringSubmatch(tag); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// addUniqueSub appends sub unless an entry with the same URL+Kind already exists.
+func addUniqueSub(list []Subresource, sub Subresource) []Subresource {
+	for _, x := range list {
+		if x.URL == sub.URL && x.Kind == sub.Kind {
+			return list
+		}
+	}
+	return append(list, sub)
+}
 
 func addUnique(list []string, v string) []string {
 	if v == "" {
@@ -131,6 +178,25 @@ func (c *collector) captureSignals(host string, headers map[string]string, body 
 		}
 		for _, m := range scriptSrcRe.FindAllStringSubmatch(body, -1) {
 			hs.ScriptSrcs = addUnique(hs.ScriptSrcs, m[1])
+		}
+		// SRI subresources: external-capable <script src> and
+		// <link rel=stylesheet href> tags, with integrity-attribute presence.
+		for _, tag := range scriptTagRe.FindAllString(body, -1) {
+			if src := attrValue(srcAttrRe, tag); src != "" {
+				hs.Subresources = addUniqueSub(hs.Subresources, Subresource{
+					URL: src, Kind: "script", HasIntegrity: tagHasIntegrity(tag),
+				})
+			}
+		}
+		for _, tag := range linkTagRe.FindAllString(body, -1) {
+			if !strings.Contains(strings.ToLower(attrValue(relAttrRe, tag)), "stylesheet") {
+				continue
+			}
+			if href := attrValue(hrefAttrRe, tag); href != "" {
+				hs.Subresources = addUniqueSub(hs.Subresources, Subresource{
+					URL: href, Kind: "stylesheet", HasIntegrity: tagHasIntegrity(tag),
+				})
+			}
 		}
 	}
 	c.out.Signals[host] = hs

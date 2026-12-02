@@ -149,6 +149,37 @@ func TestDiscover_CapturesHostSignals(t *testing.T) {
 	assert.Contains(t, sig.ScriptSrcs, "/wp-includes/js/jquery.js")
 }
 
+func TestCaptureSignals_Subresources(t *testing.T) {
+	body := `
+<script src="https://cdn.x/a.js"></script>
+<script src="https://cdn.x/b.js" integrity="sha384-abc"></script>
+<script src="/local.js"></script>
+<script>inline()</script>
+<script src="https://cdn.x/e.js" integrity=""></script>
+<script integrity="sha384-zzz" src="https://cdn.x/f.js"></script>
+<link rel="stylesheet" href="https://cdn.x/s.css">
+<link rel="stylesheet" href="https://cdn.x/t.css" integrity="sha256-xyz">
+<link href="https://cdn.x/u.css" rel="stylesheet preload">
+<link rel="preload" as="script" href="https://cdn.x/p.js">
+<link rel="icon" href="/favicon.ico">`
+	c := &collector{}
+	c.captureSignals("app.test", map[string]string{"Content-Type": "text/html"}, body, true)
+	subs := c.out.Signals["app.test"].Subresources
+	want := []Subresource{
+		{URL: "https://cdn.x/a.js", Kind: "script", HasIntegrity: false},
+		{URL: "https://cdn.x/b.js", Kind: "script", HasIntegrity: true},
+		{URL: "/local.js", Kind: "script", HasIntegrity: false},
+		{URL: "https://cdn.x/e.js", Kind: "script", HasIntegrity: false}, // empty integrity == absent
+		{URL: "https://cdn.x/f.js", Kind: "script", HasIntegrity: true},  // integrity before src
+		{URL: "https://cdn.x/s.css", Kind: "stylesheet", HasIntegrity: false},
+		{URL: "https://cdn.x/t.css", Kind: "stylesheet", HasIntegrity: true},
+		{URL: "https://cdn.x/u.css", Kind: "stylesheet", HasIntegrity: false}, // multi-value rel
+	}
+	// ElementsMatch asserts the exact set: inline script, preload, and icon
+	// link must NOT appear.
+	assert.ElementsMatch(t, want, subs)
+}
+
 func TestDiscover_FaviconProbeHashed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ICONBYTES")) })
