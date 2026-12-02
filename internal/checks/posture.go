@@ -21,7 +21,7 @@ import (
 // unset; the execute phase marks them active.
 type PostureCheck struct {
 	ID  string
-	Run func(ctx context.Context, eng *httpengine.Engine, target, accountID string) ([]finding.Finding, error)
+	Run func(ctx context.Context, eng *httpengine.Engine, target, accountID string, isProduction bool) ([]finding.Finding, error)
 }
 
 // PostureRegistry holds the built-in posture checks, keyed by CheckID.
@@ -135,7 +135,7 @@ var securityHeaderGaps = map[string]headerGap{
 
 // runSecurityHeaders GETs the web root and grades the response's security
 // headers. A non-2xx response is not applicable and yields no findings.
-func runSecurityHeaders(ctx context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
+func runSecurityHeaders(ctx context.Context, eng *httpengine.Engine, target, _ string, _ bool) ([]finding.Finding, error) {
 	ev, ok, err := postureProbe(ctx, eng, target, "", nil)
 	if err != nil || !ok {
 		return nil, err
@@ -263,7 +263,7 @@ var cookieGaps = map[string]cookieGap{
 // runCookieSecurity grades session-cookie flags on the anonymous root
 // response and, when accountID is set, on an authenticated one (cookies set
 // after login are the ones that matter). Non-2xx / auth-failed probes are N/A.
-func runCookieSecurity(ctx context.Context, eng *httpengine.Engine, target, accountID string) ([]finding.Finding, error) {
+func runCookieSecurity(ctx context.Context, eng *httpengine.Engine, target, accountID string, _ bool) ([]finding.Finding, error) {
 	accounts := []string{""}
 	if accountID != "" {
 		accounts = append(accounts, accountID)
@@ -336,7 +336,7 @@ const corsTestOrigin = "https://aipentest-cors-probe.example"
 
 // runCORS sends one GET to the web root with a foreign Origin header and
 // grades the Access-Control-Allow-* response. Non-2xx / auth-failed is N/A.
-func runCORS(ctx context.Context, eng *httpengine.Engine, target, _ string) ([]finding.Finding, error) {
+func runCORS(ctx context.Context, eng *httpengine.Engine, target, _ string, _ bool) ([]finding.Finding, error) {
 	ev, ok, err := postureProbe(ctx, eng, target, "", map[string]string{"Origin": corsTestOrigin})
 	if err != nil || !ok {
 		return nil, err

@@ -53,7 +53,7 @@ func TestSecurityHeaders_FlagsMissing(t *testing.T) {
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("ok"))
 	})
-	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base+"/some/path?q=1", "")
+	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base+"/some/path?q=1", "", false)
 	require.NoError(t, err)
 	got := classesOf(fs)
 	for _, c := range []string{"missing-csp", "missing-x-content-type-options", "missing-referrer-policy", "missing-x-frame-options", "missing-permissions-policy"} {
@@ -79,7 +79,7 @@ func TestSecurityHeaders_WeakNosniff(t *testing.T) {
 		w.Header().Set("X-Content-Type-Options", "sniff")
 		w.WriteHeader(200)
 	})
-	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.Contains(t, classesOf(fs), "missing-x-content-type-options")
 }
@@ -95,14 +95,14 @@ func TestSecurityHeaders_PresentHeadersNoFinding(t *testing.T) {
 		h.Set("Permissions-Policy", "geolocation=()")
 		w.WriteHeader(200)
 	})
-	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.Empty(t, fs)
 }
 
 func TestSecurityHeaders_HSTSNAOverHTTP(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
-	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.NotContains(t, classesOf(fs), "missing-hsts")
 
@@ -115,7 +115,7 @@ func TestSecurityHeaders_HSTSNAOverHTTP(t *testing.T) {
 func TestSecurityHeaders_AuthRequiredIsNA(t *testing.T) {
 	for _, code := range []int{401, 403} {
 		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) })
-		fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+		fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 		require.NoError(t, err, code)
 		assert.Empty(t, fs, code)
 	}
@@ -123,7 +123,7 @@ func TestSecurityHeaders_AuthRequiredIsNA(t *testing.T) {
 
 func TestSecurityHeaders_Non2xxIsNA(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
-	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+	fs, err := PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.Empty(t, fs)
 }
@@ -142,7 +142,7 @@ func cookieHandler(cookies ...string) http.HandlerFunc {
 func runCookies(t *testing.T, h http.HandlerFunc, acct string) ([]finding.Finding, string) {
 	t.Helper()
 	eng, base := engineFor(t, h)
-	fs, err := PostureRegistry["cookie-security"].Run(context.Background(), eng, base, acct)
+	fs, err := PostureRegistry["cookie-security"].Run(context.Background(), eng, base, acct, false)
 	require.NoError(t, err)
 	return fs, base
 }
@@ -269,7 +269,7 @@ func TestCookieSecurity_Non2xxNoFindings(t *testing.T) {
 func probeCORS(t *testing.T, h http.HandlerFunc) ([]finding.Finding, string) {
 	t.Helper()
 	eng, base := engineFor(t, h)
-	fs, err := PostureRegistry["cors"].Run(context.Background(), eng, base+"/p?q=1", "")
+	fs, err := PostureRegistry["cors"].Run(context.Background(), eng, base+"/p?q=1", "", false)
 	require.NoError(t, err)
 	return fs, base
 }
@@ -364,10 +364,10 @@ func loginRedirectHandler(w http.ResponseWriter, r *http.Request) {
 
 func TestPosture_GradesLoginRedirectLandingPage(t *testing.T) {
 	eng, base := engineFor(t, loginRedirectHandler)
-	fs, err := PostureRegistry["cookie-security"].Run(context.Background(), eng, base, "")
+	fs, err := PostureRegistry["cookie-security"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.Contains(t, classesOf(fs), "cookie-no-httponly")
-	fs, err = PostureRegistry["security-headers"].Run(context.Background(), eng, base, "")
+	fs, err = PostureRegistry["security-headers"].Run(context.Background(), eng, base, "", false)
 	require.NoError(t, err)
 	assert.Contains(t, classesOf(fs), "missing-csp")
 }
