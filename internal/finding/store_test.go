@@ -106,6 +106,38 @@ func TestStore_AddTwoUnverifiedFirstWins(t *testing.T) {
 	require.Equal(t, "first", l[0].Evidence[0].Note, "first unverified wins over a later unverified")
 }
 
+// TestStore_UpgradeSurvivesMarkActiveExcept locks the real discover->execute
+// sequence: a discover-phase unverified record is snapshotted into `keep`, then an
+// execute-phase native-verified finding upgrades it via Add, then
+// MarkActiveExcept(keep) runs. The upgraded finding keeps its ID, stays verified
+// (Unverified=false), and remains Active=false because its ID is in keep — the
+// shape partition() reports as proven via its !Active case (same as a floor
+// finding), so the proof is never lost or mis-tiered.
+func TestStore_UpgradeSurvivesMarkActiveExcept(t *testing.T) {
+	s := NewStore()
+	unv := sample()
+	unv.Unverified = true
+	unv.Verification = "concern"
+	id := s.Add(context.Background(), unv)
+
+	keep := map[string]bool{id: true} // discover snapshot, before execute
+
+	ver := sample() // execute-phase native-verified at the same class+endpoint
+	ver.Unverified = false
+	ver.Verification = "verified"
+	ver.Evidence[0].Note = "natively proven"
+	s.Add(context.Background(), ver)
+
+	s.MarkActiveExcept(keep)
+
+	l := s.List()
+	require.Len(t, l, 1)
+	require.Equal(t, id, l[0].ID, "the upgrade keeps the discover-era ID")
+	require.False(t, l[0].Unverified, "the proof survives the full sequence")
+	require.False(t, l[0].Active, "its ID is in keep, so it stays passive (proven floor shape)")
+	require.Equal(t, "natively proven", l[0].Evidence[0].Note)
+}
+
 func TestStore_ExportJSONRoundTrips(t *testing.T) {
 	s := NewStore()
 	s.Add(context.Background(), sample())
