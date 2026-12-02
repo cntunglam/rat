@@ -172,6 +172,13 @@ func (e *Engine) logHTTP(ctx context.Context, method, rawURL, token, outcome str
 }
 
 func (e *Engine) do(ctx context.Context, acct *config.Account, req Request) (ev finding.Evidence, err error) {
+	// A cancelled context must not consume budget: reserve() and the request come
+	// below, so a cancelled run would otherwise burn a request per call (and that
+	// spend persists across phases). Bail before any side effect, so no budget is
+	// reserved and no http event is logged.
+	if cerr := ctx.Err(); cerr != nil {
+		return finding.Evidence{}, cerr
+	}
 	method := strings.ToUpper(req.Method)
 	if method == "" {
 		method = http.MethodGet

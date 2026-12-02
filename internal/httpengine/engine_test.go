@@ -304,7 +304,9 @@ func TestEngine_RespectsContextCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	before := eng.RequestsUsed()
 	_, err := eng.DoAnonymous(ctx, Request{Method: "GET", URL: srv.URL})
 	require.Error(t, err, "a cancelled context must fail the request")
 	assert.Zero(t, atomic.LoadInt32(&hits), "a cancelled context must not reach the server")
+	assert.Equal(t, before, eng.RequestsUsed(), "a cancelled request must not consume budget")
 }
