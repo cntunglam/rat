@@ -204,7 +204,9 @@ func TestCookieSecurity_TwoCookiesBothReported(t *testing.T) {
 }
 
 func TestParseSetCookie_FlattenedWithExpires(t *testing.T) {
-	cs := parseSetCookie("sid=a; Expires=Wed, 21 Oct 2035 07:28:00 GMT; HttpOnly, token=b; Secure; SameSite=None")
+	// Two Set-Cookie lines joined with a newline (the engine's join). The comma in
+	// the Expires date stays inside the sid line and is never read as a boundary.
+	cs := parseSetCookie("sid=a; Expires=Wed, 21 Oct 2035 07:28:00 GMT; HttpOnly\ntoken=b; Secure; SameSite=None")
 	require.Len(t, cs, 2)
 	assert.Equal(t, "sid", cs[0].name)
 	assert.True(t, cs[0].httpOnly)
@@ -217,9 +219,10 @@ func TestParseSetCookie_FlattenedWithExpires(t *testing.T) {
 }
 
 func TestCookieSecurity_ParsesFlattenedMultiCookie(t *testing.T) {
-	// The engine joins repeated Set-Cookie headers into one ", "-joined value.
+	// The engine joins repeated Set-Cookie headers with a newline (one cookie per
+	// line), so the parser reads both cookies unambiguously.
 	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
-		Headers: map[string]string{"Set-Cookie": "sid=a; HttpOnly; SameSite=Lax, jwt=b; Path=/; SameSite=Lax"}}}
+		Headers: map[string]string{"Set-Cookie": "sid=a; HttpOnly; SameSite=Lax\njwt=b; Path=/; SameSite=Lax"}}}
 	fs := gradeCookies("http://a.test", ev)
 	require.Len(t, fs, 1)
 	assert.Equal(t, "cookie-no-httponly", fs[0].Class)
@@ -229,6 +232,32 @@ func TestCookieSecurity_ParsesFlattenedMultiCookie(t *testing.T) {
 func TestCookieSecurity_SecureNAOverHTTP(t *testing.T) {
 	fs, _ := runCookies(t, cookieHandler("sid=x; HttpOnly; SameSite=Lax"), "")
 	assert.Empty(t, fs)
+}
+
+// TestGradeCookies_CommaInSessionValue_NoFalseHigh pins posture-H: a comma inside
+// the session cookie's value must not be read as a cookie boundary that moves the
+// real cookie's flags onto a phantom cookie — which produced a false High (missing
+// HttpOnly/Secure) on a properly-flagged session cookie.
+func TestGradeCookies_CommaInSessionValue_NoFalseHigh(t *testing.T) {
+	ev := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"Set-Cookie": "session=a,b=c; HttpOnly; Secure; SameSite=Lax"}}}
+	assert.Empty(t, gradeCookies("https://app.test/", ev),
+		"a comma in the cookie value must not strip the session cookie's flags")
+}
+
+// TestCookieSecurity_RealMultiCookiePath drives two real Set-Cookie headers
+// through the engine (not a hand-built joined string), proving the engine's
+// newline join + the parser agree: both session cookies are graded.
+func TestCookieSecurity_RealMultiCookiePath(t *testing.T) {
+	fs, _ := runCookies(t, cookieHandler("sid=a; HttpOnly; SameSite=Lax", "jwt=b; Path=/; SameSite=Lax"), "")
+	var httpOnly string
+	for _, f := range fs {
+		if f.Class == "cookie-no-httponly" {
+			require.Empty(t, httpOnly, "only jwt should lack HttpOnly")
+			httpOnly = f.Endpoint
+		}
+	}
+	assert.Contains(t, httpOnly, "(cookie: jwt)", "only jwt lacks HttpOnly; sid keeps its flags")
 }
 
 func TestCookieSecurity_AuthProbeGradesPostLoginCookie(t *testing.T) {

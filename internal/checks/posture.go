@@ -205,25 +205,23 @@ type setCookie struct {
 	httpOnly, secure, sameSite bool
 }
 
-// parseSetCookie isolates each cookie in a Set-Cookie header value and reads
-// its flags. The engine flattens repeated headers by joining them with ", ",
-// so the value is split on commas and a piece starts a new cookie only when
-// its first attribute is name=value; a piece such as the tail of an Expires
-// date ("21 Oct 2035 07:28:00 GMT") has no "=" there and continues the
-// previous cookie.
+// parseSetCookie isolates each cookie in a Set-Cookie header value and reads its
+// flags. The engine joins repeated Set-Cookie headers with a newline (see
+// httpengine.flatten), so each line is exactly one cookie: splitting on "\n" is
+// unambiguous, and a comma in a cookie value or an Expires date stays inside its
+// line instead of being mistaken for a cookie boundary. A line whose first
+// attribute is not name=value (no "=") is not a cookie and is skipped.
 func parseSetCookie(v string) []setCookie {
 	var out []setCookie
-	for _, piece := range strings.Split(v, ",") {
-		attrs := strings.Split(piece, ";")
+	for _, line := range strings.Split(v, "\n") {
+		attrs := strings.Split(line, ";")
 		first := strings.TrimSpace(attrs[0])
-		if eq := strings.Index(first, "="); eq > 0 {
-			out = append(out, setCookie{name: strings.TrimSpace(first[:eq])})
-			attrs = attrs[1:]
-		} else if len(out) == 0 {
+		eq := strings.Index(first, "=")
+		if eq <= 0 {
 			continue
 		}
-		c := &out[len(out)-1]
-		for _, a := range attrs {
+		c := setCookie{name: strings.TrimSpace(first[:eq])}
+		for _, a := range attrs[1:] {
 			k := strings.ToLower(strings.TrimSpace(a))
 			if i := strings.Index(k, "="); i >= 0 {
 				name, val := strings.TrimSpace(k[:i]), strings.TrimSpace(k[i+1:])
@@ -240,6 +238,7 @@ func parseSetCookie(v string) []setCookie {
 				c.secure = true
 			}
 		}
+		out = append(out, c)
 	}
 	return out
 }

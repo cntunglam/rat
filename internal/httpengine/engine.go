@@ -238,7 +238,16 @@ func (e *Engine) do(ctx context.Context, acct *config.Account, req Request) (ev 
 func flatten(h http.Header) map[string]string {
 	out := make(map[string]string, len(h))
 	for k, v := range h {
-		out[k] = strings.Join(v, ", ")
+		// Set-Cookie is the one header where a comma join is lossy: a cookie's
+		// Expires date and its value can both contain commas, so comma-joining
+		// several Set-Cookie lines makes the cookie boundaries un-recoverable.
+		// Join on newline (which never appears unescaped in a header value) so a
+		// parser can split cookies unambiguously.
+		sep := ", "
+		if k == "Set-Cookie" {
+			sep = "\n"
+		}
+		out[k] = strings.Join(v, sep)
 	}
 	return out
 }

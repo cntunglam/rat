@@ -79,7 +79,6 @@ v1 ships security-headers, cookie-security (anon + authenticated), and CORS as d
 - **XFO vs CSP frame-ancestors (E):** `missing-x-frame-options` fires even when CSP carries `frame-ancestors` (equivalent clickjacking defense). Suppress XFO when CSP frame-ancestors is present.
 - **HSTS/Secure keyed on target scheme, not final URL (F):** an `http://` target that redirects to `https://` never gets HSTS/cookie-Secure grading. Key on the graded response's scheme.
 - **record_finding has no class enum (G):** a model finding using a posture class at the same root could pre-empt the sweep's native-verified one via Store first-wins dedupe (leaving Active+Unverified). Low probability; add a cheap guard or class-ownership note.
-- **Comma-in-cookie-value mis-split (H):** `parseSetCookie` can mis-split a cookie whose value contains a comma; blast radius is a possible false-positive High (Unverified:false). Use a stricter split.
 - **ctx discarded (I):** posture `Run`/engine ignore ctx, so a cancelled execute still issues sweep GETs (bounded by the engine's client timeout). Add a ctx.Err() guard atop the sweep loop.
 - **Per-target not per-host proposals (J):** two targets on one host probe the same root twice (findings dedupe, but budget is spent twice). Collapse to per-host.
 - **cookie-no-samesite wording:** title/consequence say "missing SameSite"; imprecise for `SameSite=None` (present but unsafe). Cosmetic.
