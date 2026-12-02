@@ -76,9 +76,7 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 ## Known residuals (from the SQLite audit log — v1)
 
 v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span tree) with an `aipentest log` viewer, default-on (`audit_log` opt-out). Deferred to v1.1 (whole-branch review, 2026-11-29):
-- **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`.
-- **`recover()` in `audit.Log` not exercised by a real panic:** both failure tests force a `sql` error (modernc returns an error, not a panic); add a test that forces an actual panic in the write path.
-- **Test gaps:** finding dedupe-no-event, `SpanFrom` `!ok` fallback, viewer parent-cycle drop.
+- **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`. Deferred — it rewires the engine's `do()` hot path (threading the decision reason and body sizes into the deferred logHTTP) for a marginal detail gain.
 
 ## Known residuals (from injection breadth + allow_destructive — A03, 2026-11-29)
 

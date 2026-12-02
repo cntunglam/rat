@@ -265,6 +265,31 @@ func TestStore_AddLogsFindingEvent(t *testing.T) {
 	require.Contains(t, e.Detail, "active")
 }
 
+// TestStore_DedupeDropLogsNoEvent pins that a deduped Add (same class+endpoint,
+// no upgrade) emits NO audit event — only a real add or an upgrade logs.
+func TestStore_DedupeDropLogsNoEvent(t *testing.T) {
+	s := NewStore()
+	sink := &fakeSink{}
+	s.SetAudit(sink)
+	ctx := context.Background()
+	s.Add(ctx, sample())
+	s.Add(ctx, sample()) // same key, not verified vs verified -> dedupe drop
+	require.Len(t, sink.events, 1, "a dedupe drop must log nothing")
+}
+
+// TestStore_AddFallsBackToUnknownPhase pins the SpanFrom !ok fallback: when ctx
+// carries no span, the finding event uses a fresh span with phase "unknown" rather
+// than being dropped.
+func TestStore_AddFallsBackToUnknownPhase(t *testing.T) {
+	s := NewStore()
+	sink := &fakeSink{}
+	s.SetAudit(sink)
+	s.Add(context.Background(), sample()) // no span on ctx
+	require.Len(t, sink.events, 1)
+	require.Equal(t, "unknown", sink.events[0].Phase)
+	require.NotEmpty(t, sink.events[0].SpanID, "a fallback span id is still assigned")
+}
+
 func TestStore_AddNoSinkUnchanged(t *testing.T) {
 	s := NewStore()
 	// No sink set: Add behaves exactly as today (dedupe + ID assignment).

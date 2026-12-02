@@ -284,3 +284,17 @@ func TestOpen_RechmodsExistingWorldReadableDB(t *testing.T) {
 		t.Errorf("existing audit.db perm = %o, want 600", got)
 	}
 }
+
+// TestLog_RecoversFromWritePathPanic forces an ACTUAL panic in the write path (a
+// nil db makes Exec nil-deref), distinct from the sql-error paths the other tests
+// cover, and confirms Log recovers rather than propagating it (Log must never
+// panic out — audit is best-effort and must never crash the engagement).
+func TestLog_RecoversFromWritePathPanic(t *testing.T) {
+	l := &Log{} // db is nil: the INSERT Exec will nil-dereference and panic
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Log must recover its own panic, but it propagated: %v", r)
+		}
+	}()
+	l.Log(Event{Phase: "p", Kind: "k", Summary: "s"})
+}
