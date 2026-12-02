@@ -76,11 +76,13 @@ var probePaths = []string{"/wp-login.php", "/wp-json/", "/administrator/", "/act
 var probeCost = 2 + len(probePaths)
 
 var (
-	metaTagRe    = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
-	metaNameRe   = regexp.MustCompile(`(?is)\bname\s*=\s*["']generator["']`)
-	metaContent  = regexp.MustCompile(`(?is)\bcontent\s*=\s*["']([^"']*)["']`)
-	scriptSrcRe  = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
-	cookieNameRe = regexp.MustCompile(`(?:^|, )([A-Za-z0-9_.\-]+)=`)
+	metaTagRe   = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	metaNameRe  = regexp.MustCompile(`(?is)\bname\s*=\s*["']generator["']`)
+	metaContent = regexp.MustCompile(`(?is)\bcontent\s*=\s*["']([^"']*)["']`)
+	scriptSrcRe = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
+	// The engine joins repeated Set-Cookie headers with a newline (httpengine.flatten),
+	// and older callers may still pass a ", "-joined value, so accept either boundary.
+	cookieNameRe = regexp.MustCompile(`(?:^|[,\n]\s?)([A-Za-z0-9_.\-]+)=`)
 
 	// SRI subresource capture. The whole-tag sweeps are quote-aware so a '>'
 	// inside an attribute value (e.g. onload="a>b") does not truncate the tag.

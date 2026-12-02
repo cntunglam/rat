@@ -377,3 +377,31 @@ func TestAddUniqueSub_MixedIntegrityKeepsWorse(t *testing.T) {
 		}
 	}
 }
+
+// TestDiscover_CapturesAllCookieNames pins the fix for the Set-Cookie newline-join
+// regression: when a host sets several cookies on one response (engine flattens
+// them with "\n"), recon must harvest EVERY cookie name, not just the first — the
+// cookie names feed tech-fingerprint signatures, so dropping later cookies
+// (e.g. JSESSIONID behind a session cookie) silently misses a tech profile.
+func TestDiscover_CapturesAllCookieNames(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "a"})
+		http.SetCookie(w, &http.Cookie{Name: "csrftoken", Value: "b"})
+		http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "c"})
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	sig := s.Signals[hostOf(t, srv.URL)]
+	assert.Contains(t, sig.Cookies, "sid")
+	assert.Contains(t, sig.Cookies, "csrftoken")
+	assert.Contains(t, sig.Cookies, "JSESSIONID", "a cookie after the first must still be harvested")
+}
