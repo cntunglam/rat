@@ -194,7 +194,7 @@ func (e *Engine) do(ctx context.Context, acct *config.Account, req Request) (ev 
 		}
 		return finding.Evidence{}, fmt.Errorf("%w: %s", ErrBlocked, d.Reason)
 	}
-	hr, err := http.NewRequest(method, req.URL, strings.NewReader(req.Body))
+	hr, err := http.NewRequestWithContext(ctx, method, req.URL, strings.NewReader(req.Body))
 	if err != nil {
 		return finding.Evidence{}, err
 	}

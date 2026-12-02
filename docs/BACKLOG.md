@@ -82,7 +82,6 @@ v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span 
 - **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`.
 - **`recover()` in `audit.Log` not exercised by a real panic:** both failure tests force a `sql` error (modernc returns an error, not a panic); add a test that forces an actual panic in the write path.
 - **Test gaps:** finding dedupe-no-event, `SpanFrom` `!ok` fallback, viewer parent-cycle drop.
-- **Honoring ctx cancellation in the engine** (RA-cancellation) remains the separate deferred item — would close the pre-existing "ctx discarded" residual.
 
 ## Known residuals (from injection breadth + allow_destructive — A03, 2026-11-29)
 

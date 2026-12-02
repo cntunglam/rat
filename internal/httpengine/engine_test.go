@@ -289,3 +289,22 @@ func TestEngine_BlockedRequestLogged(t *testing.T) {
 	assert.Equal(t, "blocked", s.ev[0].Outcome)
 	assert.Equal(t, "GET blocked", s.ev[0].Summary)
 }
+
+// TestEngine_RespectsContextCancellation pins the RA-cancellation fix: the engine
+// must build requests with the context, so a cancelled context aborts the request
+// instead of still dialing the target (the old http.NewRequest ignored ctx).
+func TestEngine_RespectsContextCancellation(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	eng := New(nil, policy.New(config.Scope{InScope: []string{u.Hostname()}}, config.PolicyConfig{}), 100)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := eng.DoAnonymous(ctx, Request{Method: "GET", URL: srv.URL})
+	require.Error(t, err, "a cancelled context must fail the request")
+	assert.Zero(t, atomic.LoadInt32(&hits), "a cancelled context must not reach the server")
+}
