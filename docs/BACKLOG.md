@@ -77,7 +77,6 @@ v1 ships security-headers, cookie-security (anon + authenticated), and CORS as d
 ## Known residuals (from the SQLite audit log — v1)
 
 v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span tree) with an `aipentest log` viewer, default-on (`audit_log` opt-out). Deferred to v1.1 (whole-branch review, 2026-11-29):
-- **Results-gate decision not logged in `run` mode:** `runPipeline` handles ReviewResults inline (never calls `runVerify`), so an autonomous `run` records no `verify` phase event or results-gate event (the plan-approve gate IS logged). Emit a results-gate event there.
 - **Deterministic posture sweep has no per-check child span (RA6 deviation):** `runPostureChecks` passes the phase ctx straight through, so posture findings/http sit flat under the phase instead of a per-check span (stack/DOM checks via `dispatch` do get child spans). Open a child span per posture check.
 - **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`.
 - **`recover()` in `audit.Log` not exercised by a real panic:** both failure tests force a `sql` error (modernc returns an error, not a panic); add a test that forces an actual panic in the write path.
