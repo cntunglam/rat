@@ -3,6 +3,7 @@ package checks
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/lamcao/aipentest/internal/finding"
@@ -482,4 +483,25 @@ func TestCookieSecurity_AuthFailedIsNA(t *testing.T) {
 		}, "alice")
 		assert.Empty(t, fs, code)
 	}
+}
+
+// TestCookieSecurity_SameSiteNoneWording pins the posture cosmetic fix: a session
+// cookie with SameSite=None is PRESENT-but-unsafe (CSRF-exposed), not "missing
+// SameSite", so the finding's wording must name SameSite=None rather than claim it
+// is absent. A cookie with no SameSite at all keeps the "missing" wording.
+func TestCookieSecurity_SameSiteNoneWording(t *testing.T) {
+	none := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"Set-Cookie": "sid=x; HttpOnly; Secure; SameSite=None"}}}
+	fs := gradeCookies("https://a.test", none)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "cookie-no-samesite", fs[0].Class)
+	assert.Contains(t, fs[0].Title, "None", "the title must name SameSite=None, not call it missing")
+	assert.NotContains(t, fs[0].Title, "missing", "SameSite=None is present, not missing")
+	assert.Contains(t, strings.ToLower(fs[0].Consequence), "none")
+
+	absent := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{"Set-Cookie": "sid=x; HttpOnly; Secure"}}}
+	af := gradeCookies("https://a.test", absent)
+	require.Len(t, af, 1)
+	assert.Contains(t, af[0].Title, "missing", "a cookie with no SameSite keeps the missing wording")
 }

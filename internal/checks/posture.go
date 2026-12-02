@@ -254,9 +254,11 @@ var sessionCookieNames = map[string]bool{
 }
 
 // setCookie is one parsed Set-Cookie value reduced to what the check grades.
+// sameSiteNone records an explicit SameSite=None (present but CSRF-unsafe), which
+// is graded like a missing SameSite but with present-but-unsafe wording.
 type setCookie struct {
-	name                       string
-	httpOnly, secure, sameSite bool
+	name                                     string
+	httpOnly, secure, sameSite, sameSiteNone bool
 }
 
 // parseSetCookie isolates each cookie in a Set-Cookie header value and reads its
@@ -280,8 +282,13 @@ func parseSetCookie(v string) []setCookie {
 			if i := strings.Index(k, "="); i >= 0 {
 				name, val := strings.TrimSpace(k[:i]), strings.TrimSpace(k[i+1:])
 				// Only Lax/Strict protect against CSRF; None (or junk) does not.
-				if name == "samesite" && (val == "lax" || val == "strict") {
-					c.sameSite = true
+				if name == "samesite" {
+					switch val {
+					case "lax", "strict":
+						c.sameSite = true
+					case "none":
+						c.sameSiteNone = true
+					}
 				}
 				continue
 			}
@@ -372,13 +379,21 @@ func gradeCookies(target string, ev finding.Evidence) []finding.Finding {
 		}
 		for _, class := range classes {
 			m := cookieGaps[class]
+			title, consequence, remediation := m.title, m.consequence, m.remediation
+			// SameSite=None is present but CSRF-unsafe: the generic "missing
+			// SameSite" wording is inaccurate, so name the None value instead.
+			if class == "cookie-no-samesite" && c.sameSiteNone {
+				title = "Session cookie uses SameSite=None"
+				consequence = "The session cookie is set with SameSite=None, so the browser attaches it to cross-site requests, which enables cross-site request forgery."
+				remediation = "Set SameSite=Lax (or Strict) on the session cookie unless cross-site delivery is genuinely required."
+			}
 			out = append(out, finding.Finding{
-				Title:       m.title + " (" + c.name + ")",
+				Title:       title + " (" + c.name + ")",
 				Class:       class,
 				Severity:    m.severity,
 				Endpoint:    rootURL(target) + " (cookie: " + c.name + ")",
-				Consequence: m.consequence,
-				Remediation: m.remediation,
+				Consequence: consequence,
+				Remediation: remediation,
 				Evidence:    []finding.Evidence{ev},
 				Unverified:  false,
 			})
