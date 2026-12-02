@@ -282,6 +282,40 @@ func captured(body string) finding.CapturedResponse {
 
 // assertNoToken fails if the real token (or its signature segment) leaks into any
 // finding field or evidence entry.
+// TestJWTForgery_ReflectedTokenScrubbed pins the v1a residual fix: a target that
+// echoes the submitted token in its response body must not leak the real or forged
+// token into the stored evidence. The scrub replaces every known token value, so
+// no JWT (all start with the base64 header "eyJ") survives in any evidence body.
+func TestJWTForgery_ReflectedTokenScrubbed(t *testing.T) {
+	real := makeHS256(map[string]any{"sub": "alice", "role": "user"}, strongSecret)
+	// The endpoint echoes the user's canonical (real) session token in its body,
+	// identically for the real and the alg:none-forged token (same alice claims),
+	// so the oracle still matches and a finding fires — with the real token in the
+	// stored body unless it is scrubbed.
+	eng, base := engineForServer(t, func(w http.ResponseWriter, r *http.Request) {
+		tok := tokenFrom(r)
+		j, err := parseJWT(tok)
+		if err != nil {
+			reject(w)
+			return
+		}
+		if isAlgNone(j) || validHS256(j, strongSecret) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"user":"alice","sessionToken":"` + real + `"}`))
+			return
+		}
+		reject(w)
+	})
+
+	f, err := CheckJWTForgery(context.Background(), eng, base+"/me", real, headerLoc)
+	require.NoError(t, err)
+	require.Equal(t, "jwt-forgery", f.Class)
+	assertNoToken(t, f, real)
+	for _, ev := range f.Evidence {
+		assert.NotContains(t, ev.Response.Body, "eyJ", "no reflected JWT (real or forged) may survive in an evidence body")
+	}
+}
+
 func assertNoToken(t *testing.T, f finding.Finding, token string) {
 	t.Helper()
 	sig := sigSegOf(token)

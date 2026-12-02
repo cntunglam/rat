@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
 	"github.com/lamcao/aipentest/internal/httpengine"
@@ -122,7 +123,7 @@ func CheckJWTForgery(ctx context.Context, eng *httpengine.Engine, target, realTo
 			return finding.Finding{}, err
 		}
 		if bodyShapeEquivalent(authed.Response, forged.Response) {
-			return forgeryFinding(target, a, authed, unauth, junk, forged), nil
+			return forgeryFinding(target, realToken, a, authed, unauth, junk, forged), nil
 		}
 	}
 
@@ -183,8 +184,13 @@ func bumpClaim(v any) any {
 // records the proof (authed vs forged match, unauth + junk rejected) WITHOUT the
 // token value: evidence carries only method, redacted URL, and response status +
 // body.
-func forgeryFinding(target string, a forgeryAttempt, authed, unauth, junk, forged finding.Evidence) finding.Finding {
+func forgeryFinding(target, realToken string, a forgeryAttempt, authed, unauth, junk, forged finding.Evidence) finding.Finding {
 	red := llm.RedactURL(target)
+	// A target may reflect the submitted or a canonical token in its response body
+	// (an echo/debug endpoint, or a profile that returns the user's session token).
+	// Scrub the real and the accepted forged token from every stored body so no
+	// token value is persisted in evidence.
+	toks := []string{realToken, a.token}
 	return finding.Finding{
 		Title:       forgeryTitle(a.class),
 		Class:       "jwt-forgery",
@@ -193,10 +199,10 @@ func forgeryFinding(target string, a forgeryAttempt, authed, unauth, junk, forge
 		Consequence: forgeryConsequence(a.class),
 		Remediation: "Verify the JWT signature with a strong secret or asymmetric key on every request, reject the \"none\" algorithm, and pin the expected algorithm. Treat any token whose signature does not verify as unauthenticated.",
 		Evidence: []finding.Evidence{
-			redactedEvidence("authenticated probe with the real token returned success-shaped data", red, authed),
-			redactedEvidence("unauthenticated probe (no token) was rejected", red, unauth),
-			redactedEvidence("junk-token probe was rejected", red, junk),
-			redactedEvidence("forged token ("+a.class+") was accepted: response is body-shape-equivalent to the authenticated response", red, forged),
+			redactedEvidence("authenticated probe with the real token returned success-shaped data", red, authed, toks...),
+			redactedEvidence("unauthenticated probe (no token) was rejected", red, unauth, toks...),
+			redactedEvidence("junk-token probe was rejected", red, junk, toks...),
+			redactedEvidence("forged token ("+a.class+") was accepted: response is body-shape-equivalent to the authenticated response", red, forged, toks...),
 		},
 	}
 }
@@ -223,13 +229,26 @@ func weakSecretConcern(target string) finding.Finding {
 
 // redactedEvidence captures a probe's outcome without leaking the token: the
 // request is reduced to method + redacted URL (no Authorization/Cookie header),
-// and only the response status and body are kept.
-func redactedEvidence(note, redactedURL string, ev finding.Evidence) finding.Evidence {
+// and only the response status and body are kept — with any of the sensitive
+// token values scrubbed from the body, since a reflecting endpoint can echo a
+// token into the response.
+func redactedEvidence(note, redactedURL string, ev finding.Evidence, scrub ...string) finding.Evidence {
 	return finding.Evidence{
 		Request:  finding.CapturedRequest{Method: "GET", URL: redactedURL},
-		Response: finding.CapturedResponse{Status: ev.Response.Status, Body: ev.Response.Body},
+		Response: finding.CapturedResponse{Status: ev.Response.Status, Body: scrubTokens(ev.Response.Body, scrub)},
 		Note:     note,
 	}
+}
+
+// scrubTokens replaces every non-empty token value in s with a marker, so a
+// reflected real or forged JWT is never persisted in stored evidence.
+func scrubTokens(s string, toks []string) string {
+	for _, t := range toks {
+		if t != "" {
+			s = strings.ReplaceAll(s, t, "[REDACTED jwt]")
+		}
+	}
+	return s
 }
 
 func forgeryTitle(class string) string {
