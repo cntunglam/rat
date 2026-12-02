@@ -118,7 +118,7 @@ func TestCheckRateLimit_NoThrottle_Finding(t *testing.T) {
 	eng, base := rlEngine(t, 100, config.PolicyConfig{}, rejectValidates(&reached, &mu))
 	cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
 
-	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	f, err := CheckRateLimit(context.Background(), eng, cap, findingOpts())
 	require.NoError(t, err)
 	assert.Equal(t, "missing-rate-limit", f.Class)
 	assert.Equal(t, "medium", f.Severity)
@@ -299,7 +299,7 @@ func TestCheckRateLimit_NonEmailUsername_ShapePreserved(t *testing.T) {
 		UserField: "username", SubmittedUser: "alice",
 	}
 
-	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	f, err := CheckRateLimit(context.Background(), eng, cap, findingOpts())
 	require.NoError(t, err)
 	assert.Equal(t, "missing-rate-limit", f.Class)
 	assert.False(t, f.Unverified)
@@ -314,7 +314,7 @@ func TestCheckRateLimit_EvidenceRedacted(t *testing.T) {
 	eng, base := rlEngine(t, 100, config.PolicyConfig{}, rejectValidates(&reached, &mu))
 	cap := jsonLogin(base+"/login", "alice@shop.test", "sup3r-s3cret-pw", "csrf-TOKEN-9f3a")
 
-	f, err := CheckRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	f, err := CheckRateLimit(context.Background(), eng, cap, findingOpts())
 	require.NoError(t, err)
 	require.Equal(t, "missing-rate-limit", f.Class)
 	require.False(t, f.Unverified)
@@ -414,7 +414,7 @@ func TestCheckResetRateLimit_NoThrottle_Finding(t *testing.T) {
 	eng, base := rlEngine(t, 100, config.PolicyConfig{}, resetEnumerates(&bodies, &mu))
 	cap := jsonReset(base+"/account/reset", "alice@shop.test", "tok-xyz")
 
-	f, err := CheckResetRateLimit(context.Background(), eng, cap, DefaultRateLimitOptions())
+	f, err := CheckResetRateLimit(context.Background(), eng, cap, findingOpts())
 	require.NoError(t, err)
 	assert.Equal(t, "missing-rate-limit-reset", f.Class, "the reset finding carries its OWN class, distinct from login")
 	assert.Equal(t, "medium", f.Severity)
@@ -657,7 +657,7 @@ func regUniqueness(counter *int, mu *sync.Mutex) http.HandlerFunc {
 func TestCheckRegistrationRateLimit_NoThrottle_Finding(t *testing.T) {
 	var mu sync.Mutex
 	var reached int
-	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0}
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0, now: flatClock()}
 	eng, base := rlEngine(t, 100, config.PolicyConfig{}, regUniqueness(&reached, &mu))
 	cap := regCapture(base+"/register", "alice@shop.test")
 
@@ -966,4 +966,77 @@ func TestThrottleSignal(t *testing.T) {
 	evClean := finding.Evidence{Response: finding.CapturedResponse{Status: 401, Body: "invalid email or password"}}
 	ok, _ = throttleSignal(evClean, 11*time.Millisecond, 10*time.Millisecond, 3.0)
 	assert.False(t, ok)
+}
+
+// --- clock seam (deterministic latency heuristic) ----------------------------
+
+// flatClock returns a clock that never advances, so the latency-climb throttle
+// heuristic sees zero elapsed on every attempt and can never fire. The
+// finding-expecting tests inject it so sub-millisecond httptest baselines under
+// parallel load are not misread as a server-side brake — the pre-v1.1c flake.
+func flatClock() func() time.Time {
+	t := time.Unix(1700000000, 0)
+	return func() time.Time { return t }
+}
+
+// steppedClock yields base+stamps[i] on the i-th call (last value repeats once
+// exhausted). The replay loop calls the clock twice per attempt: start, then the
+// instant used for elapsed.
+func steppedClock(stamps ...time.Duration) func() time.Time {
+	base := time.Unix(1700000000, 0)
+	i := 0
+	return func() time.Time {
+		d := stamps[len(stamps)-1]
+		if i < len(stamps) {
+			d = stamps[i]
+		}
+		i++
+		return base.Add(d)
+	}
+}
+
+// findingOpts returns the default options with a flat clock injected, for tests
+// that must deterministically reach the "no brake → finding" outcome.
+func findingOpts() RateLimitOptions {
+	o := DefaultRateLimitOptions()
+	o.now = flatClock()
+	return o
+}
+
+// TestRateLimit_ClockSeam pins the latency-heuristic contract deterministically:
+// a flat clock (zero elapsed) never trips the brake, so a no-throttle server
+// yields the finding; a genuine 3x latency climb DOES trip it, suppressing the
+// finding (brake suspected — the conservative, under-report direction). Production
+// leaves opts.now nil and uses the real clock, so neither path changes.
+func TestRateLimit_ClockSeam(t *testing.T) {
+	t.Run("flat clock never trips the brake", func(t *testing.T) {
+		var mu sync.Mutex
+		var reached int
+		eng, base := rlEngine(t, 100, config.PolicyConfig{}, rejectValidates(&reached, &mu))
+		cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+		o := RateLimitOptions{N: 4, LatencyFactor: 3.0, now: flatClock()}
+		f, err := CheckRateLimit(context.Background(), eng, cap, o)
+		require.NoError(t, err)
+		assert.Equal(t, "missing-rate-limit", f.Class)
+		assert.False(t, f.Unverified)
+		assert.Len(t, f.Evidence, o.N)
+	})
+
+	t.Run("real latency climb suppresses the finding", func(t *testing.T) {
+		var mu sync.Mutex
+		var reached int
+		eng, base := rlEngine(t, 100, config.PolicyConfig{}, rejectValidates(&reached, &mu))
+		cap := jsonLogin(base+"/login", "alice@shop.test", "realpass", "tok-xyz")
+
+		// Per attempt the clock is read twice (start, elapsed-end). Attempt 0:
+		// 0→10ms (baseline 10ms). Attempt 1: 10→11ms. Attempt 2: 11→41ms = 30ms
+		// elapsed ≥ 3×baseline → the latency signal fires on attempt 2.
+		ms := time.Millisecond
+		o := RateLimitOptions{N: 6, LatencyFactor: 3.0,
+			now: steppedClock(0, 10*ms, 10*ms, 11*ms, 11*ms, 41*ms)}
+		f, err := CheckRateLimit(context.Background(), eng, cap, o)
+		require.NoError(t, err)
+		assert.Equal(t, finding.Finding{}, f, "a latency climb must suppress the finding (brake suspected)")
+	})
 }

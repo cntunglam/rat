@@ -134,10 +134,10 @@ func TestCheckRegistrationRateLimitLive_CapturesAndFinds(t *testing.T) {
 	mu.Unlock()
 	assert.Equal(t, 1, afterCapture, "the real form submit should reach /register exactly once")
 
-	// A high LatencyFactor isolates this test from the latency-climb heuristic
-	// (which has its own unit tests and a known sub-ms-baseline flake); here we are
-	// proving the duplicate-identity capture/replay/finding path.
-	opts := RateLimitOptions{N: 5, LatencyFactor: 50.0}
+	// A flat clock isolates this test from the latency-climb heuristic (which has
+	// its own unit tests); here we prove the duplicate-identity capture/replay/
+	// finding path, deterministically free of the sub-ms-baseline flake.
+	opts := RateLimitOptions{N: 5, LatencyFactor: 3.0, now: flatClock()}
 	f, err := CheckRegistrationRateLimit(context.Background(), eng, *cap, opts)
 	require.NoError(t, err)
 

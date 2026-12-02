@@ -24,6 +24,11 @@ import (
 type RateLimitOptions struct {
 	N             int
 	LatencyFactor float64
+	// now is a clock seam for tests; nil means time.Now. Production always leaves
+	// it nil (DefaultRateLimitOptions). It lets a test feed deterministic
+	// per-attempt timing so the latency-climb heuristic cannot flake on
+	// sub-millisecond httptest baselines under parallel load.
+	now func() time.Time
 }
 
 // DefaultRateLimitOptions returns the standard settings: 12 attempts, and a 3x
@@ -388,12 +393,16 @@ func rateLimitReplay(ctx context.Context, eng *httpengine.Engine, method, rawURL
 	}
 
 	// 3. Replay N failed logins, watching for the first throttle signal.
+	nowFn := opts.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	var baseline time.Duration
 	proof := make([]finding.Evidence, 0, opts.N)
 	for i := 0; i < opts.N; i++ {
-		start := time.Now()
+		start := nowFn()
 		ev, err := replayLogin(ctx, eng, method, rawURL, headers, badBody)
-		elapsed := time.Since(start)
+		elapsed := nowFn().Sub(start)
 		if err != nil {
 			return rateLimitConcern(kind, red, "the replay was aborted before completing all attempts ("+concernReason(err)+"), so the absence of rate-limiting is unproven"), nil
 		}
