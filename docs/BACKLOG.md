@@ -66,7 +66,6 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 
 ## Known residuals (from tech-stack fingerprinting)
 
-- **History bodies for `exposed-config`/`exposed-vcs` not markered:** `history.evidenceText` replaces `exposed-secret`/`exposed-secret-source` bodies with a marker, but `/actuator/env` (`exposed-config`) and `.git/config` (`exposed-vcs`) bodies are only `llm.Redact`-masked — a secrets-bearing actuator/env body with unusually-keyed values could persist partially. Keyed values (`password=`/`secret=`/…) are caught. *(Whole-branch review, deferred; bounded.)*
 - **`kb.OpenMemory` not on-disk `patterns.db`:** the pipeline builds the knowledge base in-memory from the embedded seed; there is no operator-updatable `patterns.db` file (no config KB-path yet). v1 choice; add a config path + `kb.Open(path)` wiring if operator-tunable patterns become a requirement.
 - **Minor polish (M2–M5 from the whole-branch review):** exclusion model doesn't treat a framework as implying its language (php+spring edge); `profileForTarget` host/port fallback nondeterminism if a profile map held both `h` and `h:port` (recon keying avoids it today); stack-check proposals have no confidence floor (a conf-40 match still proposes, noise not risk); spurious "nuclei enrichment failed" warning on tech-less targets. *(Cosmetic, deferred.)*
 

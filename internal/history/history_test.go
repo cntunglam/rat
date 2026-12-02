@@ -122,3 +122,35 @@ func TestHistory_MasksSecretsFileBody(t *testing.T) {
 	}
 	assert.Contains(t, ev, "[REDACTED secrets-file body]")
 }
+
+// A spring /actuator/env dump (exposed-config) and a .git/config (exposed-vcs)
+// are secrets-bearing bodies with unusually-keyed values that llm.Redact's narrow
+// key regexes miss, so the durable row must store the marker, not a masked body.
+func TestHistory_MasksConfigAndVCSBodies(t *testing.T) {
+	cases := []struct {
+		name, class, body, leak string
+	}{
+		{"actuator-env", "exposed-config",
+			`{"myCustomCreds":"supersecretvalue123","db.conn":"host=db pass=unkeyedpw99"}`, "unkeyedpw99"},
+		{"git-config", "exposed-vcs",
+			"[remote \"origin\"]\n\turl = https://ci:gittoken123abc@github.com/acme/app\n", "gittoken123abc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := open(t)
+			f := finding.Finding{
+				Title: "Exposed " + tc.class, Class: tc.class, Severity: "high",
+				Endpoint: "https://x.example.com/probe",
+				Evidence: []finding.Evidence{{
+					Request:  finding.CapturedRequest{Method: "GET", URL: "https://x.example.com/probe"},
+					Response: finding.CapturedResponse{Status: 200, Body: tc.body},
+				}},
+			}
+			require.NoError(t, h.Append(Engagement{Name: "e", Target: "t", Outcome: "o"}, nil, []finding.Finding{f}))
+			var ev string
+			require.NoError(t, h.db.QueryRow(`SELECT evidence FROM findings`).Scan(&ev))
+			assert.NotContains(t, ev, tc.leak, "an unusually-keyed secret in a %s body must never be stored", tc.class)
+			assert.Contains(t, ev, "[REDACTED secrets-file body]")
+		})
+	}
+}

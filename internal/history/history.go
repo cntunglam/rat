@@ -74,9 +74,18 @@ func mask(s string) string { return llm.Redact(s) }
 const secretBodyMarker = "[REDACTED secrets-file body]"
 
 // isSecretExposureClass reports whether a finding's class means its evidence
-// body is itself a secret (so the body must be stored as a marker, not masked).
+// body is itself a secret or secrets-bearing (so the body must be stored as a
+// marker, not masked): a harvested .env / frontend secret (exposed-secret,
+// exposed-secret-source), a spring /actuator/env dump (exposed-config), or a
+// .git/config (exposed-vcs). The config/VCS bodies carry unusually-keyed
+// credentials — custom env keys, a credential-bearing remote URL — that
+// llm.Redact's narrow value regexes do not reliably mask.
 func isSecretExposureClass(class string) bool {
-	return class == "exposed-secret" || class == "exposed-secret-source"
+	switch class {
+	case "exposed-secret", "exposed-secret-source", "exposed-config", "exposed-vcs":
+		return true
+	}
+	return false
 }
 
 // evidenceText renders evidence as masked text. Header values are redacted by
