@@ -71,11 +71,7 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
   - **M2 (deferred):** the exclusion model (`kb.ExcludePeerTags`) doesn't treat a framework as implying its language (php+spring edge). Deferred — it changes which techs survive and thus which gated checks run (a detection-coverage change), low value for the risk.
   - **M3 (resolved):** `profileForTarget` host/port fallback nondeterminism — that function was refactored out; recon keying is the only path now, so there is nothing left to fix.
   - **M4 (won't-fix):** stack-check proposals have no confidence floor. Deliberately NOT added — a floor drops a weakly-detected tech's check, reducing CHECK coverage (the wrong direction for the don't-miss ethos). The cost is bounded wasted GETs, not a false finding.
-  - **M5 (won't-fix):** the "nuclei enrichment failed" warning fires on a non-zero nuclei exit with no detections. nuclei's contract is exit-0-on-success regardless of matches, so a non-zero exit is a real error; suppressing the warning would hide genuine template/network failures. Kept.
-
-## Known residuals (from posture pack — A02/A05/A07 passive checks)
-
-v1 ships security-headers, cookie-security (anon + authenticated), and CORS as deterministic gated native checks. Deferred to v1.1 (whole-branch review D–J, 2026-11-29):
+  - **M5 (deferred, not reproduced):** the "nuclei enrichment failed" warning fires when `RunTechDetect` gets a non-zero nuclei exit with no detections (`toolexec.Run` returns any non-zero exit as an error). The "spurious on tech-less targets" claim was NOT reproduced here and needs a real nuclei run to confirm its exit-code behavior; suppressing the warning blindly could hide genuine template/network failures, so it is left until that is verified.
 
 ## Known residuals (from the SQLite audit log — v1)
 
