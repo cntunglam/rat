@@ -218,8 +218,8 @@ func TestHijack_KnownOpenVectorsLive(t *testing.T) {
 			"no disabling Chrome flag). Accepted under the opt-in browser-recon decision; "+
 			"operator is warned via KnownScopeLimitation.", got)
 	} else {
-		t.Logf("known residual did NOT reproduce (0 off-scope connections). The environment "+
-			"may have blocked WebSocket/preconnect by other means, or rod/Chrome behavior "+
+		t.Logf("known residual did NOT reproduce (0 off-scope connections). The environment " +
+			"may have blocked WebSocket/preconnect by other means, or rod/Chrome behavior " +
 			"changed — re-review KnownScopeLimitation if so.")
 	}
 	if KnownScopeLimitation == "" {

@@ -182,7 +182,7 @@ var (
 	// framework custom-element root (Angular's <app-root>, and renamed variants
 	// like <my-app-root>). A soft-404 SPA serves this same shell for unknown
 	// paths, so treating it as data would flag every probed path as exposed.
-	spaRe    = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']|<[a-z][a-z0-9]*-root[\s/>]`)
+	spaRe = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']|<[a-z][a-z0-9]*-root[\s/>]`)
 )
 
 // notData reports whether a 2xx body is clearly not application data: a login

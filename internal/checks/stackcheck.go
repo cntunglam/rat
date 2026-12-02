@@ -93,8 +93,8 @@ var (
 	gitRepoVerRe = regexp.MustCompile(`(?i)repositoryformatversion`)
 	// env-file markers: a structured secrets file, not a single reflected
 	// `ident=` line. See envFileMatch: ≥2 KEY=value lines, or a known secret key.
-	envAssignRe    = regexp.MustCompile(`(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\S`)
-	envSecretKeyRe = regexp.MustCompile(`(?im)^\s*[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|DATABASE_URL|DB_[A-Za-z0-9_]*|CREDENTIAL|PRIVATE)[A-Za-z0-9_]*\s*=`)
+	envAssignRe         = regexp.MustCompile(`(?m)^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\S`)
+	envSecretKeyRe      = regexp.MustCompile(`(?im)^\s*[A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|DATABASE_URL|DB_[A-Za-z0-9_]*|CREDENTIAL|PRIVATE)[A-Za-z0-9_]*\s*=`)
 	springActuatorEnvRe = regexp.MustCompile(`(?i)"?propertySources"?|"?activeProfiles"?`)
 	// Only SOUND markers of the actual Django debug error page: the full
 	// explanatory sentence Django emits, and the debug page's traceback block.

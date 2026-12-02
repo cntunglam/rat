@@ -106,7 +106,7 @@ func TestStackCheck_MarkerChecksRejectHTMLAndSoft404(t *testing.T) {
 // is served text/plain with structured content, and single-token or
 // single-section bodies must not.
 func TestStackCheck_MarkerChecksRealPositivesAndTightening(t *testing.T) {
-	plainServer := func(path, body string) (func(http.ResponseWriter, *http.Request)) {
+	plainServer := func(path, body string) func(http.ResponseWriter, *http.Request) {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == path {
 				w.Header().Set("Content-Type", "text/plain")
