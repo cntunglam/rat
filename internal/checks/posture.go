@@ -108,9 +108,12 @@ func isDocumentResponse(h map[string]string) bool {
 
 // cspHasFrameAncestors reports whether a Content-Security-Policy value carries a
 // frame-ancestors directive, which is an equivalent (stronger) clickjacking
-// defense that makes a missing X-Frame-Options not a gap.
+// defense that makes a missing X-Frame-Options not a gap. Directives are
+// ";"-separated within a policy; a "," separates multiple policies (several CSP
+// headers are flattened with ", "), and frame-ancestors in ANY policy restricts
+// framing, so both are treated as directive boundaries.
 func cspHasFrameAncestors(csp string) bool {
-	for _, directive := range strings.Split(csp, ";") {
+	for _, directive := range strings.FieldsFunc(csp, func(r rune) bool { return r == ';' || r == ',' }) {
 		if strings.EqualFold(strings.TrimSpace(strings.SplitN(strings.TrimSpace(directive), " ", 2)[0]), "frame-ancestors") {
 			return true
 		}

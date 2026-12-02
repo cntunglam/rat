@@ -15,7 +15,7 @@ var (
 	// reflection, or a non-Authorization header passed through Redact). Only a
 	// credential-SHAPED value is masked (see looksLikeCredential) so prose
 	// ("Basic authentication") and challenges ("Basic realm=\"x\"") survive.
-	basicTokenRe = regexp.MustCompile(`(?i)\b(Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})`)
+	basicTokenRe = regexp.MustCompile(`(?i)\b(Basic|Token)[ \t]+([A-Za-z0-9._~+/=-]{8,})`)
 	// Key names may be embedded in longer identifiers (AWS_SECRET_ACCESS_KEY).
 	// Values: double-quoted, single-quoted, unterminated quote to end of line,
 	// or an unquoted run up to whitespace/quote (so ';' and ',' are consumed).
@@ -47,10 +47,15 @@ func Redact(s string) string {
 // looksLikeCredential reports whether a value after a bare Basic/Token scheme is
 // shaped like an opaque credential rather than an ordinary word: it carries at
 // least one high-entropy signal character — an uppercase letter, a digit, or a
-// base64 symbol (+ / =). An all-lowercase word (e.g. "authentication") has none,
-// so it is left intact; base64/hex/opaque tokens virtually always have one.
+// base64 symbol (+ / =). A single LEADING uppercase is ignored, so Title-case
+// prose ("Basic Authentication", "Token Endpoint", "Basic Settings") is left
+// intact; base64/hex/opaque tokens virtually always carry a signal beyond the
+// first character. An all-lowercase word has none and is left intact too.
 func looksLikeCredential(v string) bool {
-	for _, r := range v {
+	for i, r := range v {
+		if i == 0 && r >= 'A' && r <= 'Z' {
+			continue // a single leading capital is Title-case prose, not a signal
+		}
 		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '+' || r == '/' || r == '=' {
 			return true
 		}

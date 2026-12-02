@@ -162,6 +162,16 @@ func TestSecurityHeaders_CSPFrameAncestorsSuppressesXFO(t *testing.T) {
 	assert.False(t, ok, "CSP frame-ancestors covers clickjacking; XFO is not a separate gap")
 	_, csp := got["missing-csp"]
 	assert.False(t, csp, "CSP is present")
+
+	// Two CSP headers (flattened with ", ") — frame-ancestors in the second policy
+	// still suppresses XFO.
+	ev2 := finding.Evidence{Response: finding.CapturedResponse{Status: 200,
+		Headers: map[string]string{
+			"Content-Type":            "text/html",
+			"Content-Security-Policy": "default-src 'self', frame-ancestors 'none'",
+		}}}
+	_, ok2 := classesOf(gradeSecurityHeaders("https://app.test/", ev2))["missing-x-frame-options"]
+	assert.False(t, ok2, "frame-ancestors in any flattened CSP policy suppresses XFO")
 }
 
 // TestSecurityHeaders_HSTSKeyedOnFinalScheme pins posture-F: an http:// target

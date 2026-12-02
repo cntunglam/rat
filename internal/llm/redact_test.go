@@ -102,4 +102,11 @@ func TestRedact_BareBasicToken(t *testing.T) {
 	require.Equal(t, `WWW-Authenticate: Basic realm="corp"`, Redact(`WWW-Authenticate: Basic realm="corp"`))
 	// the keyed Authorization form still collapses to one [REDACTED]
 	require.Equal(t, "Authorization: Basic [REDACTED]", Redact("Authorization: Basic dXNlcjpwdw=="))
+	// Title-case prose is left intact (a single leading capital is not a signal)
+	require.Equal(t, "Basic Authentication required", Redact("Basic Authentication required"))
+	require.Equal(t, "Token Endpoint", Redact("Token Endpoint"))
+	require.Equal(t, "Basic Settings", Redact("Basic Settings"))
+	// the scheme/credential must be on one line: a newline ends the scheme match,
+	// so the following header name is not swallowed
+	require.Equal(t, "X: Basic\nContent-Type: text/html", Redact("X: Basic\nContent-Type: text/html"))
 }
