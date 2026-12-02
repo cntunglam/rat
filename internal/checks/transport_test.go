@@ -100,3 +100,47 @@ func TestProbeCertValidity_Unreachable_NoProblem(t *testing.T) {
 	assert.Error(t, err)
 	assert.Equal(t, "", problem)
 }
+
+func nonFollowingClient() *http.Client {
+	return &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func TestProbeRedirect_Upgrades_NotMissing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://secure.example/", http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+	missing, _, loc, ok, err := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.False(t, missing)
+	assert.Contains(t, loc, "https://")
+}
+
+func TestProbeRedirect_PlaintextServed_Missing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("hello"))
+	}))
+	defer srv.Close()
+	missing, _, _, ok, _ := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	assert.True(t, ok)
+	assert.True(t, missing)
+}
+
+func TestProbeRedirect_ErrorOrOther_NotOK(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/login", http.StatusFound) // 3xx to http, not https
+	}))
+	defer srv.Close()
+	missing, _, _, ok, _ := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
+	assert.False(t, ok)
+	assert.False(t, missing)
+}
+
+func TestHTTPOriginOf(t *testing.T) {
+	o, ok := httpOriginOf("https://ex.test/x")
+	require.True(t, ok)
+	assert.Equal(t, "http://ex.test", o)
+	o, _ = httpOriginOf("http://localhost:3000/")
+	assert.Equal(t, "http://localhost:3000", o)
+}

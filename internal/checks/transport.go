@@ -5,6 +5,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -91,4 +94,51 @@ func probeCertValidity(ctx context.Context, hostport string) (problem, subject s
 		problem = "not-yet-valid"
 	}
 	return problem, leaf.Subject.String(), leaf.NotAfter, true, nil
+}
+
+// httpOriginOf returns the plaintext HTTP origin to probe for target: scheme
+// http, same host. The port is kept only when target is itself http with an
+// explicit port; otherwise it is the default (80, omitted).
+func httpOriginOf(target string) (string, bool) {
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" {
+		return "", false
+	}
+	host := u.Hostname()
+	if strings.Contains(host, ":") { // IPv6 literal
+		host = "[" + host + "]"
+	}
+	if u.Scheme == "http" && u.Port() != "" {
+		host += ":" + u.Port()
+	}
+	return "http://" + host, true
+}
+
+// probeMissingHTTPSRedirect issues ONE GET to httpOrigin using client, which
+// the caller must configure to not follow redirects and to be time-bounded.
+// Only the first hop is judged: a 3xx whose Location is https upgrades
+// (missing=false); a 2xx serves content over plaintext (missing=true). A
+// transport error or any other status yields ok=false (no claim).
+func probeMissingHTTPSRedirect(ctx context.Context, client *http.Client, httpOrigin string) (missing bool, firstHopStatus int, location string, ok bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpOrigin, nil)
+	if err != nil {
+		return false, 0, "", false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, 0, "", false, err
+	}
+	defer resp.Body.Close()
+	firstHopStatus = resp.StatusCode
+	location = resp.Header.Get("Location")
+	switch {
+	case firstHopStatus >= 200 && firstHopStatus < 300:
+		return true, firstHopStatus, location, true, nil
+	case firstHopStatus == 301 || firstHopStatus == 302 || firstHopStatus == 303 ||
+		firstHopStatus == 307 || firstHopStatus == 308:
+		if lu, perr := url.Parse(location); perr == nil && strings.EqualFold(lu.Scheme, "https") {
+			return false, firstHopStatus, location, true, nil
+		}
+	}
+	return false, firstHopStatus, location, false, nil
 }
