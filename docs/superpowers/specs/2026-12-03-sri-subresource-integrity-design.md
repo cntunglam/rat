@@ -108,7 +108,8 @@ For each `host` in `s.Signals`, for each `Subresource`:
 | Class | `missing-sri` |
 | Severity | `medium` |
 | Title/consequence/remediation | A cross-origin `<kind>` is loaded without SRI; a compromised CDN could run arbitrary code in this origin. Remediation: add `integrity` (+`crossorigin`) or self-host. |
-| Evidence | synthesized `finding.Evidence`: the page (`host`) as the endpoint and a short note naming the subresource URL + kind. No secret material (a `src`/`href` is public markup). |
+| Endpoint | the subresource URL (unique per resource; also dedups the same CDN asset referenced from multiple pages under the store's class\|endpoint key). |
+| Evidence | synthesized `finding.Evidence`: a short note naming the page host, the subresource URL, and the kind. No secret material (a `src`/`href` is public markup). |
 
 ### Cross-origin rule (the FP boundary)
 

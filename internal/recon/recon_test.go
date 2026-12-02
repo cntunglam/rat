@@ -180,6 +180,30 @@ func TestCaptureSignals_Subresources(t *testing.T) {
 	assert.ElementsMatch(t, want, subs)
 }
 
+func TestCaptureSignals_Subresources_InertAndHyphenated(t *testing.T) {
+	body := `
+<script type="text/plain" data-src="https://cdn.x/lazy.js"></script>
+<script src="https://cdn.x/real.js" data-integrity="x"></script>
+<script src="https://cdn.x/on.js" onload="a>b" integrity="sha384-ok"></script>
+<!-- <script src="https://cdn.x/commented.js"></script> -->
+<template><script src="https://cdn.x/tpl.js"></script></template>
+<script src='https://cdn.x/sq.js' integrity='sha384-sq'></script>
+<script src="https://cdn.x/ws.js" integrity="   "></script>
+<link rel="stylesheet">
+<link rel="alternate stylesheet" href="https://cdn.x/alt.css">`
+	c := &collector{}
+	c.captureSignals("app.test", map[string]string{"Content-Type": "text/html"}, body, true)
+	want := []Subresource{
+		{URL: "https://cdn.x/real.js", Kind: "script", HasIntegrity: false}, // data-integrity must NOT count
+		{URL: "https://cdn.x/on.js", Kind: "script", HasIntegrity: true},    // '>' inside onload, integrity after
+		{URL: "https://cdn.x/sq.js", Kind: "script", HasIntegrity: true},    // single-quoted attrs
+		{URL: "https://cdn.x/ws.js", Kind: "script", HasIntegrity: false},   // whitespace-only integrity == absent
+	}
+	// Excluded: data-src lazy loader, commented-out and templated tags, a
+	// stylesheet link with no href, and an alternate (inactive) stylesheet.
+	assert.ElementsMatch(t, want, c.out.Signals["app.test"].Subresources)
+}
+
 func TestDiscover_FaviconProbeHashed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ICONBYTES")) })

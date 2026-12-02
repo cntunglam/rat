@@ -13,16 +13,39 @@ import (
 // Subresource Integrity.
 const SRICheckID = "missing-sri"
 
-// subresourceHost returns the explicit lowercased host (host[:port]) of a
-// subresource URL, or "" when the URL is host-less (relative path, data:, etc.).
-// Absolute (https://cdn/x) and protocol-relative (//cdn/x) URLs carry a host;
-// a relative URL does not, and a host-less subresource is same-origin.
+// subresourceHost returns the explicit, normalized host of a subresource URL,
+// or "" when the URL is host-less (relative path, data:, blob:, etc.). Absolute
+// (https://cdn/x) and protocol-relative (//cdn/x) URLs carry a host; a relative
+// URL does not, and a host-less subresource is same-origin. Normalization —
+// lowercase, strip a trailing-dot FQDN, and drop the scheme's default port — so
+// the same-origin notations https://app.test:443/x and https://app.test./x do
+// not read as cross-origin against a page keyed "app.test". (IDN unicode vs
+// punycode is a documented residual.)
 func subresourceHost(rawURL string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Host)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return ""
+	}
+	if port := u.Port(); port != "" && !isDefaultPort(u.Scheme, port) {
+		return host + ":" + port
+	}
+	return host
+}
+
+// isDefaultPort reports whether port is the default for scheme (so it can be
+// dropped for a same-origin comparison).
+func isDefaultPort(scheme, port string) bool {
+	switch strings.ToLower(scheme) {
+	case "https", "wss":
+		return port == "443"
+	case "http", "ws":
+		return port == "80"
+	}
+	return false
 }
 
 // SRIFindings grades the subresources captured during recon: a cross-origin

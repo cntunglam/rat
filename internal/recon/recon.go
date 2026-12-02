@@ -52,10 +52,10 @@ type Surface struct {
 // Headers keeps raw name->value (Set-Cookie excluded; cookie names live in
 // Cookies). Task-3 matching joins them as "Name: value".
 type HostSignals struct {
-	Headers     map[string]string
-	Cookies     []string
-	Metas       []string
-	ScriptSrcs  []string
+	Headers    map[string]string
+	Cookies    []string
+	Metas      []string
+	ScriptSrcs []string
 	// Subresources are the external-capable script/stylesheet tags seen in the
 	// served HTML, with their integrity-attribute presence; graded by SRIFindings.
 	Subresources []Subresource
@@ -82,14 +82,41 @@ var (
 	scriptSrcRe  = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
 	cookieNameRe = regexp.MustCompile(`(?:^|, )([A-Za-z0-9_.\-]+)=`)
 
-	// SRI subresource capture: whole-tag sweeps plus per-attribute extractors.
-	scriptTagRe   = regexp.MustCompile(`(?is)<script\b[^>]*>`)
-	linkTagRe     = regexp.MustCompile(`(?is)<link\b[^>]*>`)
-	srcAttrRe     = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']*)["']`)
-	hrefAttrRe    = regexp.MustCompile(`(?is)\bhref\s*=\s*["']([^"']*)["']`)
-	relAttrRe     = regexp.MustCompile(`(?is)\brel\s*=\s*["']([^"']*)["']`)
-	integrityRe   = regexp.MustCompile(`(?is)\bintegrity\s*=\s*["']([^"']*)["']`)
+	// SRI subresource capture. The whole-tag sweeps are quote-aware so a '>'
+	// inside an attribute value (e.g. onload="a>b") does not truncate the tag.
+	// The `(?:^|[^-\w])` prefix stops src/href/rel/integrity from matching inside
+	// a hyphenated attribute (data-src, data-integrity) — a word boundary alone
+	// would, since '-' is a boundary. (RE2 has no lookbehind; the prefix consumes
+	// one char but the captured value stays group 1.)
+	scriptTagRe = regexp.MustCompile(`(?is)<script\b(?:"[^"]*"|'[^']*'|[^>])*>`)
+	linkTagRe   = regexp.MustCompile(`(?is)<link\b(?:"[^"]*"|'[^']*'|[^>])*>`)
+	srcAttrRe   = regexp.MustCompile(`(?is)(?:^|[^-\w])src\s*=\s*["']([^"']*)["']`)
+	hrefAttrRe  = regexp.MustCompile(`(?is)(?:^|[^-\w])href\s*=\s*["']([^"']*)["']`)
+	relAttrRe   = regexp.MustCompile(`(?is)(?:^|[^-\w])rel\s*=\s*["']([^"']*)["']`)
+	integrityRe = regexp.MustCompile(`(?is)(?:^|[^-\w])integrity\s*=\s*["']([^"']*)["']`)
+
+	// Inert contexts whose tags the browser never fetches: HTML comments and
+	// <template> contents. Stripped before the subresource sweep so a
+	// commented-out or templated <script>/<link> is not graded.
+	htmlCommentRe   = regexp.MustCompile(`(?s)<!--.*?-->`)
+	templateBlockRe = regexp.MustCompile(`(?is)<template\b.*?</template>`)
 )
+
+// relIsStylesheet reports whether a rel attribute activates a stylesheet by
+// default: the whitespace-separated token set contains "stylesheet" and not
+// "alternate" (an alternate stylesheet is inactive unless the user selects it).
+func relIsStylesheet(rel string) bool {
+	var stylesheet, alternate bool
+	for _, tok := range strings.Fields(strings.ToLower(rel)) {
+		switch tok {
+		case "stylesheet":
+			stylesheet = true
+		case "alternate":
+			alternate = true
+		}
+	}
+	return stylesheet && !alternate
+}
 
 // tagHasIntegrity reports whether a tag carries a non-empty integrity attribute.
 // An empty integrity ("") gives no protection, so it counts as absent.
@@ -181,15 +208,18 @@ func (c *collector) captureSignals(host string, headers map[string]string, body 
 		}
 		// SRI subresources: external-capable <script src> and
 		// <link rel=stylesheet href> tags, with integrity-attribute presence.
-		for _, tag := range scriptTagRe.FindAllString(body, -1) {
+		// Comments and <template> contents are stripped first so inert tags (which
+		// the browser never fetches) are not graded.
+		srBody := templateBlockRe.ReplaceAllString(htmlCommentRe.ReplaceAllString(body, ""), "")
+		for _, tag := range scriptTagRe.FindAllString(srBody, -1) {
 			if src := attrValue(srcAttrRe, tag); src != "" {
 				hs.Subresources = addUniqueSub(hs.Subresources, Subresource{
 					URL: src, Kind: "script", HasIntegrity: tagHasIntegrity(tag),
 				})
 			}
 		}
-		for _, tag := range linkTagRe.FindAllString(body, -1) {
-			if !strings.Contains(strings.ToLower(attrValue(relAttrRe, tag)), "stylesheet") {
+		for _, tag := range linkTagRe.FindAllString(srBody, -1) {
+			if !relIsStylesheet(attrValue(relAttrRe, tag)) {
 				continue
 			}
 			if href := attrValue(hrefAttrRe, tag); href != "" {
