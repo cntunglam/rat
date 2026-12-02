@@ -40,6 +40,72 @@ func TestStore_DeduplicatesSameClassEndpointTitle(t *testing.T) {
 	require.Len(t, s.List(), 1)
 }
 
+// TestStore_AddUpgradesUnverifiedToVerified pins the dedupe-upgrade rule: a later
+// native-verified finding must replace an earlier unverified/concern one at the
+// same class+endpoint, so first-wins never discards the proof (a discover-phase
+// passive record, or a model record, pre-empting the execute/verify-proven
+// finding). The ID and slot are preserved.
+func TestStore_AddUpgradesUnverifiedToVerified(t *testing.T) {
+	s := NewStore()
+	unv := sample()
+	unv.Unverified = true
+	unv.Verification = "concern"
+	first := s.Add(context.Background(), unv)
+
+	ver := sample() // same class+endpoint, now proven
+	ver.Unverified = false
+	ver.Active = true
+	ver.Verification = "verified"
+	ver.Evidence[0].Note = "natively proven"
+	second := s.Add(context.Background(), ver)
+
+	require.Equal(t, first, second, "the upgrade keeps the original ID")
+	l := s.List()
+	require.Len(t, l, 1)
+	require.False(t, l[0].Unverified, "the stored finding is now the verified one")
+	require.Equal(t, "verified", l[0].Verification)
+	require.True(t, l[0].Active)
+	require.Equal(t, "natively proven", l[0].Evidence[0].Note)
+}
+
+// TestStore_AddDoesNotDowngradeVerified pins the other direction: once a verified
+// finding is stored, a later unverified one at the same key must NOT replace it.
+func TestStore_AddDoesNotDowngradeVerified(t *testing.T) {
+	s := NewStore()
+	ver := sample()
+	ver.Verification = "verified"
+	s.Add(context.Background(), ver)
+
+	unv := sample()
+	unv.Unverified = true
+	unv.Verification = "concern"
+	s.Add(context.Background(), unv)
+
+	l := s.List()
+	require.Len(t, l, 1)
+	require.False(t, l[0].Unverified, "a later unverified finding must not downgrade a verified one")
+	require.Equal(t, "verified", l[0].Verification)
+}
+
+// TestStore_AddTwoUnverifiedFirstWins keeps the original first-wins behavior when
+// neither finding is verified.
+func TestStore_AddTwoUnverifiedFirstWins(t *testing.T) {
+	s := NewStore()
+	a := sample()
+	a.Unverified = true
+	a.Evidence[0].Note = "first"
+	s.Add(context.Background(), a)
+
+	b := sample()
+	b.Unverified = true
+	b.Evidence[0].Note = "second"
+	s.Add(context.Background(), b)
+
+	l := s.List()
+	require.Len(t, l, 1)
+	require.Equal(t, "first", l[0].Evidence[0].Note, "first unverified wins over a later unverified")
+}
+
 func TestStore_ExportJSONRoundTrips(t *testing.T) {
 	s := NewStore()
 	s.Add(context.Background(), sample())

@@ -34,18 +34,41 @@ func (s *Store) SetAudit(sink audit.Sink) {
 }
 
 // Add stores f and returns its ID. A finding identified by the same
-// Class+Endpoint as an existing one is not added again (the first, evidence-
-// bearing one wins); the existing ID is returned. Keying on class+endpoint
-// (not the title) collapses the same vulnerability re-reported with different
-// wording — a finding IS its (class, endpoint).
+// Class+Endpoint as an existing one is normally not added again (the first,
+// evidence-bearing one wins); the existing ID is returned. Keying on
+// class+endpoint (not the title) collapses the same vulnerability re-reported
+// with different wording — a finding IS its (class, endpoint).
 //
-// When an audit sink is set and the finding is actually added (not a dedupe
-// drop), Add emits one "finding" event under the span carried by ctx. A
+// Exception — verification upgrade: when the incoming finding is verified
+// (Unverified==false) and the stored one is not, the stored one is REPLACED in
+// place (same ID and slot). This keeps first-wins from discarding native proof
+// when an earlier passive/unverified record (a discover-phase floor finding, or a
+// model record_finding using the same class) pre-empts the later proven finding.
+// A later unverified finding never downgrades a verified one.
+//
+// When an audit sink is set and the finding is actually added or upgraded (not a
+// dedupe drop), Add emits one "finding" event under the span carried by ctx. A
 // deduped drop logs nothing.
 func (s *Store) Add(ctx context.Context, f Finding) string {
 	s.mu.Lock()
 	key := f.Class + "|" + f.Endpoint
 	if id, ok := s.byKey[key]; ok {
+		for i := range s.findings {
+			if s.findings[i].ID != id {
+				continue
+			}
+			if s.findings[i].Unverified && !f.Unverified { // verified upgrades unverified
+				f.ID = id
+				s.findings[i] = f
+				sink := s.audit
+				s.mu.Unlock()
+				if sink != nil {
+					s.logFinding(ctx, sink, f)
+				}
+				return id
+			}
+			break
+		}
 		s.mu.Unlock()
 		return id
 	}

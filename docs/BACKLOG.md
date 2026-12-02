@@ -63,7 +63,6 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 ## Known residuals (from Project 1 — phased engagement pipeline)
 
 - **`redactURL` path-segment token:** a bare unkeyed token in a URL *path* segment (e.g. `/reset/<tok>`) still reaches the provider; query/fragment/userinfo are stripped. Parity with the agent's existing `redactSurface`, so a consistent pre-existing residual — but NDA-sensitive, worth closing. *(Whole-branch review, deferred.)*
-- **First-wins dedupe drops a verified finding:** if a discover-phase model records a *passive-unverified* finding at the same `class+endpoint` that execute later *natively proves*, `Store.Add`'s first-wins dedupe keeps the unverified one and drops the verified evidence. Narrow trigger, under-claim direction, but it can silently drop a true positive. *(Whole-branch review, deferred.)*
 
 ## Known residuals (from tech-stack fingerprinting)
 
@@ -75,7 +74,6 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 ## Known residuals (from posture pack — A02/A05/A07 passive checks)
 
 v1 ships security-headers, cookie-security (anon + authenticated), and CORS as deterministic gated native checks. Deferred to v1.1 (whole-branch review D–J, 2026-11-29):
-- **record_finding has no class enum (G):** a model finding using a posture class at the same root could pre-empt the sweep's native-verified one via Store first-wins dedupe (leaving Active+Unverified). Low probability; add a cheap guard or class-ownership note.
 - **ctx discarded (I):** posture `Run`/engine ignore ctx, so a cancelled execute still issues sweep GETs (bounded by the engine's client timeout). Add a ctx.Err() guard atop the sweep loop.
 - **Per-target not per-host proposals (J):** two targets on one host probe the same root twice (findings dedupe, but budget is spent twice). Collapse to per-host.
 - **cookie-no-samesite wording:** title/consequence say "missing SameSite"; imprecise for `SameSite=None` (present but unsafe). Cosmetic.
