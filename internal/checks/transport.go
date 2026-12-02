@@ -14,6 +14,19 @@ import (
 	"github.com/lamcao/aipentest/internal/httpengine"
 )
 
+// allCipherSuites returns every cipher suite Go knows (secure and insecure) so
+// the probes can handshake with legacy-only servers. Only affects <=TLS 1.2.
+func allCipherSuites() []uint16 {
+	var ids []uint16
+	for _, c := range tls.CipherSuites() {
+		ids = append(ids, c.ID)
+	}
+	for _, c := range tls.InsecureCipherSuites() {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
 // probeTLSVersion dials hostport as a TLS client capped at TLS 1.1. weak is
 // true only when the handshake completes (the server accepts a deprecated
 // version). Any dial/handshake failure returns weak=false with the error. No
@@ -26,6 +39,7 @@ func probeTLSVersion(ctx context.Context, hostport string) (version uint16, weak
 		Config: &tls.Config{
 			MinVersion:         tls.VersionTLS10,
 			MaxVersion:         tls.VersionTLS11,
+			CipherSuites:       allCipherSuites(),
 			InsecureSkipVerify: true, // posture probe: version only, not trust
 		},
 	}
@@ -65,28 +79,29 @@ func tlsVersionName(v uint16) string {
 // weak-version ones. problem is "expired", "not-yet-valid", or "". ok is true
 // only when a leaf cert was actually read; otherwise err is set and no problem
 // is asserted.
-func probeCertValidity(ctx context.Context, hostport string) (problem, subject string, notAfter time.Time, ok bool, err error) {
+func probeCertValidity(ctx context.Context, hostport string) (problem, subject string, notBefore, notAfter time.Time, ok bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	d := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
 		Config: &tls.Config{
 			MinVersion:         tls.VersionTLS10,
+			CipherSuites:       allCipherSuites(),
 			InsecureSkipVerify: true, // posture probe: read the cert, not trust it
 		},
 	}
 	conn, err := d.DialContext(ctx, "tcp", hostport)
 	if err != nil {
-		return "", "", time.Time{}, false, err
+		return "", "", time.Time{}, time.Time{}, false, err
 	}
 	defer conn.Close()
 	tc, isTLS := conn.(*tls.Conn)
 	if !isTLS {
-		return "", "", time.Time{}, false, fmt.Errorf("unexpected conn type %T", conn)
+		return "", "", time.Time{}, time.Time{}, false, fmt.Errorf("unexpected conn type %T", conn)
 	}
 	certs := tc.ConnectionState().PeerCertificates
 	if len(certs) == 0 {
-		return "", "", time.Time{}, false, fmt.Errorf("no peer certificate presented")
+		return "", "", time.Time{}, time.Time{}, false, fmt.Errorf("no peer certificate presented")
 	}
 	leaf := certs[0]
 	now := time.Now()
@@ -96,7 +111,7 @@ func probeCertValidity(ctx context.Context, hostport string) (problem, subject s
 	case leaf.NotBefore.After(now):
 		problem = "not-yet-valid"
 	}
-	return problem, leaf.Subject.String(), leaf.NotAfter, true, nil
+	return problem, leaf.Subject.String(), leaf.NotBefore, leaf.NotAfter, true, nil
 }
 
 // httpOriginOf returns the plaintext HTTP origin to probe for target: scheme
@@ -177,9 +192,9 @@ var transportGaps = map[string]transportGap{
 	},
 }
 
-func tlsEvidence(url, note string) finding.Evidence {
+func tlsEvidence(endpoint, note string) finding.Evidence {
 	return finding.Evidence{
-		Request: finding.CapturedRequest{Method: "GET", URL: url},
+		Request: finding.CapturedRequest{Method: "GET", URL: endpoint},
 		Note:    note,
 	}
 }
@@ -235,12 +250,12 @@ func runTransportSecurity(ctx context.Context, eng *httpengine.Engine, target, a
 		}
 	}
 	if eng.TakeRequest() {
-		if problem, subject, notAfter, ok, err := probeCertValidity(ctx, hostport); err == nil && ok && problem != "" {
+		if problem, subject, notBefore, notAfter, ok, err := probeCertValidity(ctx, hostport); err == nil && ok && problem != "" {
 			class := "tls-cert-expired"
 			note := fmt.Sprintf("certificate %q expired at %s", subject, notAfter.UTC().Format(time.RFC3339))
 			if problem == "not-yet-valid" {
 				class = "tls-cert-not-yet-valid"
-				note = fmt.Sprintf("certificate %q is not yet valid (notAfter %s)", subject, notAfter.UTC().Format(time.RFC3339))
+				note = fmt.Sprintf("certificate %q is not yet valid (notBefore %s)", subject, notBefore.UTC().Format(time.RFC3339))
 			}
 			out = append(out, transportFinding(class, httpsURL, tlsEvidence(httpsURL, note)))
 		}

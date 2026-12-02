@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,7 +75,7 @@ func selfSignedCert(t *testing.T, notBefore, notAfter time.Time) tls.Certificate
 func TestProbeCertValidity_Expired(t *testing.T) {
 	cert := selfSignedCert(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
 	hostport := startTLSFixture(t, &tls.Config{Certificates: []tls.Certificate{cert}})
-	problem, _, _, ok, err := probeCertValidity(context.Background(), hostport)
+	problem, _, _, _, ok, err := probeCertValidity(context.Background(), hostport)
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, "expired", problem)
@@ -83,7 +84,7 @@ func TestProbeCertValidity_Expired(t *testing.T) {
 func TestProbeCertValidity_NotYetValid(t *testing.T) {
 	cert := selfSignedCert(t, time.Now().Add(24*time.Hour), time.Now().Add(48*time.Hour))
 	hostport := startTLSFixture(t, &tls.Config{Certificates: []tls.Certificate{cert}})
-	problem, _, _, ok, err := probeCertValidity(context.Background(), hostport)
+	problem, _, _, _, ok, err := probeCertValidity(context.Background(), hostport)
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, "not-yet-valid", problem)
@@ -92,14 +93,14 @@ func TestProbeCertValidity_NotYetValid(t *testing.T) {
 func TestProbeCertValidity_InWindow_NoProblem(t *testing.T) {
 	cert := selfSignedCert(t, time.Now().Add(-1*time.Hour), time.Now().Add(24*time.Hour))
 	hostport := startTLSFixture(t, &tls.Config{Certificates: []tls.Certificate{cert}})
-	problem, _, _, ok, err := probeCertValidity(context.Background(), hostport)
+	problem, _, _, _, ok, err := probeCertValidity(context.Background(), hostport)
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, "", problem)
 }
 
 func TestProbeCertValidity_Unreachable_NoProblem(t *testing.T) {
-	problem, _, _, ok, err := probeCertValidity(context.Background(), "127.0.0.1:1")
+	problem, _, _, _, ok, err := probeCertValidity(context.Background(), "127.0.0.1:1")
 	assert.False(t, ok)
 	assert.Error(t, err)
 	assert.Equal(t, "", problem)
@@ -123,7 +124,7 @@ func TestProbeRedirect_Upgrades_NotMissing(t *testing.T) {
 
 func TestProbeRedirect_PlaintextServed_Missing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("hello"))
+		_, _ = w.Write([]byte("hello"))
 	}))
 	defer srv.Close()
 	missing, status, _, ok, err := probeMissingHTTPSRedirect(context.Background(), nonFollowingClient(), srv.URL)
@@ -165,6 +166,9 @@ func TestHTTPOriginOf(t *testing.T) {
 	o, ok := httpOriginOf("https://ex.test/x")
 	require.True(t, ok)
 	assert.Equal(t, "http://ex.test", o)
+	o, ok = httpOriginOf("https://host:8443")
+	require.True(t, ok)
+	assert.Equal(t, "http://host", o)
 	o, _ = httpOriginOf("http://localhost:3000/")
 	assert.Equal(t, "http://localhost:3000", o)
 }
@@ -213,14 +217,57 @@ func TestTransport_ModernValidCert_NoFindings(t *testing.T) {
 }
 
 func TestTransport_PlaintextTarget_NoTLSFindings(t *testing.T) {
-	eng := engineWithBudget(t, "127.0.0.1", 100)
-	fs, err := runTransportSecurity(context.Background(), eng, "http://127.0.0.1:1", "", false)
+	// A LIVE weak+expired TLS server addressed with an http:// scheme: the
+	// https-only guard must skip the TLS probes entirely.
+	cert := selfSignedCert(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	httpsURL, host := tlsServer(t, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11, Certificates: []tls.Certificate{cert}})
+	httpTarget := "http" + strings.TrimPrefix(httpsURL, "https")
+	eng := engineWithBudget(t, host, 100)
+	fs, err := runTransportSecurity(context.Background(), eng, httpTarget, "", false)
 	require.NoError(t, err)
 	assert.Empty(t, fs)
+	assert.Equal(t, 0, eng.RequestsUsed())
+}
+
+func TestTransport_NotYetValidCert_Https(t *testing.T) {
+	nb := time.Now().Add(24 * time.Hour)
+	cert := selfSignedCert(t, nb, nb.Add(24*time.Hour))
+	httpsURL, host := tlsServer(t, &tls.Config{Certificates: []tls.Certificate{cert}})
+	fs, err := runTransportSecurity(context.Background(), engineWithBudget(t, host, 100), httpsURL, "", false)
+	require.NoError(t, err)
+	require.Len(t, fs, 1)
+	f := fs[0]
+	assert.Equal(t, "tls-cert-not-yet-valid", f.Class)
+	assert.Equal(t, "high", f.Severity)
+	assert.False(t, f.Unverified)
+	require.NotEmpty(t, f.Evidence)
+	assert.Contains(t, f.Evidence[0].Note, nb.UTC().Truncate(time.Second).Format(time.RFC3339))
+}
+
+func TestTransport_Budget1_KeepsPartialFindings(t *testing.T) {
+	cert := selfSignedCert(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+	httpsURL, host := tlsServer(t, &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11, Certificates: []tls.Certificate{cert}})
+	fs, err := runTransportSecurity(context.Background(), engineWithBudget(t, host, 1), httpsURL, "", false)
+	require.NoError(t, err)
+	require.Len(t, fs, 1)
+	assert.Equal(t, "weak-tls-version", fs[0].Class)
+}
+
+func TestTransport_DevGate_SpendsNothing(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	eng := engineWithBudget(t, u.Hostname(), 100)
+	fs, err := runTransportSecurity(context.Background(), eng, srv.URL, "", false)
+	require.NoError(t, err)
+	assert.Empty(t, fs)
+	assert.Equal(t, 0, hits)
+	assert.Equal(t, 0, eng.RequestsUsed())
 }
 
 func TestTransport_RedirectGatedOnProduction(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("hi")) }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("hi")) }))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
 	eng := engineWithBudget(t, u.Hostname(), 100)

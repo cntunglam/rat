@@ -17,7 +17,9 @@ import (
 // misconfiguration it observed: an empty slice means clean or not applicable,
 // and a non-nil error is an engine/transport failure only. Every request goes
 // through the engine (scope, budget and evidence capture apply) and is a
-// non-destructive GET. Findings are returned with Unverified=false and Active
+// non-destructive GET. Exception: transport-security probes are budget-charged
+// via TakeRequest but dial the target's OWN host directly (host-scoped at
+// proposal time), so they bypass the engine's scope gate and evidence capture. Findings are returned with Unverified=false and Active
 // unset; the execute phase marks them active.
 type PostureCheck struct {
 	ID  string
