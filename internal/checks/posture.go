@@ -74,19 +74,24 @@ func isHTTPS(target string) bool {
 	return strings.EqualFold(u.Scheme, "https")
 }
 
-// gradedScheme returns the scheme of the response that was actually graded: the
-// final URL after redirects when the engine recorded one (an http root that
-// upgrades to https is common), else the target's scheme. HSTS and cookie-Secure
-// are HTTPS-only controls, so they must key on the scheme the browser ended on,
-// not the originally-requested target scheme.
+// gradedScheme returns the scheme to grade HTTPS-only controls (HSTS,
+// cookie-Secure) against: the final post-redirect scheme when the redirect stayed
+// on the SAME host (a common http->https upgrade of the same root), else the
+// target's own scheme. The same-host guard matters because the finding is reported
+// against the target root: if an http target redirects to an https page on a
+// DIFFERENT host (an SSO or www host), that other host's response must not be
+// graded and attributed to the target — which would be a false missing-hsts /
+// missing-Secure finding (Unverified=false) against a host that was never https.
 func gradedScheme(target string, ev finding.Evidence) string {
+	tu, terr := url.Parse(strings.TrimSpace(target))
 	if final := httpengine.FinalURL(ev); final != "" {
-		if u, err := url.Parse(final); err == nil && u.Scheme != "" {
-			return strings.ToLower(u.Scheme)
+		if fu, err := url.Parse(final); err == nil && fu.Scheme != "" &&
+			terr == nil && strings.EqualFold(fu.Hostname(), tu.Hostname()) {
+			return strings.ToLower(fu.Scheme)
 		}
 	}
-	if u, err := url.Parse(strings.TrimSpace(target)); err == nil {
-		return strings.ToLower(u.Scheme)
+	if terr == nil {
+		return strings.ToLower(tu.Scheme)
 	}
 	return ""
 }

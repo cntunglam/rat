@@ -188,6 +188,28 @@ func TestSecurityHeaders_HSTSKeyedOnFinalScheme(t *testing.T) {
 	assert.True(t, ok, "an http->https redirect root is graded for HSTS on the final scheme")
 }
 
+// TestSecurityHeaders_CrossHostRedirectNotGradedHTTPS pins the cross-host guard:
+// an http target that redirects to an https page on a DIFFERENT host (SSO/www)
+// must NOT be graded for HSTS on the final (other host's) scheme — the finding is
+// reported against the original target, so grading the other host would be a false
+// missing-hsts (Unverified=false) against a host that was never https.
+func TestSecurityHeaders_CrossHostRedirectNotGradedHTTPS(t *testing.T) {
+	ev := finding.Evidence{
+		Note:     "final URL after redirects: https://sso.other.test/login",
+		Response: finding.CapturedResponse{Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+	}
+	got := classesOf(gradeSecurityHeaders("http://app.test/", ev))
+	_, ok := got["missing-hsts"]
+	assert.False(t, ok, "a cross-host https redirect must not grade HSTS against the http target")
+	// Same-host upgrade is still graded (control).
+	same := finding.Evidence{
+		Note:     "final URL after redirects: https://app.test/home",
+		Response: finding.CapturedResponse{Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+	}
+	_, ok2 := classesOf(gradeSecurityHeaders("http://app.test/", same))["missing-hsts"]
+	assert.True(t, ok2, "a same-host http->https upgrade is still graded for HSTS")
+}
+
 // TestCookieSecurity_SecureKeyedOnFinalScheme pins posture-F for cookies: a
 // Secure-less session cookie set on a response that ended on https (via redirect
 // from http) is a missing-Secure gap.
