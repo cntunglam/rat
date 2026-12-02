@@ -97,10 +97,14 @@ func Open(path string) (*Log, error) {
 	// Pre-create the file with 0o600 so the audit trail — redacted, but still
 	// operational data — is never world-readable (the sqlite driver would create
 	// it 0o644). O_RDWR (not O_CREATE alone) makes this fail with EISDIR when the
-	// path is a directory, so an unopenable path still returns an error.
+	// path is a directory, so an unopenable path still returns an error. The
+	// create-mode is only applied to a NEW file, so also Chmod to tighten an
+	// existing db an older build may have left 0o644 (best-effort: a file we can
+	// open O_RDWR but not chmod — e.g. not owner — is left as-is).
 	if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err != nil {
 		return nil, err
 	} else {
+		_ = f.Chmod(0o600)
 		f.Close()
 	}
 	db, err := sql.Open("sqlite", dsn(path, false))

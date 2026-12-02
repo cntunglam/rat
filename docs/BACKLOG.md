@@ -81,8 +81,6 @@ v1 ships a correlated, best-effort, secret-safe `audit.db` (events table + span 
 - **Deterministic posture sweep has no per-check child span (RA6 deviation):** `runPostureChecks` passes the phase ctx straight through, so posture findings/http sit flat under the phase instead of a per-check span (stack/DOM checks via `dispatch` do get child spans). Open a child span per posture check.
 - **`http` event omits byte sizes and the explicit block reason:** stores only the status/blocked token + outcome; add `d.Reason` and byte counts to `detail`.
 - **`recover()` in `audit.Log` not exercised by a real panic:** both failure tests force a `sql` error (modernc returns an error, not a panic); add a test that forces an actual panic in the write path.
-- **Viewer prints stored text raw:** control characters in a stored summary reach the terminal; sanitize in the viewer.
-- **Existing `audit.db` not re-chmod'd:** only newly created files get `0o600`; an older `0o644` db keeps its mode.
 - **Test gaps:** finding dedupe-no-event, `SpanFrom` `!ok` fallback, viewer parent-cycle drop.
 - **Honoring ctx cancellation in the engine** (RA-cancellation) remains the separate deferred item — would close the pre-existing "ctx discarded" residual.
 

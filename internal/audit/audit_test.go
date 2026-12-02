@@ -261,3 +261,26 @@ func TestQuery_Filters(t *testing.T) {
 		}
 	}
 }
+
+// TestOpen_RechmodsExistingWorldReadableDB pins the fix for an older audit.db
+// created 0o644 (before pre-creation tightened it): Open must re-chmod an existing
+// file to 0o600, not only newly created ones, so a pre-existing audit trail is not
+// left world-readable.
+func TestOpen_RechmodsExistingWorldReadableDB(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.db")
+	if err := os.WriteFile(p, []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Errorf("existing audit.db perm = %o, want 600", got)
+	}
+}
