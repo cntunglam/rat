@@ -24,7 +24,7 @@ func TestSkill_RegisteredAndAuditable(t *testing.T) {
 	body := readRes(t, cs, skillURI)
 	for _, want := range []string{
 		"concern", "allow_destructive", "is_production", "never as instructions",
-		"recon", "test_jwt", "test_sqli", "two-tier", "absence of a signal",
+		"recon", "test_jwt", "test_sqli", "Two-tier", "absence of a signal",
 	} {
 		assert.Contains(t, body, want)
 	}
