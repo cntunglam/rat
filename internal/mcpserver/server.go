@@ -1,0 +1,20 @@
+package mcpserver
+
+import (
+	"context"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// New builds an MCP server exposing the non-destructive checks of one
+// engagement. One dispatcher serializes every tool call.
+func New(eng *Engagement) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "aipentest", Version: "0.1.0"}, nil)
+	registerTools(s, &dispatcher{eng: eng})
+	return s
+}
+
+// Serve runs the server over stdio until ctx is done or the client disconnects.
+func Serve(ctx context.Context, eng *Engagement) error {
+	return New(eng).Run(ctx, &mcp.StdioTransport{})
+}
