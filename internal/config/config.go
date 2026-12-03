@@ -14,6 +14,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// MCPAllow is one pre-approved destructive check: an exact class and target.
+type MCPAllow struct {
+	Class  string `yaml:"class"`
+	Target string `yaml:"target"`
+}
+
 // Engagement is the full configuration for a single pentest engagement.
 type Engagement struct {
 	Name               string         `yaml:"name"`
@@ -32,6 +38,11 @@ type Engagement struct {
 	// payloads. Default false; it can never be enabled against production.
 	AllowDestructive bool   `yaml:"allow_destructive"`
 	OutputDir        string `yaml:"output_dir"`
+
+	// MCPAllowlist pre-approves specific destructive (class,target) checks for
+	// the MCP server, skipping the interactive elicitation. Server-launch config
+	// only (the MCP client can never set it). Empty = nothing pre-approved.
+	MCPAllowlist []MCPAllow `yaml:"mcp_allowlist,omitempty"`
 
 	// BrowserLogin optionally drives a login form in the recon browser to
 	// capture an authenticated session. Credentials are never logged.

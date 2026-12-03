@@ -29,3 +29,35 @@ func (d *dispatcher) call(ctx context.Context, name string, rawArgs json.RawMess
 	d.eng.Agent.SetApprovalSource(nonDestructiveApproval)
 	return d.eng.Agent.DispatchTool(ctx, name, rawArgs)
 }
+
+// allowlisted reports whether (class,target) is pre-approved in the
+// server-launch config. The MCP client can never influence this list.
+func (d *dispatcher) allowlisted(class, target string) bool {
+	if d.eng == nil || d.eng.Cfg == nil {
+		return false
+	}
+	for _, a := range d.eng.Cfg.MCPAllowlist {
+		if a.Class == class && a.Target == target {
+			return true
+		}
+	}
+	return false
+}
+
+// hybridApproval is the phase-2 approval source. Non-destructive checks
+// self-authorize. A destructive check is approved if its (class,target) is on
+// the config allowlist (no round-trip), otherwise only if elicit returns
+// (true, nil). An elicit error refuses. It replaces the human-yes source only;
+// the agent's allow_destructive interlock still applies.
+func (d *dispatcher) hybridApproval(elicit func(agent.GateRequest) (bool, error)) func(agent.GateRequest) bool {
+	return func(req agent.GateRequest) bool {
+		if !req.Destructive {
+			return true
+		}
+		if d.allowlisted(req.Class, req.Target) {
+			return true
+		}
+		ok, err := elicit(req)
+		return err == nil && ok
+	}
+}
