@@ -155,3 +155,9 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 	}
 	return nil
 }
+
+// Partition is the exported two-tier split used by every report surface (CLI
+// report and MCP resources), so tiering never diverges.
+func Partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
+	return partition(all)
+}

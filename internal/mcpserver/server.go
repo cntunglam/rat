@@ -11,6 +11,7 @@ import (
 func New(eng *Engagement) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "aipentest", Version: "0.1.0"}, nil)
 	registerTools(s, &dispatcher{eng: eng})
+	registerResources(s, eng)
 	return s
 }
 

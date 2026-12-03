@@ -1,0 +1,166 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/lamcao/aipentest/internal/report"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const redactedMarker = "[REDACTED]"
+
+// registerResources exposes live engagement state as read-only MCP resources.
+// Everything leaving here goes to the client, so every body is redacted
+// (baseline); internal/report itself renders raw evidence and is not reused.
+func registerResources(s *mcp.Server, eng *Engagement) {
+	add := func(uri, name, desc, mime string, body func() (string, error)) {
+		s.AddResource(&mcp.Resource{URI: uri, Name: name, Description: desc, MIMEType: mime},
+			func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+				text, err := body()
+				if err != nil {
+					return nil, err
+				}
+				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: uri, MIMEType: mime, Text: text}}}, nil
+			})
+	}
+	add("aipentest://findings", "findings", "Two-tier findings: reported and unresolved (redacted)", "application/json",
+		func() (string, error) {
+			rep, unres := redactedPartition(eng)
+			b, err := json.MarshalIndent(map[string][]finding.Finding{"reported": rep, "unresolved": unres}, "", "  ")
+			return string(b), err
+		})
+	add("aipentest://surface", "surface", "Discovered attack surface (redacted)", "application/json",
+		func() (string, error) {
+			b, err := json.MarshalIndent(redactSurface(eng.Surface), "", "  ")
+			return string(b), err
+		})
+	add("aipentest://report", "report", "Markdown report of the findings (redacted)", "text/markdown",
+		func() (string, error) {
+			rep, unres := redactedPartition(eng)
+			return renderMarkdown(rep, unres), nil
+		})
+}
+
+func redactedPartition(eng *Engagement) (reported, unresolved []finding.Finding) {
+	var all []finding.Finding
+	if eng.Store != nil {
+		all = eng.Store.List()
+	}
+	rep, unres := report.Partition(all)
+	return redactAll(rep), redactAll(unres)
+}
+
+func redactAll(in []finding.Finding) []finding.Finding {
+	out := make([]finding.Finding, 0, len(in))
+	for _, f := range in {
+		out = append(out, redactFinding(f))
+	}
+	return out
+}
+
+func redactFinding(f finding.Finding) finding.Finding {
+	f.Title = llm.Redact(f.Title)
+	f.Endpoint = llm.RedactURL(f.Endpoint)
+	f.Consequence = llm.Redact(f.Consequence)
+	f.Remediation = llm.Redact(f.Remediation)
+	ev := make([]finding.Evidence, 0, len(f.Evidence))
+	for _, e := range f.Evidence {
+		ev = append(ev, finding.Evidence{
+			Request: finding.CapturedRequest{
+				Method: e.Request.Method, URL: llm.RedactURL(e.Request.URL),
+				Headers: redactHdrs(e.Request.Headers), Body: llm.Redact(e.Request.Body),
+			},
+			Response: finding.CapturedResponse{
+				Status: e.Response.Status, Headers: redactHdrs(e.Response.Headers), Body: llm.Redact(e.Response.Body),
+			},
+			Note: llm.Redact(e.Note),
+		})
+	}
+	f.Evidence = ev
+	return f
+}
+
+func redactHdrs(h map[string]string) map[string]string {
+	if h == nil {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		out[k] = llm.RedactHeaderValue(k, v)
+	}
+	return out
+}
+
+func redactSurface(s recon.Surface) recon.Surface {
+	out := recon.Surface{}
+	for _, e := range s.Endpoints {
+		out.Endpoints = append(out.Endpoints, llm.RedactURL(e))
+	}
+	for _, c := range s.FrontendSecrets {
+		out.FrontendSecrets = append(out.FrontendSecrets, recon.SecretCandidate{Value: redactedMarker, Kind: c.Kind, SourceURL: llm.RedactURL(c.SourceURL)})
+	}
+	if s.Signals != nil {
+		out.Signals = make(map[string]recon.HostSignals, len(s.Signals))
+		for host, sg := range s.Signals {
+			sg.Headers = redactHdrs(sg.Headers)
+			sg.Cookies = nil // cookie names/values can carry session material
+			metas := make([]string, 0, len(sg.Metas))
+			for _, m := range sg.Metas {
+				metas = append(metas, llm.Redact(m))
+			}
+			sg.Metas = metas
+			srcs := make([]string, 0, len(sg.ScriptSrcs))
+			for _, u := range sg.ScriptSrcs {
+				srcs = append(srcs, llm.RedactURL(u))
+			}
+			sg.ScriptSrcs = srcs
+			subs := make([]recon.Subresource, 0, len(sg.Subresources))
+			for _, r := range sg.Subresources {
+				r.URL = llm.RedactURL(r.URL)
+				subs = append(subs, r)
+			}
+			sg.Subresources = subs
+			out.Signals[host] = sg
+		}
+	}
+	return out
+}
+
+func renderMarkdown(reported, unresolved []finding.Finding) string {
+	var b strings.Builder
+	b.WriteString("# aipentest report\n\n")
+	section := func(title string, fs []finding.Finding) {
+		fmt.Fprintf(&b, "## %s (%d)\n\n", title, len(fs))
+		if len(fs) == 0 {
+			b.WriteString("None.\n\n")
+		}
+		for i, f := range fs {
+			fmt.Fprintf(&b, "### %d. %s\n\n- Severity: %s\n- Class: %s\n- Endpoint: %s\n", i+1, f.Title, f.Severity, f.Class, f.Endpoint)
+			if f.Verification != "" {
+				fmt.Fprintf(&b, "- Verification: %s\n", f.Verification)
+			}
+			if f.Consequence != "" {
+				fmt.Fprintf(&b, "\n**Consequence:** %s\n", f.Consequence)
+			}
+			if f.Remediation != "" {
+				fmt.Fprintf(&b, "\n**Remediation:** %s\n", f.Remediation)
+			}
+			for _, e := range f.Evidence {
+				fmt.Fprintf(&b, "\nEvidence: `%s %s` -> %d\n", e.Request.Method, e.Request.URL, e.Response.Status)
+				if e.Note != "" {
+					fmt.Fprintf(&b, "\n%s\n", e.Note)
+				}
+			}
+			b.WriteString("\n")
+		}
+	}
+	section("Reported findings", reported)
+	section("Unresolved (manual review)", unresolved)
+	return b.String()
+}
