@@ -21,6 +21,10 @@ func nonDestructiveApproval(req agent.GateRequest) bool {
 type dispatcher struct {
 	eng *Engagement
 	mu  sync.Mutex
+	// pending maps an approvalKey tuple to the single server-issued nonce that
+	// is currently awaiting a human answer. Guarded by mu (elicit runs inside
+	// call). A nonce is consumed on use so an approval is single-use.
+	pending map[string]string
 }
 
 // call installs the hybrid approval source (backed by elicit for destructive

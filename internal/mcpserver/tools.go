@@ -2,9 +2,11 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -78,25 +80,46 @@ func approvalKey(name string, g agent.GateRequest) string {
 // middleware fulfils the request via a real session.Elicit and re-invokes the
 // handler, so both paths end up here.
 type approver struct {
+	d       *dispatcher
 	name    string
 	answers mcp.InputResponseMap
 	pending mcp.InputRequestMap
 }
 
-func newApprover(req *mcp.CallToolRequest, name string) *approver {
-	a := &approver{name: name}
+func newApprover(d *dispatcher, req *mcp.CallToolRequest, name string) *approver {
+	a := &approver{d: d, name: name}
 	if req != nil && req.Params != nil {
 		a.answers = req.Params.InputResponses
 	}
 	return a
 }
 
+func newNonce() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic("mcpserver: crypto/rand failed: " + err.Error())
+	}
+	return hex.EncodeToString(b)
+}
+
+// elicit runs under dispatcher.mu (it is called from inside call). Approval is
+// single-use: an answer counts only if its ID carries the nonce the server
+// issued for exactly this tuple, and that nonce is consumed on first use. An
+// unsolicited, stale or replayed answer falls through to a fresh ask (refuse).
 func (a *approver) elicit(g agent.GateRequest) (bool, error) {
 	key := approvalKey(a.name, g)
-	if r, ok := a.answers[key]; ok {
-		er, ok := r.(*mcp.ElicitResult)
-		return ok && er != nil && er.Action == "accept", nil
+	if a.d.pending == nil {
+		a.d.pending = map[string]string{}
 	}
+	if nonce, ok := a.d.pending[key]; ok {
+		if r, ok := a.answers[key+"-"+nonce]; ok {
+			delete(a.d.pending, key) // consume: never honoured twice
+			er, ok := r.(*mcp.ElicitResult)
+			return ok && er != nil && er.Action == "accept", nil
+		}
+	}
+	nonce := newNonce()
+	a.d.pending[key] = nonce
 	target := g.Target
 	if target == "" {
 		target = "(engagement targets)"
@@ -104,7 +127,7 @@ func (a *approver) elicit(g agent.GateRequest) (bool, error) {
 	if a.pending == nil {
 		a.pending = mcp.InputRequestMap{}
 	}
-	a.pending[key] = &mcp.ElicitParams{
+	a.pending[key+"-"+nonce] = &mcp.ElicitParams{
 		Message:         fmt.Sprintf("Approve DESTRUCTIVE check %q (class %s) against %s? It may mutate target state.", a.name, g.Class, llm.RedactURL(target)),
 		RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	}
@@ -132,12 +155,12 @@ func handler[In any](d *dispatcher, name string) mcp.ToolHandlerFor[In, any] {
 		elicit := refuseElicit
 		var ap *approver
 		if destructiveTools[name] {
-			ap = newApprover(req, name)
+			ap = newApprover(d, req, name)
 			elicit = ap.elicit
 		}
 		out, err := d.call(ctx, name, raw, elicit)
 		if err != nil {
-			return nil, nil, err // becomes CallToolResult.IsError
+			return nil, nil, errors.New(llm.Redact(err.Error())) // becomes CallToolResult.IsError
 		}
 		// A destructive gate that has no answer yet refused with no side
 		// effects; ask the client for approval and let it retry.

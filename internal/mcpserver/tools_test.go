@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lamcao/aipentest/internal/agent"
 	"github.com/lamcao/aipentest/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -282,4 +283,53 @@ func TestDestructive_AllowlistSkipsElicitation(t *testing.T) {
 	assert.False(t, r.IsError, text(t, r))
 	assert.Zero(t, atomic.LoadInt32(&asked))
 	assert.Len(t, e.Store.List(), 1)
+}
+
+func TestDestructive_ApprovalIsSingleUse(t *testing.T) {
+	d := &dispatcher{}
+	g := agent.GateRequest{Class: "jwt-forgery", Target: "http://x/me", Destructive: true}
+
+	// First ask: refuses and issues a nonce'd request.
+	a1 := newApprover(d, nil, "test_jwt")
+	ok, _ := a1.elicit(g)
+	require.False(t, ok)
+	require.Len(t, a1.pending, 1)
+	var id string
+	for k := range a1.pending {
+		id = k
+	}
+	accept := mcp.InputResponseMap{id: &mcp.ElicitResult{Action: "accept"}}
+
+	// Answer to the issued nonce is honoured once.
+	a2 := newApprover(d, nil, "test_jwt")
+	a2.answers = accept
+	ok, _ = a2.elicit(g)
+	assert.True(t, ok)
+
+	// Replaying the same answer is refused and triggers a fresh ask.
+	a3 := newApprover(d, nil, "test_jwt")
+	a3.answers = accept
+	ok, _ = a3.elicit(g)
+	assert.False(t, ok, "replayed approval must be refused")
+	assert.Len(t, a3.pending, 1)
+
+	// An unsolicited accept (never issued by the server) is refused.
+	a4 := newApprover(d, nil, "test_jwt")
+	a4.answers = mcp.InputResponseMap{approvalKey("test_jwt", g) + "-deadbeef": &mcp.ElicitResult{Action: "accept"}}
+	ok, _ = a4.elicit(g)
+	assert.False(t, ok, "unsolicited accept must be refused")
+
+	// A nonce for one target cannot authorize another.
+	g2 := agent.GateRequest{Class: "jwt-forgery", Target: "http://x/other", Destructive: true}
+	a5 := newApprover(d, nil, "test_jwt")
+	a5.answers = mcp.InputResponseMap{id: &mcp.ElicitResult{Action: "accept"}}
+	ok, _ = a5.elicit(g2)
+	assert.False(t, ok)
+}
+
+func TestNewEngagement_RejectsProductionWithDestructive(t *testing.T) {
+	cfg := cfgFor(t, "http://127.0.0.1:1")
+	cfg.AllowDestructive, cfg.IsProduction = true, true
+	_, err := NewEngagement(context.Background(), cfg)
+	require.Error(t, err)
 }

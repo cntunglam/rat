@@ -41,6 +41,11 @@ func NewEngagement(ctx context.Context, cfg *config.Engagement) (*Engagement, er
 	if cfg == nil {
 		return nil, errors.New("mcpserver: nil engagement config")
 	}
+	// Mirrors config.Load: never run destructive checks against production, even
+	// if a caller built the config without Load.
+	if cfg.AllowDestructive && cfg.IsProduction {
+		return nil, errors.New("mcpserver: allow_destructive and is_production are mutually exclusive")
+	}
 	pol := policy.New(cfg.Scope, cfg.Policy)
 	eng := httpengine.New(cfg.Accounts, pol, cfg.Budgets.MaxRequests)
 	surface, err := recon.Discover(ctx, eng, cfg.Targets, cfg.APISpecPath)
