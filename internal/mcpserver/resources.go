@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/lamcao/aipentest/internal/history"
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/lamcao/aipentest/internal/recon"
 	"github.com/lamcao/aipentest/internal/report"
@@ -69,21 +70,36 @@ func redactFinding(f finding.Finding) finding.Finding {
 	f.Endpoint = llm.RedactURL(f.Endpoint)
 	f.Consequence = llm.Redact(f.Consequence)
 	f.Remediation = llm.Redact(f.Remediation)
+	// For secret-exposure classes the body IS the secret (.env, .git/config),
+	// which llm.Redact's regexes miss: use a marker, same policy as history.
+	body := llm.Redact
+	if history.IsSecretExposureClass(f.Class) {
+		body = func(string) string { return history.SecretBodyMarker }
+	}
 	ev := make([]finding.Evidence, 0, len(f.Evidence))
 	for _, e := range f.Evidence {
 		ev = append(ev, finding.Evidence{
 			Request: finding.CapturedRequest{
 				Method: e.Request.Method, URL: llm.RedactURL(e.Request.URL),
-				Headers: redactHdrs(e.Request.Headers), Body: llm.Redact(e.Request.Body),
+				Headers: redactHdrs(e.Request.Headers), Body: bodyOrEmpty(body, e.Request.Body),
 			},
 			Response: finding.CapturedResponse{
-				Status: e.Response.Status, Headers: redactHdrs(e.Response.Headers), Body: llm.Redact(e.Response.Body),
+				Status: e.Response.Status, Headers: redactHdrs(e.Response.Headers), Body: bodyOrEmpty(body, e.Response.Body),
 			},
 			Note: llm.Redact(e.Note),
 		})
 	}
 	f.Evidence = ev
 	return f
+}
+
+// bodyOrEmpty leaves empty bodies empty so a marker doesn't appear where
+// there was no body.
+func bodyOrEmpty(redact func(string) string, b string) string {
+	if b == "" {
+		return ""
+	}
+	return redact(b)
 }
 
 func redactHdrs(h map[string]string) map[string]string {

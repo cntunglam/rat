@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/lamcao/aipentest/internal/finding"
@@ -69,4 +70,72 @@ func TestResources_SurfaceJSON(t *testing.T) {
 	assert.Contains(t, body, "http://x/api/users")
 	assert.Contains(t, body, "http://x/login")
 	assert.NotContains(t, body, "AKIAREALSECRETVALUE1")
+}
+
+func TestResources_Redacted(t *testing.T) {
+	const (
+		appKey = "base64:Zm9vYmFyYmF6cXV4c2VjcmV0a2V5MTIzNDU2Nzg5MDE="
+		dbURL  = "postgres://dbuser:Sup3rPw@dbhost/prod"
+	)
+	st := finding.NewStore()
+	envEv := []finding.Evidence{{
+		Request:  finding.CapturedRequest{Method: "GET", URL: "http://x/.env"},
+		Response: finding.CapturedResponse{Status: 200, Body: "APP_NAME=x\nAPP_KEY=" + appKey + "\nDATABASE_URL=" + dbURL + "\nCUSTOM_VAULT=zzvaultvalue99\n"},
+	}}
+	st.Add(context.Background(), finding.Finding{Title: "env exposed", Class: "exposed-secret", Severity: "high", Endpoint: "http://x/.env", Evidence: envEv, Verification: "verified", Active: true})
+	jsonEv := []finding.Evidence{{
+		Request:  finding.CapturedRequest{Method: "POST", URL: "http://x/login", Headers: map[string]string{"Authorization": "Bearer evid.bearer.tokenvalue", "Cookie": "sid=cookiesecret77"}, Body: `{"password":"hunter2hunter2"}`},
+		Response: finding.CapturedResponse{Status: 200, Headers: map[string]string{"Set-Cookie": "sid=setcookiesecret88"}, Body: `{"password":"hunter2hunter2"}`},
+		Note:     "leaked password=notesecret1234",
+	}}
+	st.Add(context.Background(), finding.Finding{Title: "idor", Class: "idor", Severity: "high", Endpoint: "http://x/login", Evidence: jsonEv, Verification: "verified", Active: true})
+	st.Add(context.Background(), finding.Finding{Title: "vcs concern", Class: "exposed-vcs", Severity: "low", Endpoint: "http://x/.git/config", Verification: "concern",
+		Evidence: []finding.Evidence{{Response: finding.CapturedResponse{Status: 200, Body: "[remote \"origin\"]\n url = https://user:gitpat9999@h/r.git"}}}})
+	cs := resClient(t, &Engagement{Store: st, Surface: recon.Surface{
+		Signals: map[string]recon.HostSignals{"x": {
+			Headers: map[string]string{"Authorization": "Bearer surf.bearer.value", "Set-Cookie": "sid=surfcookie55"},
+			Cookies: []string{"sid=surfcookie55"},
+		}},
+	}})
+
+	secrets := []string{appKey, "Zm9vYmFy", dbURL, "Sup3rPw", "zzvaultvalue99", "hunter2hunter2", "evid.bearer.tokenvalue",
+		"cookiesecret77", "setcookiesecret88", "notesecret1234", "gitpat9999", "surf.bearer.value", "surfcookie55"}
+	findings := readRes(t, cs, "aipentest://findings")
+	for _, uri := range []string{"aipentest://findings", "aipentest://report", "aipentest://surface"} {
+		body := readRes(t, cs, uri)
+		for _, s := range secrets {
+			assert.NotContains(t, body, s, "%s leaked %s", uri, s)
+		}
+	}
+	assert.Contains(t, findings, "[REDACTED secrets-file body]")
+}
+
+// A new string field on finding.Finding/Evidence/Captured* must be classified
+// here (and handled in redactFinding) before it can ship through resources.
+func TestRedactFinding_FieldInventory(t *testing.T) {
+	known := map[string]bool{
+		"finding.Finding.ID": true, "finding.Finding.Title": true, "finding.Finding.Class": true,
+		"finding.Finding.Severity": true, "finding.Finding.Endpoint": true, "finding.Finding.Consequence": true,
+		"finding.Finding.Remediation": true, "finding.Finding.Verification": true,
+		"finding.Evidence.Note":          true,
+		"finding.CapturedRequest.Method": true, "finding.CapturedRequest.URL": true, "finding.CapturedRequest.Body": true,
+		"finding.CapturedResponse.Body": true,
+	}
+	for _, typ := range []reflect.Type{reflect.TypeOf(finding.Finding{}), reflect.TypeOf(finding.Evidence{}),
+		reflect.TypeOf(finding.CapturedRequest{}), reflect.TypeOf(finding.CapturedResponse{})} {
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			k := reflect.TypeOf(finding.Finding{}).PkgPath()
+			_ = k
+			name := "finding." + typ.Name() + "." + f.Name
+			switch f.Type.Kind() {
+			case reflect.String, reflect.Map, reflect.Slice, reflect.Interface, reflect.Struct:
+				if f.Type == reflect.TypeOf(finding.CapturedRequest{}) || f.Type == reflect.TypeOf(finding.CapturedResponse{}) ||
+					f.Type == reflect.TypeOf([]finding.Evidence{}) || f.Type == reflect.TypeOf(map[string]string{}) {
+					continue // structurally handled (Headers via redactHdrs, nested types inventoried)
+				}
+				assert.True(t, known[name], "unclassified field %s: add redaction in redactFinding and list it here", name)
+			}
+		}
+	}
 }

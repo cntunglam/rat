@@ -88,6 +88,13 @@ func isSecretExposureClass(class string) bool {
 	return false
 }
 
+// IsSecretExposureClass and SecretBodyMarker expose the same policy to other
+// outbound surfaces (e.g. the MCP resources) so they stay in lockstep.
+func IsSecretExposureClass(class string) bool { return isSecretExposureClass(class) }
+
+// SecretBodyMarker is the placeholder stored in place of a secrets-file body.
+const SecretBodyMarker = secretBodyMarker
+
 // evidenceText renders evidence as masked text. Header values are redacted by
 // NAME first (llm.RedactHeaderValue catches Cookie/Set-Cookie and
 // credential-named headers that the value regexes miss), then the whole
