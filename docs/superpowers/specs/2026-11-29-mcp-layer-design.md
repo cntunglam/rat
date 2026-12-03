@@ -1,7 +1,13 @@
 # aipentest MCP Layer — Design
 
-**Status:** design updated post-builder-check; authorization = **hybrid (3)**. Ready to plan as its own project (after A07). Not committed on a feature branch yet.
+**Status:** design updated post-builder-check; authorization = **hybrid (3)**. Approved; planning started 2026-12-03 on branch `mcp-layer`.
 **Date:** 2026-11-29
+
+## Planning decisions (2026-12-03)
+
+- **MCP library:** the official `github.com/modelcontextprotocol/go-sdk/mcp` (operator chose it over mark3labs/mcp-go). It provides stdio, typed tools (`mcp.AddTool[In,Out]`, schema from `json`/`jsonschema` struct tags), resources (`AddResource`/`AddResourceTemplate`) and server-initiated elicitation (`(*ServerSession).Elicit`) — covering phases 2–4 without a library switch. Pin the current stable tag at `go get` time (v1.9.0 was already superseded on 2026-12-03); verify the exact `ElicitParams`/`ElicitResult` fields and the tool-handler→`ServerSession` access path against the pinned tag during implementation.
+- **Plan scope:** ONE combined plan covering phases 1–4 (operator chose this over MVP-only), structured as phased task groups — each phase an independently shippable milestone, so a reviewer can still gate phase by phase.
+- **Adapter entry point:** `agent.dispatch` is unexported, so the plan adds a thin exported tool-dispatch method on `*Agent` (reusing the real gate/redaction/audit) rather than relocating the adapter into the `agent` package.
 
 ## Intent & why
 
