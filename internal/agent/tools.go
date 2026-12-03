@@ -400,7 +400,7 @@ func (a *Agent) httpRequestGate(method, target string) string {
 		if !a.allowDestructive {
 			return fmt.Sprintf("%s with a mutating method (%s) is refused: allow_destructive is not enabled for this engagement", httpGateRefusalPrefix, safeMethod(method))
 		}
-		if a.approvedMutatingForTarget(target) {
+		if a.approvedMutatingForTargetOrSource(target) {
 			return ""
 		}
 		return fmt.Sprintf("%s with a mutating method (%s) requires an approved mutating plan item for %s", httpGateRefusalPrefix, safeMethod(method), target)
@@ -418,10 +418,60 @@ func (a *Agent) executeGate(class, target, param string) string {
 	if a.phase != "execute" {
 		return ""
 	}
-	if a.approvedFor(class, target, param) {
+	if a.approvalSource != nil {
+		if a.approvalSource(GateRequest{Class: class, Target: target, Param: param, Destructive: isDestructiveClass(class)}) {
+			return ""
+		}
+	} else if a.approvedFor(class, target, param) {
 		return ""
 	}
 	return fmt.Sprintf("%s for %s %s", gateRefusalPrefix, class, target)
+}
+
+// GateRequest describes one gated check for a pluggable approval source.
+// Destructive is true for the switch-gated checks (jwt-forgery, the rate-limit
+// family, mutating http_request/injection) and false for ordinary checks.
+type GateRequest struct {
+	Class, Target, Param string
+	Destructive          bool
+}
+
+// SetApprovalSource installs a source that decides gate approvals INSTEAD of
+// the approved-plan lookup (the allow_destructive switch still runs first).
+// nil (the default) keeps the CLI behavior.
+func (a *Agent) SetApprovalSource(fn func(GateRequest) bool) { a.approvalSource = fn }
+
+// DispatchTool runs one tool call by name through the normal dispatch path.
+func (a *Agent) DispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, error) {
+	return a.dispatch(ctx, llm.ToolCall{Name: name, Args: rawArgs})
+}
+
+// isDestructiveClass reports whether a gate class belongs to a switch-gated
+// (allow_destructive) check.
+func isDestructiveClass(class string) bool {
+	switch class {
+	case jwtForgeryClass, rateLimitClass, resetRateLimitClass, registrationRateLimitClass:
+		return true
+	}
+	return false
+}
+
+// approvedMutatingForTargetOrSource is approvedMutatingForTarget, or the
+// approval source's answer when one is installed.
+func (a *Agent) approvedMutatingForTargetOrSource(target string) bool {
+	if a.approvalSource != nil {
+		return a.approvalSource(GateRequest{Class: "http_request", Target: target, Destructive: true})
+	}
+	return a.approvedMutatingForTarget(target)
+}
+
+// approvedMutatingForOrSource is approvedMutatingFor, or the approval source's
+// answer when one is installed.
+func (a *Agent) approvedMutatingForOrSource(class, target, param string) bool {
+	if a.approvalSource != nil {
+		return a.approvalSource(GateRequest{Class: class, Target: target, Param: param, Destructive: true})
+	}
+	return a.approvedMutatingFor(class, target, param)
 }
 
 // injectLocation resolves an injection tool's location arguments. The location
@@ -454,7 +504,7 @@ func (a *Agent) injectionGate(class, target, param, method string) string {
 	if !a.allowDestructive {
 		return fmt.Sprintf("%s with a mutating method (%s) is refused: allow_destructive is not enabled for this engagement", httpGateRefusalPrefix, safeMethod(method))
 	}
-	if a.approvedMutatingFor(class, target, param) {
+	if a.approvedMutatingForOrSource(class, target, param) {
 		return ""
 	}
 	return fmt.Sprintf("%s with a mutating method (%s) requires an approved mutating plan item for %s", httpGateRefusalPrefix, safeMethod(method), target)
@@ -484,7 +534,11 @@ func (a *Agent) stackGate(check checks.StackCheck, target string) string {
 	if a.phase != "execute" {
 		return ""
 	}
-	if a.approvedStackFor(check, target) {
+	if a.approvalSource != nil {
+		if a.approvalSource(GateRequest{Class: check.Class, Target: target}) {
+			return ""
+		}
+	} else if a.approvedStackFor(check, target) {
 		return ""
 	}
 	return fmt.Sprintf("%s for %s %s", gateRefusalPrefix, check.Class, target)

@@ -132,7 +132,10 @@ type Agent struct {
 	//   (fail-closed).
 	phase        string
 	approvedPlan []plan.Item // the already-approved plan the execute gate checks against
-	proposed     []plan.Item // items the model proposed this run (discover mode)
+	// approvalSource, when non-nil, replaces the approvedPlan lookup in the gates
+	// (the MCP layer's approval seam). nil keeps the CLI behavior.
+	approvalSource func(GateRequest) bool
+	proposed       []plan.Item // items the model proposed this run (discover mode)
 
 	// browser is the scope-gated recon browser the execute-phase run_dom_xss tool
 	// drives. It is nil unless the pipeline built one (BrowserRecon on + a Chrome
