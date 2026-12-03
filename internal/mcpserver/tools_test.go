@@ -51,11 +51,11 @@ func TestServer_ListsNonDestructiveTools(t *testing.T) {
 	}
 	for _, n := range []string{"recon", "http_request", "scan_ports", "enumerate_dns", "run_nuclei", "run_stack_check",
 		"scan_frontend_secrets", "scan_source_secrets", "compare_access", "test_unauthenticated_access",
-		"test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli",
-		"run_dom_xss", "test_session"} {
+		"test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli"} {
 		assert.True(t, got[n], "missing %s", n)
 	}
-	for _, n := range []string{"propose_action", "record_finding", "execute"} {
+	for _, n := range []string{"propose_action", "record_finding", "execute",
+		"run_dom_xss", "test_session", "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit"} {
 		assert.False(t, got[n], "must not expose %s", n)
 	}
 }
@@ -74,18 +74,35 @@ func TestServer_HTTPRequestInScope(t *testing.T) {
 
 func TestServer_OutOfScopeRefused(t *testing.T) {
 	var hits int32
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 	}))
-	t.Cleanup(other.Close)
-	srv := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(srv.Close)
 	cs := connect(t, srv.URL)
-	// Both servers are 127.0.0.1; use a distinct hostname that is not in scope.
+	atomic.StoreInt32(&hits, 0) // discard recon-time requests
+	// Distinct hostname that is not in scope (the in-scope host is 127.0.0.1).
 	r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "http_request", Arguments: map[string]any{"url": "http://out-of-scope.invalid/x"}})
 	require.NoError(t, err)
 	assert.True(t, r.IsError)
-	assert.Zero(t, atomic.LoadInt32(&hits))
+	assert.Zero(t, atomic.LoadInt32(&hits), "refusal must not reach the in-scope server either")
+}
+
+// Passive-discovery tools were dead over MCP (phase "execute" excludes them);
+// AllTools makes them callable without changing the phase.
+func TestServer_PassiveToolCallable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	cs := connect(t, srv.URL)
+	rr, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "recon", Arguments: map[string]any{}})
+	require.NoError(t, err)
+	assert.False(t, rr.IsError, "recon must be callable over MCP")
+	for _, n := range []string{"scan_frontend_secrets", "scan_source_secrets"} {
+		r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: n, Arguments: map[string]any{}})
+		require.NoError(t, err)
+		if len(r.Content) > 0 {
+			assert.NotContains(t, text(t, r), "is not available in the", n)
+		}
+	}
 }
 
 func TestServer_ResultRedacted(t *testing.T) {
@@ -184,8 +201,9 @@ func TestDestructive_ToolsRegistered(t *testing.T) {
 	for _, tl := range res.Tools {
 		got[tl.Name] = true
 	}
-	for _, n := range []string{"test_jwt", "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit"} {
-		assert.True(t, got[n], "missing %s", n)
+	assert.True(t, got["test_jwt"], "missing test_jwt")
+	for _, n := range []string{"test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit"} {
+		assert.False(t, got[n], "browser-only tool %s must not be registered", n)
 	}
 }
 

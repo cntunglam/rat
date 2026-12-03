@@ -139,3 +139,20 @@ func TestRedactFinding_FieldInventory(t *testing.T) {
 		}
 	}
 }
+
+// The surface resource exposes recon.Surface/HostSignals; a new string-bearing
+// field there must be classified (and handled in the surface redaction).
+func TestRedactSurface_FieldInventory(t *testing.T) {
+	known := map[string]bool{
+		"recon.Surface.Endpoints": true, "recon.Surface.FrontendSecrets": true, "recon.Surface.Signals": true,
+		"recon.HostSignals.Headers": true, "recon.HostSignals.Cookies": true, "recon.HostSignals.Metas": true,
+		"recon.HostSignals.ScriptSrcs": true, "recon.HostSignals.Subresources": true,
+		"recon.HostSignals.FaviconHash": true, "recon.HostSignals.ProbePaths": true, "recon.HostSignals.Soft404": true,
+	}
+	for _, typ := range []reflect.Type{reflect.TypeOf(recon.Surface{}), reflect.TypeOf(recon.HostSignals{})} {
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			assert.True(t, known["recon."+typ.Name()+"."+f.Name], "unclassified field recon.%s.%s: add redaction in the surface resource and list it here", typ.Name(), f.Name)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/lamcao/aipentest/internal/agent"
@@ -32,11 +33,6 @@ type paramArgs struct {
 	Param string `json:"param" jsonschema:"query parameter to test"`
 }
 
-type domXSSArgs struct {
-	Target string `json:"target" jsonschema:"absolute page URL; must be in scope"`
-	Param  string `json:"param" jsonschema:"query parameter to test"`
-}
-
 type urlArgs struct {
 	URL string `json:"url" jsonschema:"absolute URL; must be in scope"`
 }
@@ -54,10 +50,6 @@ type stackCheckArgs struct {
 
 type targetArgs struct {
 	Target string `json:"target" jsonschema:"absolute URL of an authenticated endpoint; must be in scope"`
-}
-
-type sessionArgs struct {
-	Target string `json:"target" jsonschema:"absolute app URL; must be in scope"`
 }
 
 // refuseElicit is the elicit for non-destructive tools: their gates never reach
@@ -137,10 +129,7 @@ func (a *approver) elicit(g agent.GateRequest) (bool, error) {
 // destructiveTools are registered behind elicitation/allowlist approval and the
 // agent's allow_destructive interlock.
 var destructiveTools = map[string]bool{
-	"test_jwt":                     true,
-	"test_rate_limit":              true,
-	"test_reset_rate_limit":        true,
-	"test_registration_rate_limit": true,
+	"test_jwt": true,
 }
 
 // handler adapts a typed tool to dispatcher.call. The dispatch output is
@@ -160,7 +149,7 @@ func handler[In any](d *dispatcher, name string) mcp.ToolHandlerFor[In, any] {
 		}
 		out, err := d.call(ctx, name, raw, elicit)
 		if err != nil {
-			return nil, nil, errors.New(llm.Redact(err.Error())) // becomes CallToolResult.IsError
+			return nil, nil, errors.New(llm.Redact(redactURLs(err.Error()))) // becomes CallToolResult.IsError
 		}
 		// A destructive gate that has no answer yet refused with no side
 		// effects; ask the client for approval and let it retry.
@@ -196,13 +185,16 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[paramArgs](s, d, "test_open_redirect", "Test a query parameter for open redirect (GET).")
 	add[paramArgs](s, d, "test_crlf", "Test a query parameter for CRLF/header injection (GET).")
 	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET).")
-	add[domXSSArgs](s, d, "run_dom_xss", "Test a query parameter for DOM XSS in a real browser. Needs a browser; errors otherwise.")
-	add[sessionArgs](s, d, "test_session", "Run session-lifecycle checks using the configured login. Skipped without a browser and login.")
 
 	// Destructive: need allow_destructive on the server AND a per-use human yes
 	// (elicitation) or a config allowlist entry.
 	add[targetArgs](s, d, "test_jwt", "DESTRUCTIVE-CAPABLE. Test whether a target accepts a forged JWT (auth bypass). Needs allow_destructive enabled server-side and per-use human approval.")
-	add[noArgs](s, d, "test_rate_limit", "DESTRUCTIVE-CAPABLE. Login rate-limit check. Needs a browser; skipped otherwise. Needs allow_destructive and human approval.")
-	add[noArgs](s, d, "test_reset_rate_limit", "DESTRUCTIVE-CAPABLE. Password-reset rate-limit check. Needs a browser; skipped otherwise. Needs allow_destructive and human approval.")
-	add[noArgs](s, d, "test_registration_rate_limit", "DESTRUCTIVE-CAPABLE. Registration rate-limit check. Needs a browser; skipped otherwise. Needs allow_destructive and human approval.")
+}
+
+var urlRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// redactURLs masks credentials/tokens inside any URL embedded in s (an error
+// may echo a request URL carrying a token in its query or userinfo).
+func redactURLs(s string) string {
+	return urlRe.ReplaceAllStringFunc(s, llm.RedactURL)
 }

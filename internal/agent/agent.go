@@ -130,7 +130,10 @@ type Agent struct {
 	//   detection), or "execute" (intrusive checks hard-gated against approvedPlan).
 	//   An unrecognised phase exposes NO tools and refuses every dispatch
 	//   (fail-closed).
-	phase        string
+	phase string
+	// allTools makes every registered tool dispatchable regardless of phase
+	// (tool availability only; execute gates still key off phase).
+	allTools     bool
 	approvedPlan []plan.Item // the already-approved plan the execute gate checks against
 	// approvalSource, when non-nil, replaces the approvedPlan lookup in the gates
 	// (the MCP layer's approval seam). nil keeps the CLI behavior.
@@ -206,6 +209,9 @@ type PhaseOptions struct {
 	// unknown and fails closed: no tools are offered and every dispatch is
 	// refused.
 	Phase string
+	// AllTools widens tool AVAILABILITY to the full registered set without
+	// changing Phase, so phase-keyed gates (execute/destructive) still enforce.
+	AllTools bool
 	// Plan is the already-approved plan the execute gate matches intrusive
 	// checks against. Only items with Status == plan.StatusApproved can gate a
 	// check open.
@@ -328,7 +334,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
+		phase: phaseOpts.Phase, allTools: phaseOpts.AllTools, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }

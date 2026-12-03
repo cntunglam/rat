@@ -61,3 +61,15 @@ func TestNewEngagement_ReconEmptyStillServes(t *testing.T) {
 	assert.NotNil(t, e.Agent)
 	assert.Empty(t, e.Surface.Endpoints)
 }
+
+func TestNewEngagement_RefusesProduction(t *testing.T) {
+	cfg := cfgFor(t, "http://127.0.0.1:1")
+	cfg.IsProduction, cfg.RefuseOnProduction = true, true
+	_, err := NewEngagement(context.Background(), cfg)
+	require.Error(t, err)
+
+	// Production without refuse_on_production only warns.
+	cfg.RefuseOnProduction = false
+	_, err = NewEngagement(context.Background(), cfg)
+	require.NoError(t, err)
+}

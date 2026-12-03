@@ -46,6 +46,13 @@ func NewEngagement(ctx context.Context, cfg *config.Engagement) (*Engagement, er
 	if cfg.AllowDestructive && cfg.IsProduction {
 		return nil, errors.New("mcpserver: allow_destructive and is_production are mutually exclusive")
 	}
+	// Mirrors the CLI's checkProduction: refuse, or warn loudly, before any request.
+	if cfg.IsProduction {
+		if cfg.RefuseOnProduction {
+			return nil, errors.New("mcpserver: refusing to run: target is production and refuse_on_production is set")
+		}
+		log.Printf("WARNING: target is flagged as PRODUCTION (%q); proceed with extreme care", llm.Redact(cfg.Name))
+	}
 	pol := policy.New(cfg.Scope, cfg.Policy)
 	eng := httpengine.New(cfg.Accounts, pol, cfg.Budgets.MaxRequests)
 	surface, err := recon.Discover(ctx, eng, cfg.Targets, cfg.APISpecPath)
@@ -54,6 +61,6 @@ func NewEngagement(ctx context.Context, cfg *config.Engagement) (*Engagement, er
 		surface = recon.Surface{}
 	}
 	store := finding.NewStore()
-	ag := agent.New(noopProvider{}, eng, store, surface, cfg.Accounts, cfg.Budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil, agent.NetworkOptions{}, agent.PhaseOptions{Phase: "execute", AllowDestructive: cfg.AllowDestructive})
+	ag := agent.New(noopProvider{}, eng, store, surface, cfg.Accounts, cfg.Budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil, agent.NetworkOptions{}, agent.PhaseOptions{Phase: "execute", AllowDestructive: cfg.AllowDestructive, AllTools: true})
 	return &Engagement{Agent: ag, Store: store, Surface: surface, Pol: pol, Eng: eng, Cfg: cfg}, nil
 }

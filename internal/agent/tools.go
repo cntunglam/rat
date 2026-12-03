@@ -303,6 +303,13 @@ func (a *Agent) toolAllowedInPhase(name string) bool {
 	if a.phase == "" {
 		return true
 	}
+	if a.allTools {
+		for _, d := range toolDefs() {
+			if d.Name == name {
+				return true
+			}
+		}
+	}
 	for _, d := range a.toolDefsForPhase() {
 		if d.Name == name {
 			return true
