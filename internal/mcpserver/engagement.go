@@ -49,6 +49,6 @@ func NewEngagement(ctx context.Context, cfg *config.Engagement) (*Engagement, er
 		surface = recon.Surface{}
 	}
 	store := finding.NewStore()
-	ag := agent.New(noopProvider{}, eng, store, surface, cfg.Accounts, cfg.Budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil, agent.NetworkOptions{}, agent.PhaseOptions{Phase: "execute"})
+	ag := agent.New(noopProvider{}, eng, store, surface, cfg.Accounts, cfg.Budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil, agent.NetworkOptions{}, agent.PhaseOptions{Phase: "execute", AllowDestructive: cfg.AllowDestructive})
 	return &Engagement{Agent: ag, Store: store, Surface: surface, Pol: pol, Eng: eng, Cfg: cfg}, nil
 }

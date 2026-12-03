@@ -2,9 +2,13 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 
+	"github.com/lamcao/aipentest/internal/agent"
 	"github.com/lamcao/aipentest/internal/llm"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -46,22 +50,99 @@ type stackCheckArgs struct {
 	Target  string `json:"target" jsonschema:"absolute base URL; must be in scope"`
 }
 
+type targetArgs struct {
+	Target string `json:"target" jsonschema:"absolute URL of an authenticated endpoint; must be in scope"`
+}
+
 type sessionArgs struct {
 	Target string `json:"target" jsonschema:"absolute app URL; must be in scope"`
+}
+
+// refuseElicit is the elicit for non-destructive tools: their gates never reach
+// it, and if one ever did it would refuse.
+func refuseElicit(agent.GateRequest) (bool, error) { return false, nil }
+
+// approvalKey binds an elicitation answer to one exact gate request, so an
+// accept given for one (tool,class,target,param) cannot be replayed for another.
+func approvalKey(name string, g agent.GateRequest) string {
+	sum := sha256.Sum256([]byte(name + "\x00" + g.Class + "\x00" + g.Target + "\x00" + g.Param))
+	return "approve-" + hex.EncodeToString(sum[:8])
+}
+
+// approver is the per-call elicit for a destructive tool. The SDK (protocol
+// 2026-07-28) forbids a server-initiated elicitation while serving a call, so
+// approval uses multi round-trip: an unanswered gate refuses (no side effects:
+// gates sit before any probe), records an ElicitParams, and the handler returns
+// it as InputRequests; the client answers and retries with InputResponses, which
+// elicit then reads. For clients on older protocol versions the SDK's server
+// middleware fulfils the request via a real session.Elicit and re-invokes the
+// handler, so both paths end up here.
+type approver struct {
+	name    string
+	answers mcp.InputResponseMap
+	pending mcp.InputRequestMap
+}
+
+func newApprover(req *mcp.CallToolRequest, name string) *approver {
+	a := &approver{name: name}
+	if req != nil && req.Params != nil {
+		a.answers = req.Params.InputResponses
+	}
+	return a
+}
+
+func (a *approver) elicit(g agent.GateRequest) (bool, error) {
+	key := approvalKey(a.name, g)
+	if r, ok := a.answers[key]; ok {
+		er, ok := r.(*mcp.ElicitResult)
+		return ok && er != nil && er.Action == "accept", nil
+	}
+	target := g.Target
+	if target == "" {
+		target = "(engagement targets)"
+	}
+	if a.pending == nil {
+		a.pending = mcp.InputRequestMap{}
+	}
+	a.pending[key] = &mcp.ElicitParams{
+		Message:         fmt.Sprintf("Approve DESTRUCTIVE check %q (class %s) against %s? It may mutate target state.", a.name, g.Class, llm.RedactURL(target)),
+		RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}
+	return false, nil
+}
+
+// destructiveTools are registered behind elicitation/allowlist approval and the
+// agent's allow_destructive interlock.
+var destructiveTools = map[string]bool{
+	"test_jwt":                     true,
+	"test_rate_limit":              true,
+	"test_reset_rate_limit":        true,
+	"test_registration_rate_limit": true,
 }
 
 // handler adapts a typed tool to dispatcher.call. The dispatch output is
 // already redacted by the agent; it is passed through llm.Redact again as a
 // belt-and-braces guard so a secret never reaches the MCP client.
 func handler[In any](d *dispatcher, name string) mcp.ToolHandlerFor[In, any] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		raw, err := json.Marshal(in)
 		if err != nil {
 			return nil, nil, err
 		}
-		out, err := d.call(ctx, name, raw)
+		elicit := refuseElicit
+		var ap *approver
+		if destructiveTools[name] {
+			ap = newApprover(req, name)
+			elicit = ap.elicit
+		}
+		out, err := d.call(ctx, name, raw, elicit)
 		if err != nil {
 			return nil, nil, err // becomes CallToolResult.IsError
+		}
+		// A destructive gate that has no answer yet refused with no side
+		// effects; ask the client for approval and let it retry.
+		if ap != nil && len(ap.pending) > 0 && strings.HasPrefix(out, "refused:") {
+			return &mcp.CallToolResult{InputRequests: ap.pending}, nil, nil
 		}
 		res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: llm.Redact(out)}}}
 		if strings.HasPrefix(out, "refused:") {
@@ -94,4 +175,11 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET).")
 	add[domXSSArgs](s, d, "run_dom_xss", "Test a query parameter for DOM XSS in a real browser. Needs a browser; errors otherwise.")
 	add[sessionArgs](s, d, "test_session", "Run session-lifecycle checks using the configured login. Skipped without a browser and login.")
+
+	// Destructive: need allow_destructive on the server AND a per-use human yes
+	// (elicitation) or a config allowlist entry.
+	add[targetArgs](s, d, "test_jwt", "DESTRUCTIVE-CAPABLE. Test whether a target accepts a forged JWT (auth bypass). Needs allow_destructive enabled server-side and per-use human approval.")
+	add[noArgs](s, d, "test_rate_limit", "DESTRUCTIVE-CAPABLE. Login rate-limit check. Needs a browser; skipped otherwise. Needs allow_destructive and human approval.")
+	add[noArgs](s, d, "test_reset_rate_limit", "DESTRUCTIVE-CAPABLE. Password-reset rate-limit check. Needs a browser; skipped otherwise. Needs allow_destructive and human approval.")
+	add[noArgs](s, d, "test_registration_rate_limit", "DESTRUCTIVE-CAPABLE. Registration rate-limit check. Needs a browser; skipped otherwise. Needs allow_destructive and human approval.")
 }

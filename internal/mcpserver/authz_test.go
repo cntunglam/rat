@@ -32,7 +32,7 @@ func TestDispatcher_SerializesCalls(t *testing.T) {
 	d.mu.Lock()
 	done := make(chan struct{})
 	go func() {
-		_, _ = d.call(context.Background(), "test_sqli", args)
+		_, _ = d.call(context.Background(), "test_sqli", args, refuseElicit)
 		close(done)
 	}()
 	select {
@@ -53,7 +53,7 @@ func TestDispatcher_SerializesCalls(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = d.call(context.Background(), "test_sqli", args)
+			_, _ = d.call(context.Background(), "test_sqli", args, refuseElicit)
 		}()
 	}
 	wg.Wait()

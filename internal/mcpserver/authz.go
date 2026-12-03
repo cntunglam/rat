@@ -23,10 +23,14 @@ type dispatcher struct {
 	mu  sync.Mutex
 }
 
-func (d *dispatcher) call(ctx context.Context, name string, rawArgs json.RawMessage) (string, error) {
+// call installs the hybrid approval source (backed by elicit for destructive
+// gates) and dispatches under one mutex hold. The agent's allow_destructive
+// interlock runs before any gate, so elicit is only reached when the operator
+// enabled the switch.
+func (d *dispatcher) call(ctx context.Context, name string, rawArgs json.RawMessage, elicit func(agent.GateRequest) (bool, error)) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.eng.Agent.SetApprovalSource(nonDestructiveApproval)
+	d.eng.Agent.SetApprovalSource(d.hybridApproval(elicit))
 	return d.eng.Agent.DispatchTool(ctx, name, rawArgs)
 }
 

@@ -2,12 +2,15 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/lamcao/aipentest/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,7 +54,7 @@ func TestServer_ListsNonDestructiveTools(t *testing.T) {
 		"run_dom_xss", "test_session"} {
 		assert.True(t, got[n], "missing %s", n)
 	}
-	for _, n := range []string{"test_jwt", "propose_action", "record_finding", "execute", "test_rate_limit"} {
+	for _, n := range []string{"propose_action", "record_finding", "execute"} {
 		assert.False(t, got[n], "must not expose %s", n)
 	}
 }
@@ -96,4 +99,187 @@ func TestServer_ResultRedacted(t *testing.T) {
 	out := text(t, r)
 	assert.False(t, strings.Contains(out, "hunter2-secret-value"), out)
 	assert.False(t, strings.Contains(out, "sk-live-ABCDEF123456"), out)
+}
+
+// --- destructive tools -------------------------------------------------------
+
+func destructiveJWT(t *testing.T) string {
+	t.Helper()
+	enc := base64.RawURLEncoding
+	hdr, _ := json.Marshal(map[string]any{"alg": "HS256", "typ": "JWT"})
+	pl, _ := json.Marshal(map[string]any{"sub": "alice", "role": "user"})
+	return enc.EncodeToString(hdr) + "." + enc.EncodeToString(pl) + "." + enc.EncodeToString([]byte("sig"))
+}
+
+// jwtOracle accepts an alg:none forgery or the exact real token, rejects the rest.
+func jwtOracle(t *testing.T, real string, hits *int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(hits, 1)
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		parts := strings.Split(tok, ".")
+		alg := ""
+		if len(parts) == 3 {
+			if raw, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+				var m map[string]any
+				_ = json.Unmarshal(raw, &m)
+				alg, _ = m["alg"].(string)
+			}
+		}
+		if strings.EqualFold(alg, "none") || tok == real {
+			_, _ = w.Write([]byte("TOP SECRET DASHBOARD DATA for the signed-in user"))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("unauthorized"))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// connectElicit wires a server for cfg and a client whose elicitation handler
+// answers with action; asked counts elicitation round-trips.
+func connectElicit(t *testing.T, cfg *config.Engagement, action string, asked *int32) (*mcp.ClientSession, *Engagement) {
+	t.Helper()
+	e, err := NewEngagement(context.Background(), cfg)
+	require.NoError(t, err)
+	ct, st := mcp.NewInMemoryTransports()
+	ctx := context.Background()
+	_, err = New(e).Connect(ctx, st, nil)
+	require.NoError(t, err)
+	cl := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, &mcp.ClientOptions{
+		ElicitationHandler: func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			atomic.AddInt32(asked, 1)
+			return &mcp.ElicitResult{Action: action}, nil
+		},
+	})
+	cs, err := cl.Connect(ctx, ct, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs, e
+}
+
+func jwtCfg(t *testing.T, srvURL, real string, allow, prod bool) *config.Engagement {
+	cfg := cfgFor(t, srvURL)
+	cfg.Accounts = []config.Account{{ID: "alice", BearerToken: real}}
+	cfg.AllowDestructive = allow
+	cfg.IsProduction = prod
+	return cfg
+}
+
+func callJWT(t *testing.T, cs *mcp.ClientSession, srvURL string) *mcp.CallToolResult {
+	r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "test_jwt", Arguments: map[string]any{"target": srvURL + "/me"}})
+	require.NoError(t, err)
+	return r
+}
+
+func TestDestructive_ToolsRegistered(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	cs := connect(t, srv.URL)
+	res, err := cs.ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	got := map[string]bool{}
+	for _, tl := range res.Tools {
+		got[tl.Name] = true
+	}
+	for _, n := range []string{"test_jwt", "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit"} {
+		assert.True(t, got[n], "missing %s", n)
+	}
+}
+
+func TestDestructive_NoApprovalRefused(t *testing.T) {
+	real := destructiveJWT(t)
+	var hits, asked int32
+	srv := jwtOracle(t, real, &hits)
+	cs, e := connectElicit(t, jwtCfg(t, srv.URL, real, true, false), "decline", &asked)
+	atomic.StoreInt32(&hits, 0) // discard recon-time requests
+	r := callJWT(t, cs, srv.URL)
+	assert.True(t, r.IsError, text(t, r))
+	assert.Contains(t, text(t, r), "refused")
+	assert.EqualValues(t, 1, atomic.LoadInt32(&asked), "the human must have been asked")
+	assert.Zero(t, atomic.LoadInt32(&hits), "no probe may be sent without approval")
+	assert.Empty(t, e.Store.List())
+}
+
+func TestDestructive_ProductionForcesOff(t *testing.T) {
+	real := destructiveJWT(t)
+	// config.Load rejects allow_destructive together with is_production, so a
+	// production engagement always has the switch off.
+	var hits, asked int32
+	srv := jwtOracle(t, real, &hits)
+	// The only valid production config has the switch off.
+	cs, e := connectElicit(t, jwtCfg(t, srv.URL, real, false, true), "accept", &asked)
+	atomic.StoreInt32(&hits, 0) // discard recon-time requests
+	r := callJWT(t, cs, srv.URL)
+	assert.True(t, r.IsError, text(t, r))
+	assert.Contains(t, text(t, r), "allow_destructive")
+	assert.Zero(t, atomic.LoadInt32(&asked), "the switch refuses before any elicitation")
+	assert.Zero(t, atomic.LoadInt32(&hits), "no forged token may be minted or sent")
+	assert.Empty(t, e.Store.List())
+}
+
+func TestDestructive_ApprovedRuns(t *testing.T) {
+	real := destructiveJWT(t)
+	var hits, asked int32
+	srv := jwtOracle(t, real, &hits)
+	cs, e := connectElicit(t, jwtCfg(t, srv.URL, real, true, false), "accept", &asked)
+	atomic.StoreInt32(&hits, 0) // discard recon-time requests
+	r := callJWT(t, cs, srv.URL)
+	assert.False(t, r.IsError, text(t, r))
+	assert.EqualValues(t, 1, atomic.LoadInt32(&asked))
+	assert.Greater(t, atomic.LoadInt32(&hits), int32(0), "approved check must send probes")
+	require.Len(t, e.Store.List(), 1)
+	assert.Equal(t, "jwt-forgery", e.Store.List()[0].Class)
+	assert.NotContains(t, text(t, r), real, "token must not leak")
+}
+
+func TestDestructive_SwitchOffRefusedEvenIfApproved(t *testing.T) {
+	real := destructiveJWT(t)
+	var hits, asked int32
+	srv := jwtOracle(t, real, &hits)
+	cs, _ := connectElicit(t, jwtCfg(t, srv.URL, real, false, false), "accept", &asked)
+	atomic.StoreInt32(&hits, 0) // discard recon-time requests
+	r := callJWT(t, cs, srv.URL)
+	assert.True(t, r.IsError)
+	assert.Zero(t, atomic.LoadInt32(&hits))
+}
+
+func TestDestructive_NoElicitationSupportRefused(t *testing.T) {
+	real := destructiveJWT(t)
+	var hits int32
+	srv := jwtOracle(t, real, &hits)
+	cs := connectWith(t, jwtCfg(t, srv.URL, real, true, false))
+	atomic.StoreInt32(&hits, 0) // discard recon-time requests
+	atomic.StoreInt32(&hits, 0)
+	r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "test_jwt", Arguments: map[string]any{"target": srv.URL + "/me"}})
+	assert.True(t, err != nil || r.IsError, "client without elicitation must not get an approved run")
+	assert.Zero(t, atomic.LoadInt32(&hits))
+}
+
+func connectWith(t *testing.T, cfg *config.Engagement) *mcp.ClientSession {
+	t.Helper()
+	e, err := NewEngagement(context.Background(), cfg)
+	require.NoError(t, err)
+	ct, st := mcp.NewInMemoryTransports()
+	ctx := context.Background()
+	_, err = New(e).Connect(ctx, st, nil)
+	require.NoError(t, err)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, ct, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+func TestDestructive_AllowlistSkipsElicitation(t *testing.T) {
+	real := destructiveJWT(t)
+	var hits, asked int32
+	srv := jwtOracle(t, real, &hits)
+	cfg := jwtCfg(t, srv.URL, real, true, false)
+	cfg.MCPAllowlist = []config.MCPAllow{{Class: "jwt-forgery", Target: srv.URL + "/me"}}
+	cs, e := connectElicit(t, cfg, "decline", &asked)
+	r := callJWT(t, cs, srv.URL)
+	assert.False(t, r.IsError, text(t, r))
+	assert.Zero(t, atomic.LoadInt32(&asked))
+	assert.Len(t, e.Store.List(), 1)
 }
