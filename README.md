@@ -1,9 +1,129 @@
 # rat
 
-An autonomous, LLM-driven web-app pentest agent: it recons a target, runs
-natively-verified checks (zero false positives — every reported finding is
-proven), and writes a report. It can also expose its checks to a coding agent
-over MCP.
+**rat** is an autonomous, LLM-driven web-application penetration-testing agent.
+Point it at a target you're authorized to test; it recons the attack surface,
+runs a battery of **natively-verified** checks, and writes a report. Its
+defining rule: **zero false positives** — a finding is only reported when the
+tool proved it with its own deterministic check, never on the say-so of the
+model.
+
+> ⚠️ **Authorization required.** rat sends real traffic — and, with destructive
+> checks enabled, real attack payloads (SQL injection, XSS, rate-limit abuse) —
+> at its target. Only run it against systems you own or have **explicit written
+> permission** to test. Staying in scope and within the law is your
+> responsibility.
+
+## Why it's different
+
+- **Verified, not hallucinated.** Every reported finding comes from a
+  deterministic check that confirmed the issue (an actual cross-account read, a
+  working `' OR 1=1--` login bypass, a forged JWT the server accepted). The LLM
+  plans and triages; it never gets to *declare* a vulnerability. Unproven leads
+  are surfaced separately as "concerns," never mixed into the findings.
+- **Phased, with gates.** Work moves through explicit phases
+  (discover → approve → execute → verify → report). Mutating and destructive
+  actions sit behind approval gates and a production interlock, so nothing
+  dangerous runs by accident.
+- **Model-agnostic.** Drive it with Anthropic, OpenAI, or any OpenAI-compatible
+  local/self-hosted model (Ollama, vLLM, llama.cpp, LM Studio).
+- **Usable by other agents.** `rat mcp` exposes its verified checks as an MCP
+  server, so a coding agent can drive them under the same safety gates.
+
+## How it works
+
+rat runs a pipeline you can step through manually or run end-to-end:
+
+| Phase | What it does |
+|---|---|
+| `discover` | Recon: network + HTTP surface mapping, tech fingerprinting, optional headless-browser crawl with authenticated login. |
+| `approve`  | Review the planned checks; mutating items need explicit approval (or a model gate under `--auto`). |
+| `execute`  | Run the approved checks against the target. |
+| `verify`   | Confirm each candidate finding with a deterministic oracle. |
+| `report`   | Emit the report: verified findings (reported) vs. unproven concerns (a separate tier). |
+
+`rat run --auto` runs all five phases with the model acting as the
+approval/verification gate.
+
+## Checks
+
+rat ships deterministic checks across the common web-app risk classes:
+
+- **Access control / IDOR** — cross-account object reads, missing authorization.
+- **Injection** — SQL (including login bypass), NoSQL, SSTI, CRLF, open
+  redirect, plus command-injection/XXE *concerns*.
+- **Auth & session** — JWT inspection and forgery (alg confusion, HS256 crack),
+  session lifecycle, rate-limit / anti-automation gaps (login, password reset,
+  registration).
+- **Client-side** — reflected / stored / DOM XSS, CSRF, Subresource Integrity.
+- **Exposure** — exposed admin/debug/metrics endpoints, `.git` / `.env` leaks,
+  secrets in frontend JavaScript and in source.
+- **Transport & posture** — TLS/HSTS/cookie flags and security headers.
+- **Tech detection** and optional **nuclei** templates.
+
+## Install
+
+Requires **Go 1.25+**.
+
+```bash
+git clone https://github.com/cntunglam/rat.git
+cd rat
+go build -o bin/rat ./cmd/rat
+```
+
+Some checks use optional external tools if present (`nuclei`, `gitleaks`,
+`trufflehog`); headless-browser recon needs a local Chrome/Chromium.
+
+## Quickstart
+
+1. Write an engagement config (`engagement.yaml`):
+
+```yaml
+name: example
+targets:
+  - https://app.example.test
+scope:
+  in_scope:
+    - app.example.test          # bare hostnames rat may touch
+accounts:                        # at least 2, for cross-account / IDOR checks
+  - { id: a, role: user, bearer_token: <TOKEN-A> }
+  - { id: b, role: user, bearer_token: <TOKEN-B> }
+policy:
+  read_only: true                # safe default: no mutations, no payloads
+  allow_mutations: false
+budgets:
+  max_requests: 300
+  max_duration: 20m
+  max_tokens: 600000
+provider:
+  name: anthropic                # or openai / openai-compatible
+  model: claude-opus-5-5
+verifier: model                  # required for `run --auto`
+verifier_model:
+  name: anthropic
+  model: claude-opus-5-5
+authorization_ack: true          # you assert you are authorized
+output_dir: ./out
+```
+
+2. Run the pipeline:
+
+```bash
+export ANTHROPIC_API_KEY=...     # keys are read from env only — never stored or logged
+bin/rat run --auto -workspace ./ws -config engagement.yaml
+```
+
+The report lands in `output_dir`; the full workspace (audit log, per-phase
+artifacts) lives under `-workspace`. Prefer stepping through it? Run the phase
+subcommands in order (`rat discover`, `approve`, `execute`, `verify`, `report`)
+against the same `-workspace`.
+
+### Destructive checks
+
+Active payloads (SQLi/XSS, rate-limit hammering, mutating requests) are **off by
+default**. Enabling them requires, together: `policy.read_only: false`,
+`policy.allow_mutations: true`, `allow_destructive: true`,
+`allow_model_approved_mutations: true`, and `is_production: false`. rat refuses
+to run destructive checks against a target marked `is_production` — by design.
 
 ## LLM provider configuration
 
@@ -13,7 +133,7 @@ Set `provider.name` in the engagement config. Three values are supported:
 |---|---|---|
 | `anthropic` (or empty) | Anthropic cloud. Default model `claude-opus-5-5`. | `ANTHROPIC_API_KEY` |
 | `openai` | OpenAI **cloud**. `base_url` optional (SDK default). | `OPENAI_API_KEY` |
-| `openai-compatible` | **Local** OpenAI-compatible server (Ollama, vLLM, llama.cpp, LM Studio). | none (optional) |
+| `openai-compatible` | **Local** OpenAI-compatible server (Ollama, vLLM, llama.cpp, LM Studio). | none (set `api_key_env`) |
 
 Other fields: `model`, `base_url`, `api_key_env`, `max_tokens`.
 
@@ -31,8 +151,6 @@ Set `api_key_env` to use a different variable name.
   `api_key_env`. It never falls back to `OPENAI_API_KEY` or any other ambient
   cloud credential, so a cloud key in your shell is never sent to a local server.
 
-Example:
-
 ```yaml
 provider:
   name: openai-compatible
@@ -43,7 +161,7 @@ provider:
 ### Recommended local models
 
 **Tool-calling support is REQUIRED**; the agent drives its tools through it.
-Candidates (about 7-8B):
+Candidates (about 7–8B):
 
 - DeepHat V2 / WhiteRabbitNeo (7B)
 - Qwen2.5-Coder-7B / Qwen3-8B
@@ -53,3 +171,25 @@ Caveats: verify tool-calling actually works on the specific model/quantization
 and serving stack you run, and vet the provenance of uncensored offensive
 fine-tunes before using them. A prompted-JSON fallback for models without
 tool-calling is not implemented.
+
+## MCP server mode
+
+`rat mcp --config engagement.yaml` runs rat as an MCP server over stdio,
+exposing its verified checks (and read-only findings/surface/report resources)
+to an MCP-capable client such as a coding agent. Destructive checks require
+per-use approval via MCP elicitation, under the same `allow_destructive` and
+production interlock as the CLI. Response bodies that carry secrets are redacted
+in the resources.
+
+## Safety model
+
+- **Authorization & scope** — requests never leave the configured scope;
+  `authorization_ack` is mandatory.
+- **Destructive interlock** — destructive payloads are gated and can never run
+  against a target marked production.
+- **Secrets** — API keys come from environment variables only, never the config
+  or logs; sensitive response bodies are redacted in findings and MCP resources.
+
+## License
+
+[MIT](LICENSE).
