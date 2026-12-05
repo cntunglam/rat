@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -218,4 +219,18 @@ func TestValidate_RejectsWhitespaceOnlyBaseURL(t *testing.T) {
 	}
 	err := e.validate()
 	require.ErrorContains(t, err, "base_url")
+}
+
+func TestBootstrap_PromptableDefaults(t *testing.T) {
+	e := Bootstrap()
+	require.True(t, e.Promptable)
+	require.Empty(t, e.Targets)
+	require.Empty(t, e.Scope.InScope)
+	require.Empty(t, e.Accounts)
+	require.Equal(t, 400, e.Budgets.MaxRequests)
+	require.Equal(t, 20*time.Minute, e.Budgets.MaxDuration)
+	require.Equal(t, 600000, e.Budgets.MaxTokens)
+	require.False(t, e.IsProduction)
+	require.True(t, e.RefuseOnProduction)
+	require.NotEmpty(t, e.OutputDir)
 }
