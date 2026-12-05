@@ -18,6 +18,7 @@ import (
 
 const usage = "usage: rat <discover|approve|execute|verify|report|run> -workspace <dir> [-config <engagement.yaml>]\n" +
 	"       rat log -workspace <dir> [--phase P] [--kind K] [--since T] [--grep S] [--tree] [--json]\n" +
+	"       rat init --target <url> --scope <host> [--provider P] [-o engagement.yaml]   (scaffold a config)\n" +
 	"       rat mcp --config <engagement.yaml>   (MCP server over stdio)\n" +
 	"       rat -config <engagement.yaml>   (legacy single-shot run)"
 
@@ -32,6 +33,7 @@ var subcommands = map[string]func(args []string) int{
 	"run":      runHandler,
 	"log":      logHandler,
 	"mcp":      mcpHandler,
+	"init":     initHandler,
 }
 
 // dispatch routes the CLI args to a subcommand and returns the exit code.

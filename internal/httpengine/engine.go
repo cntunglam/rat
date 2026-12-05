@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,7 @@ type Request struct {
 
 // Engine sends policy-checked, budgeted requests and captures evidence.
 type Engine struct {
+	accMu        sync.RWMutex // guards accounts (AddAccount may run at runtime)
 	accounts     map[string]config.Account
 	pol          *policy.Engine
 	max          int64
@@ -87,6 +89,13 @@ func New(accounts []config.Account, pol *policy.Engine, maxRequests int) *Engine
 		},
 	}
 	return e
+}
+
+// AddAccount registers (or replaces) an account at runtime.
+func (e *Engine) AddAccount(a config.Account) {
+	e.accMu.Lock()
+	defer e.accMu.Unlock()
+	e.accounts[a.ID] = a
 }
 
 // SetAudit installs the audit sink that receives one "http" event per request.
@@ -142,7 +151,9 @@ func (e *Engine) reserve() bool {
 // Do sends req authenticated as the named account. ctx carries only the audit
 // span for correlation; it does not cancel the request.
 func (e *Engine) Do(ctx context.Context, accountID string, req Request) (finding.Evidence, error) {
+	e.accMu.RLock()
 	acct, ok := e.accounts[accountID]
+	e.accMu.RUnlock()
 	if !ok {
 		return finding.Evidence{}, fmt.Errorf("unknown account %q", accountID)
 	}

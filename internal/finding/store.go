@@ -24,6 +24,15 @@ func NewStore() *Store {
 	return &Store{byKey: map[string]string{}}
 }
 
+// Reset drops every finding and the dedupe state, keeping the audit sink.
+func (s *Store) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.findings = nil
+	s.byKey = map[string]string{}
+	s.maxID = 0
+}
+
 // SetAudit sets the audit sink that Add logs finding events to. A nil sink
 // disables logging; the call is nil-safe (a nil *audit.Log is itself a valid
 // no-op Sink).

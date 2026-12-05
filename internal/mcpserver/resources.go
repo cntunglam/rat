@@ -38,7 +38,13 @@ func registerResources(s *mcp.Server, eng *Engagement) {
 		})
 	add("aipentest://surface", "surface", "Discovered attack surface (redacted)", "application/json",
 		func() (string, error) {
-			b, err := json.MarshalIndent(redactSurface(eng.Surface), "", "  ")
+			// Read the agent's live surface (discovery updates it, taking a.mu);
+			// eng.Surface is only the construction-time snapshot.
+			surf := eng.Surface
+			if eng.Agent != nil {
+				surf = eng.Agent.Surface()
+			}
+			b, err := json.MarshalIndent(redactSurface(surf), "", "  ")
 			return string(b), err
 		})
 	add("aipentest://report", "report", "Markdown report of the findings (redacted)", "text/markdown",

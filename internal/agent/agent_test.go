@@ -2874,3 +2874,109 @@ func TestTestRegistrationRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
 	assert.Equal(t, replayN+1, wellFormed, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard duplicate probe)")
 	mu.Unlock()
 }
+
+func newPromptableAgent(t *testing.T) *Agent {
+	t.Helper()
+	pol := policy.New(config.Scope{}, config.PolicyConfig{})
+	a := New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil,
+		config.Budgets{}, pol, nil, "", nil, NetworkOptions{}, PhaseOptions{Promptable: true})
+	a.SetDiscoverer(func(_ context.Context, _ *httpengine.Engine, urls []string, _ string) (recon.Surface, error) {
+		return recon.Surface{Endpoints: append([]string(nil), urls...)}, nil
+	})
+	return a
+}
+
+func newConfiguredAgent(t *testing.T) *Agent {
+	t.Helper()
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"in.test"}, nil)
+	require.NoError(t, a.SetTargets([]string{"http://in.test/"}))
+	a.surface = recon.Surface{Endpoints: []string{"http://in.test/x"}}
+	return a
+}
+
+func TestAgent_CheckToolRefusedBeforeConfigured(t *testing.T) {
+	a := newPromptableAgent(t)
+	_, err := a.DispatchTool(context.Background(), "test_sqli", mustJSONArgs(map[string]string{"url": "http://h/x", "param": "q"}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "engagement not configured")
+}
+
+func TestAgent_SetTargets_RejectsOutOfScope(t *testing.T) {
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"in.test"}, nil)
+	assert.Error(t, a.SetTargets([]string{"http://out.test/"}))
+	assert.NoError(t, a.SetTargets([]string{"http://in.test/"}))
+}
+
+func TestAgent_CompareAccess_RequiresTwoAccounts(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.AddAccount(config.Account{ID: "a"})
+	_, err := a.DispatchTool(context.Background(), "compare_access", mustJSONArgs(map[string]string{"owner_id": "a", "other_id": "b", "url": "http://in.test/x"}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires 2 accounts")
+}
+
+func mustJSONArgs(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func TestRetarget_ResetsFindingsKeepsBudget(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.SetScope([]string{"in.test", "other.test"}, nil)
+	a.Store().Add(context.Background(), finding.Finding{Class: "xss", Endpoint: "http://in.test/x", Title: "t"})
+	a.discoveredHosts = []string{"sub.in.test"}
+	require.True(t, a.eng.TakeRequest())
+	used := a.RequestsUsed()
+	require.Equal(t, 1, used)
+
+	require.NoError(t, a.SetTargets([]string{"http://other.test/"}))
+	assert.Empty(t, a.Store().List())
+	assert.Empty(t, a.discoveredHosts)
+	assert.Equal(t, []string{"http://other.test/"}, a.surface.Endpoints)
+	assert.True(t, a.Configured())
+	assert.Equal(t, used, a.RequestsUsed())
+}
+
+func TestSetTargets_SameHostKeepsFindings(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.Store().Add(context.Background(), finding.Finding{Class: "xss", Endpoint: "http://in.test/x", Title: "t"})
+	require.NoError(t, a.SetTargets([]string{"http://in.test/other"}))
+	assert.Len(t, a.Store().List(), 1)
+}
+
+func TestSetTargets_DiscoveryRunsUnlocked(t *testing.T) {
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"in.test"}, nil)
+	a.SetDiscoverer(func(_ context.Context, _ *httpengine.Engine, _ []string, _ string) (recon.Surface, error) {
+		a.SetAllowDestructive(true) // would deadlock if a.mu were held
+		return recon.Surface{Endpoints: []string{"http://in.test/x"}}, nil
+	})
+	require.NoError(t, a.SetTargets([]string{"http://in.test/"}))
+	assert.True(t, a.Configured())
+}
+
+func TestRetarget_PortChangeResetsStoreAndSurfaceKeepsBudget(t *testing.T) {
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"localhost"}, nil)
+	require.NoError(t, a.SetTargets([]string{"http://localhost:3000/"}))
+	a.Store().Add(context.Background(), finding.Finding{Class: "xss", Endpoint: "http://localhost:3000/x", Title: "t"})
+	require.True(t, a.eng.TakeRequest())
+	used := a.RequestsUsed()
+
+	require.NoError(t, a.SetTargets([]string{"http://localhost:8080/"}))
+	assert.Empty(t, a.Store().List(), "different port is a different target")
+	assert.Equal(t, []string{"http://localhost:8080/"}, a.Surface().Endpoints)
+	assert.Equal(t, used, a.RequestsUsed())
+}
+
+func TestSetTargets_HostChangeResetsAllowDestructive(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.SetScope([]string{"in.test", "other.test"}, nil)
+	a.SetAllowDestructive(true)
+	require.NoError(t, a.SetTargets([]string{"http://in.test/other"}))
+	assert.True(t, a.AllowDestructive(), "same host set keeps it")
+	require.NoError(t, a.SetTargets([]string{"http://other.test/"}))
+	assert.False(t, a.AllowDestructive())
+}

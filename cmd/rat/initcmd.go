@@ -1,0 +1,62 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+const (
+	initDefaultProvider = "anthropic"
+	initDefaultModel    = "claude-opus-5-5"
+)
+
+// initHandler implements `rat init`: it writes a safe engagement.yaml scaffold
+// (read-only policy, two placeholder accounts) and prints the run command.
+func initHandler(args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	target := fs.String("target", "", "target base URL (required)")
+	scope := fs.String("scope", "", "in-scope host or pattern (required)")
+	provider := fs.String("provider", initDefaultProvider, "LLM provider name")
+	model := fs.String("model", initDefaultModel, "LLM model")
+	out := fs.String("o", "engagement.yaml", "output path")
+	force := fs.Bool("force", false, "overwrite an existing output file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *target == "" || *scope == "" {
+		fmt.Fprintln(os.Stderr, "init: --target and --scope are required")
+		return 2
+	}
+	if _, err := os.Stat(*out); err == nil && !*force {
+		fmt.Fprintf(os.Stderr, "init: %s exists (use --force to overwrite)\n", *out)
+		return 1
+	}
+	body := renderInitConfig(*target, *scope, *provider, *model)
+	if err := os.WriteFile(*out, []byte(body), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, "init:", err)
+		return 1
+	}
+	fmt.Printf("wrote %s\n", *out)
+	fmt.Println("next: replace the placeholder account tokens, confirm you are authorized, then run:")
+	fmt.Printf("  rat run --auto -workspace ./ws -config %s\n", *out)
+	return 0
+}
+
+// renderInitConfig builds the scaffold. Values are quoted with strconv.Quote
+// (valid YAML double-quoted scalars) so user input cannot break the document.
+func renderInitConfig(target, scope, provider, model string) string {
+	q := strconv.Quote
+	return "name: " + q("engagement-"+scope) + "\n" +
+		"targets:\n  - " + q(target) + "\n" +
+		"scope:\n  in_scope:\n    - " + q(scope) + "\n" +
+		"authorization_ack: true  # you confirm you are authorized to test these targets\n" +
+		"accounts:\n" +
+		"  - id: user-a\n    role: user\n    bearer_token: \"<REPLACE-TOKEN-A>\"\n" +
+		"  - id: user-b\n    role: user\n    bearer_token: \"<REPLACE-TOKEN-B>\"\n" +
+		"policy:\n  read_only: true\n  allow_mutations: false\n" +
+		"budgets:\n  max_requests: 400\n  max_duration: 20m\n  max_tokens: 600000\n" +
+		"provider:\n  name: " + q(provider) + "\n  model: " + q(model) + "\n"
+}

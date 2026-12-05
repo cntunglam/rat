@@ -3,9 +3,13 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/cntunglam/rat/internal/config"
 	"github.com/cntunglam/rat/internal/finding"
 	"github.com/cntunglam/rat/internal/recon"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -58,6 +62,13 @@ func TestResources_FindingsPartition(t *testing.T) {
 		assert.NotContains(t, readRes(t, cs, "aipentest://report"), s)
 	}
 	assert.Contains(t, readRes(t, cs, "aipentest://report"), "verified one")
+}
+
+func TestMethodology_TeachesAskAndNeverInvent(t *testing.T) {
+	cs := resClient(t, &Engagement{Store: finding.NewStore()})
+	body := readRes(t, cs, "aipentest://skill/methodology")
+	assert.Contains(t, body, "ask the operator")
+	assert.Contains(t, strings.ToLower(body), "never invent a target")
 }
 
 func TestResources_SurfaceJSON(t *testing.T) {
@@ -155,4 +166,25 @@ func TestRedactSurface_FieldInventory(t *testing.T) {
 			assert.True(t, known["recon."+typ.Name()+"."+f.Name], "unclassified field recon.%s.%s: add redaction in the surface resource and list it here", typ.Name(), f.Name)
 		}
 	}
+}
+
+func TestResources_SurfaceServesLiveDiscoveredSurface(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><a href="/api/search?q=x">s</a></html>`))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := &config.Engagement{Promptable: true, Budgets: config.Budgets{MaxRequests: 100},
+		Accounts: []config.Account{{ID: "u", BearerToken: "live.acct.jwtvalue"}}}
+	e, err := NewEngagement(context.Background(), cfg)
+	require.NoError(t, err)
+	cs, _ := connectEngagement(t, e, "accept")
+	assert.NotContains(t, readRes(t, cs, "aipentest://surface"), "api/search")
+
+	require.False(t, callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{"127.0.0.1"}}).IsError)
+	r := callTool(t, cs, "set_target", map[string]any{"targets": []string{srv.URL + "/"}})
+	require.False(t, r.IsError, text(t, r))
+	body := readRes(t, cs, "aipentest://surface")
+	assert.Contains(t, body, "api/search")
+	assert.NotContains(t, body, "live.acct.jwtvalue")
 }

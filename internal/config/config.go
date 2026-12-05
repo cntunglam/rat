@@ -39,6 +39,11 @@ type Engagement struct {
 	AllowDestructive bool   `yaml:"allow_destructive"`
 	OutputDir        string `yaml:"output_dir"`
 
+	// Promptable marks an in-memory bootstrap engagement (rat mcp with no config
+	// file). Runtime-only: never read from YAML. Validation is deferred until the
+	// operator supplies targets/scope/accounts via prompts.
+	Promptable bool `yaml:"-"`
+
 	// MCPAllowlist pre-approves specific destructive (class,target) checks for
 	// the MCP server, skipping the interactive elicitation. Server-launch config
 	// only (the MCP client can never set it). Empty = nothing pre-approved.
@@ -268,6 +273,30 @@ func Load(path string) (*Engagement, error) {
 		log.Printf("WARNING: allow_model_approved_mutations is set but verifier is %q, not %q; the flag has no effect", e.Verifier, VerifierModelName)
 	}
 	return &e, nil
+}
+
+// Bootstrap returns an in-memory promptable engagement with no targets, scope or
+// accounts. It deliberately does NOT call validate(): those are supplied later.
+// OutputDir is a fresh temp dir (falls back to the OS temp dir on error).
+func Bootstrap() *Engagement {
+	e := &Engagement{
+		Promptable:         true,
+		AuditLog:           true,
+		InjectionConcerns:  true,
+		RefuseOnProduction: true,
+		Budgets: Budgets{
+			MaxRequests: 400,
+			MaxDuration: 20 * time.Minute,
+			MaxTokens:   600000,
+		},
+	}
+	dir, err := os.MkdirTemp("", "rat-mcp-")
+	if err != nil {
+		dir = os.TempDir()
+	}
+	e.OutputDir = dir
+	e.applyDefaults()
+	return e
 }
 
 // applyDefaults fills in zero-valued fields that have a non-zero default. It runs

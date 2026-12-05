@@ -25,6 +25,40 @@ type dispatcher struct {
 	// is currently awaiting a human answer. Guarded by mu (elicit runs inside
 	// call). A nonce is consumed on use so an approval is single-use.
 	pending map[string]string
+
+	// Config-tool state, guarded by mu. approvedIn is the cumulative set of
+	// in-scope entries a human approved this session (never shrinks);
+	// approvedOut is the out_of_scope set currently in force. Both are the
+	// priors handed to isWidening, so every prior exclusion and approval counts.
+	cfgInit     bool
+	approvedIn  []string
+	approvedOut []string
+	curIn       []string
+	curOut      []string
+	targets     []string
+	accountIDs  []string
+	destructive bool
+}
+
+// initCfgState seeds the config-tool state from the server-launch config the
+// first time it is needed. Caller holds mu.
+func (d *dispatcher) initCfgState() {
+	if d.cfgInit {
+		return
+	}
+	d.cfgInit = true
+	if d.eng == nil || d.eng.Cfg == nil {
+		return
+	}
+	c := d.eng.Cfg
+	d.approvedIn = append([]string(nil), c.Scope.InScope...)
+	d.approvedOut = append([]string(nil), c.Scope.OutOfScope...)
+	d.curIn, d.curOut = d.approvedIn, d.approvedOut
+	d.targets = append([]string(nil), c.Targets...)
+	for _, a := range c.Accounts {
+		d.accountIDs = append(d.accountIDs, a.ID)
+	}
+	d.destructive = c.AllowDestructive
 }
 
 // call installs the hybrid approval source (backed by elicit for destructive
