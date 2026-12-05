@@ -59,12 +59,18 @@ func NewEngagement(ctx context.Context, cfg *config.Engagement) (*Engagement, er
 	}
 	pol := policy.New(cfg.Scope, cfg.Policy)
 	eng := httpengine.New(cfg.Accounts, pol, cfg.Budgets.MaxRequests)
-	surface, err := recon.Discover(ctx, eng, cfg.Targets, cfg.APISpecPath)
-	if err != nil {
-		log.Printf("mcpserver: discovery failed, continuing with empty surface: %s", llm.Redact(err.Error()))
-		surface = recon.Surface{}
+	// A promptable bootstrap engagement has no targets yet; discovery runs on
+	// set_target instead.
+	var surface recon.Surface
+	if !cfg.Promptable {
+		var err error
+		surface, err = recon.Discover(ctx, eng, cfg.Targets, cfg.APISpecPath)
+		if err != nil {
+			log.Printf("mcpserver: discovery failed, continuing with empty surface: %s", llm.Redact(err.Error()))
+			surface = recon.Surface{}
+		}
 	}
 	store := finding.NewStore()
-	ag := agent.New(noopProvider{}, eng, store, surface, cfg.Accounts, cfg.Budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil, agent.NetworkOptions{}, agent.PhaseOptions{Phase: "execute", AllowDestructive: cfg.AllowDestructive, AllTools: true})
-	return &Engagement{Agent: ag, Store: store, Surface: surface, Pol: pol, Eng: eng, Cfg: cfg}, nil
+	ag := agent.New(noopProvider{}, eng, store, surface, cfg.Accounts, cfg.Budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil, agent.NetworkOptions{}, agent.PhaseOptions{Phase: "execute", AllowDestructive: cfg.AllowDestructive, AllTools: true, Promptable: cfg.Promptable})
+	return &Engagement{Agent: ag, Store: store, Surface: surface, Pol: pol, Eng: eng, Cfg: cfg, Promptable: cfg.Promptable}, nil
 }
