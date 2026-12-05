@@ -247,12 +247,23 @@ func (a *Agent) Store() *finding.Store {
 	return a.store
 }
 
-// hostSet returns the sorted, joined hostnames of targets, for retarget detection.
+// hostPortOf derives the lowercased host:port (url.Host) of a target, so two
+// ports on one machine count as different targets. Unparseable input falls
+// back to the trimmed, lowercased raw string.
+func hostPortOf(target string) string {
+	t := strings.ToLower(strings.TrimSpace(target))
+	if u, err := url.Parse(t); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return t
+}
+
+// hostSet returns the sorted, joined host:port keys of targets, for retarget detection.
 func hostSet(targets []string) string {
 	seen := map[string]bool{}
 	var hs []string
 	for _, t := range targets {
-		if h := hostnameOf(t); h != "" && !seen[h] {
+		if h := hostPortOf(t); h != "" && !seen[h] {
 			seen[h] = true
 			hs = append(hs, h)
 		}
@@ -282,6 +293,11 @@ func (a *Agent) SetTargets(targets []string) error {
 	}
 	prev := a.targets
 	a.targets = append([]string(nil), targets...)
+	// The non-production assertion was made for the previous host set. A new
+	// host set must re-assert it, so fail closed immediately.
+	if hostSet(prev) != hostSet(targets) {
+		a.allowDestructive = false
+	}
 	discover, eng := a.discover, a.eng
 	a.mu.Unlock()
 
@@ -332,6 +348,20 @@ func (a *Agent) SetAllowDestructive(v bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.allowDestructive = v
+}
+
+// AllowDestructive reports the allow_destructive master switch.
+func (a *Agent) AllowDestructive() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allowDestructive
+}
+
+// Surface returns the current discovered surface (raw; callers redact).
+func (a *Agent) Surface() recon.Surface {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.surface
 }
 
 // Configured reports whether a recon surface exists.

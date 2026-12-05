@@ -34,10 +34,16 @@ func connectPromptable(t *testing.T, cfg *config.Engagement, action string) (*mc
 	e, err := NewEngagement(context.Background(), cfg)
 	require.NoError(t, err)
 	e.Promptable = true
+	return connectEngagement(t, e, action)
+}
+
+// connectEngagement serves e and answers every elicitation with action.
+func connectEngagement(t *testing.T, e *Engagement, action string) (*mcp.ClientSession, *elicitLog) {
+	t.Helper()
 	lg := &elicitLog{}
 	ct, st := mcp.NewInMemoryTransports()
 	ctx := context.Background()
-	_, err = New(e).Connect(ctx, st, nil)
+	_, err := New(e).Connect(ctx, st, nil)
 	require.NoError(t, err)
 	cl := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, &mcp.ClientOptions{
 		ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
@@ -125,12 +131,12 @@ func TestSetScope_ApproveThenNarrowAndRemovalGuard(t *testing.T) {
 	// Narrowing and re-approving a known host: no prompt.
 	r = callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{"ok.com"}, "out_of_scope": []string{"admin.ok.com", "x.ok.com"}})
 	require.False(t, r.IsError, text(t, r))
-	r = callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{}, "out_of_scope": []string{"admin.ok.com", "x.ok.com"}})
+	r = callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{"ok.com"}, "out_of_scope": []string{"admin.ok.com", "x.ok.com"}})
 	require.False(t, r.IsError, text(t, r))
 	assert.Len(t, lg.all(), 1, "narrowing must not prompt")
 
 	// Dropping a prior exclusion is widening and must prompt.
-	r = callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{}, "out_of_scope": []string{"x.ok.com"}})
+	r = callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{"ok.com"}, "out_of_scope": []string{"x.ok.com"}})
 	require.False(t, r.IsError, text(t, r))
 	require.Len(t, lg.all(), 2)
 	assert.Contains(t, lg.all()[1], "admin.ok.com")
@@ -140,7 +146,7 @@ func TestSetScope_RemovalDeclinedStaysBlocked(t *testing.T) {
 	cfg, _ := promptableCfg(t)
 	cfg.Scope.OutOfScope = []string{"admin.ok.com"}
 	cs, lg := connectPromptable(t, cfg, "decline")
-	r := callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{}})
+	r := callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{"127.0.0.1"}})
 	assert.True(t, r.IsError)
 	assert.Len(t, lg.all(), 1)
 	assert.Contains(t, statusOf(t, cs), "admin.ok.com")
@@ -211,4 +217,44 @@ func TestAddAccount_DeclineNotAdded(t *testing.T) {
 	r := callTool(t, cs, "add_account", map[string]any{"id": "a", "bearer_token": "SECRET123"})
 	assert.True(t, r.IsError)
 	assert.Contains(t, statusOf(t, cs), `"account_count":0`)
+}
+
+func TestSetScope_EmptyInScopeRefusedPrecisely(t *testing.T) {
+	cfg, _ := promptableCfg(t)
+	cs, lg := connectPromptable(t, cfg, "accept")
+	r := callTool(t, cs, "set_scope", map[string]any{"in_scope": []string{}})
+	assert.True(t, r.IsError)
+	assert.Contains(t, text(t, r), "in_scope is required")
+	assert.Empty(t, lg.all())
+}
+
+func TestSetDestructive_RefusedWithNoTarget(t *testing.T) {
+	cfg, _ := promptableCfg(t)
+	cfg.Targets = nil
+	cs, lg := connectPromptable(t, cfg, "accept")
+	r := callTool(t, cs, "set_destructive", map[string]any{"enabled": true})
+	assert.True(t, r.IsError)
+	assert.Empty(t, lg.all(), "refused before elicitation")
+	assert.Contains(t, statusOf(t, cs), `"destructive":false`)
+}
+
+func TestSetDestructive_ResetOnRetarget(t *testing.T) {
+	cfg, url1 := promptableCfg(t)
+	srv2 := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv2.Close)
+	cfg.Targets = nil
+	cs, lg := connectPromptable(t, cfg, "accept")
+	// widen scope to include both hosts' ports is moot: scope is by hostname.
+	require.False(t, callTool(t, cs, "set_target", map[string]any{"targets": []string{url1 + "/"}}).IsError)
+	require.False(t, callTool(t, cs, "set_destructive", map[string]any{"enabled": true}).IsError)
+	assert.Contains(t, statusOf(t, cs), `"destructive":true`)
+	n := len(lg.all())
+
+	// Different port on the same hostname is a different target.
+	require.False(t, callTool(t, cs, "set_target", map[string]any{"targets": []string{srv2.URL + "/"}}).IsError)
+	assert.Contains(t, statusOf(t, cs), `"destructive":false`, "retarget must switch destructive off")
+
+	require.False(t, callTool(t, cs, "set_destructive", map[string]any{"enabled": true}).IsError)
+	assert.Len(t, lg.all(), n+1, "re-enabling re-elicits the non-prod assertion")
+	assert.Contains(t, lg.all()[n], srv2.URL[len("http://"):])
 }

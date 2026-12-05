@@ -49,6 +49,9 @@ var (
 const maxListLen = 50
 
 func validateScopeList(kind string, list []string) error {
+	if kind == "in_scope" && len(list) == 0 {
+		return fmt.Errorf("in_scope is required: provide the complete in-scope host list")
+	}
 	if len(list) > maxListLen {
 		return fmt.Errorf("%s: too many entries (max %d)", kind, maxListLen)
 	}
@@ -149,6 +152,7 @@ func (d *dispatcher) setTarget(_ context.Context, _ *mcp.CallToolRequest, in set
 		return toolErr(sanitizeErr(err))
 	}
 	d.targets = append([]string(nil), in.Targets...)
+	d.destructive = d.eng.Agent.AllowDestructive() // a host change turns it off
 	return toolOK(fmt.Sprintf("targets set (%d); recon configured: %v", len(in.Targets), d.eng.Agent.Configured()))
 }
 
@@ -190,6 +194,9 @@ func (d *dispatcher) setDestructive(_ context.Context, req *mcp.CallToolRequest,
 	// Hard block before any elicitation: production can never be approved.
 	if d.eng.Cfg != nil && d.eng.Cfg.IsProduction {
 		return toolErr("engagement is flagged is_production; destructive checks cannot be enabled")
+	}
+	if len(d.targets) == 0 {
+		return toolErr("no target set; call set_target before enabling destructive checks")
 	}
 	var hosts []string
 	for _, t := range d.targets {

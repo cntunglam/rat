@@ -2956,3 +2956,27 @@ func TestSetTargets_DiscoveryRunsUnlocked(t *testing.T) {
 	require.NoError(t, a.SetTargets([]string{"http://in.test/"}))
 	assert.True(t, a.Configured())
 }
+
+func TestRetarget_PortChangeResetsStoreAndSurfaceKeepsBudget(t *testing.T) {
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"localhost"}, nil)
+	require.NoError(t, a.SetTargets([]string{"http://localhost:3000/"}))
+	a.Store().Add(context.Background(), finding.Finding{Class: "xss", Endpoint: "http://localhost:3000/x", Title: "t"})
+	require.True(t, a.eng.TakeRequest())
+	used := a.RequestsUsed()
+
+	require.NoError(t, a.SetTargets([]string{"http://localhost:8080/"}))
+	assert.Empty(t, a.Store().List(), "different port is a different target")
+	assert.Equal(t, []string{"http://localhost:8080/"}, a.Surface().Endpoints)
+	assert.Equal(t, used, a.RequestsUsed())
+}
+
+func TestSetTargets_HostChangeResetsAllowDestructive(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.SetScope([]string{"in.test", "other.test"}, nil)
+	a.SetAllowDestructive(true)
+	require.NoError(t, a.SetTargets([]string{"http://in.test/other"}))
+	assert.True(t, a.AllowDestructive(), "same host set keeps it")
+	require.NoError(t, a.SetTargets([]string{"http://other.test/"}))
+	assert.False(t, a.AllowDestructive())
+}
