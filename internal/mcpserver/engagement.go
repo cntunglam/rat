@@ -24,6 +24,10 @@ type Engagement struct {
 	Pol     *policy.Engine
 	Eng     *httpengine.Engine
 	Cfg     *config.Engagement
+	// Promptable registers the runtime config tools (set_scope, set_target,
+	// add_account, set_destructive, engagement_status). Off by default; the
+	// promptable bootstrap path turns it on before New.
+	Promptable bool
 }
 
 // noopProvider satisfies llm.Provider. The MCP client is the loop, so the

@@ -99,7 +99,18 @@ func newNonce() string {
 // issued for exactly this tuple, and that nonce is consumed on first use. An
 // unsolicited, stale or replayed answer falls through to a fresh ask (refuse).
 func (a *approver) elicit(g agent.GateRequest) (bool, error) {
-	key := approvalKey(a.name, g)
+	target := g.Target
+	if target == "" {
+		target = "(engagement targets)"
+	}
+	return a.ask(approvalKey(a.name, g), fmt.Sprintf("Approve DESTRUCTIVE check %q (class %s) against %s? It may mutate target state.", a.name, g.Class, llm.RedactURL(target))), nil
+}
+
+// ask is the shared single-use approval core. key binds the answer to one exact
+// request; message is shown to the human and must be built by the server from
+// validated values only. It returns true only for an accept of the nonce this
+// server issued for key; otherwise it records an ElicitParams and returns false.
+func (a *approver) ask(key, message string) bool {
 	if a.d.pending == nil {
 		a.d.pending = map[string]string{}
 	}
@@ -107,23 +118,19 @@ func (a *approver) elicit(g agent.GateRequest) (bool, error) {
 		if r, ok := a.answers[key+"-"+nonce]; ok {
 			delete(a.d.pending, key) // consume: never honoured twice
 			er, ok := r.(*mcp.ElicitResult)
-			return ok && er != nil && er.Action == "accept", nil
+			return ok && er != nil && er.Action == "accept"
 		}
 	}
 	nonce := newNonce()
 	a.d.pending[key] = nonce
-	target := g.Target
-	if target == "" {
-		target = "(engagement targets)"
-	}
 	if a.pending == nil {
 		a.pending = mcp.InputRequestMap{}
 	}
 	a.pending[key+"-"+nonce] = &mcp.ElicitParams{
-		Message:         fmt.Sprintf("Approve DESTRUCTIVE check %q (class %s) against %s? It may mutate target state.", a.name, g.Class, llm.RedactURL(target)),
+		Message:         message,
 		RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	}
-	return false, nil
+	return false
 }
 
 // destructiveTools are registered behind elicitation/allowlist approval and the
@@ -185,6 +192,10 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[paramArgs](s, d, "test_open_redirect", "Test a query parameter for open redirect (GET).")
 	add[paramArgs](s, d, "test_crlf", "Test a query parameter for CRLF/header injection (GET).")
 	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET).")
+
+	if d.eng != nil && d.eng.Promptable {
+		registerConfigTools(s, d)
+	}
 
 	// Destructive: need allow_destructive on the server AND a per-use human yes
 	// (elicitation) or a config allowlist entry.
