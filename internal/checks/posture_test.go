@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/plan"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

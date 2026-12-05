@@ -7,8 +7,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // SecretClass is the triage verdict for a harvested frontend secret candidate.

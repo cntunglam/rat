@@ -4,7 +4,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/cntunglam/rat/internal/policy"
 )
 
 // ResolveInScopeIPs resolves each host and returns the deduplicated, sorted set

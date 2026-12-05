@@ -14,13 +14,13 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/browserrecon"
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/plan"
-	"github.com/lamcao/aipentest/internal/recon"
-	"github.com/lamcao/aipentest/internal/techfp"
+	"github.com/cntunglam/rat/internal/browserrecon"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/plan"
+	"github.com/cntunglam/rat/internal/recon"
+	"github.com/cntunglam/rat/internal/techfp"
 )
 
 // ErrLoopCap is returned by RecordLoop once the number of loop-backs exceeds the

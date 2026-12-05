@@ -7,11 +7,11 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/mcpserver"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/mcpserver"
 )
 
-// mcpHandler runs `aipentest mcp --config <path>`: it serves one engagement's
+// mcpHandler runs `rat mcp --config <path>`: it serves one engagement's
 // non-destructive checks as an MCP server over stdio.
 func mcpHandler(args []string) int {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
@@ -21,7 +21,7 @@ func mcpHandler(args []string) int {
 		return 2
 	}
 	if *cfgPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: aipentest mcp --config <engagement.yaml>")
+		fmt.Fprintln(os.Stderr, "usage: rat mcp --config <engagement.yaml>")
 		return 2
 	}
 	cfg, err := config.Load(*cfgPath)

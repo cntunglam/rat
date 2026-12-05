@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/lamcao/aipentest/internal/audit"
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/audit"
+	"github.com/cntunglam/rat/internal/llm"
 )
 
 // logHandler drives the `log` subcommand, reading the per-workspace audit.db and

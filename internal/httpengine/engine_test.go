@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/audit"
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/cntunglam/rat/internal/audit"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/policy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

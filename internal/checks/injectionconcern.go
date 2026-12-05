@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // Concern classes. These are PASSIVE, concern-only classes: their active proof

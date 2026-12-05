@@ -8,7 +8,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/config"
 )
 
 // Decision is the outcome of a policy check.

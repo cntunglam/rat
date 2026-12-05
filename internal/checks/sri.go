@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // SRICheckID is the finding class for a cross-origin subresource served without

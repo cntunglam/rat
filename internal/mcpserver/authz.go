@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/lamcao/aipentest/internal/agent"
+	"github.com/cntunglam/rat/internal/agent"
 )
 
 // nonDestructiveApproval is the phase-1 approval source: non-destructive checks

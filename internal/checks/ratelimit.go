@@ -11,10 +11,10 @@ import (
 
 	cryptorand "crypto/rand"
 
-	"github.com/lamcao/aipentest/internal/browserrecon"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/browserrecon"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
 )
 
 // RateLimitOptions tunes the login rate-limit check. N is how many failed-login

@@ -15,7 +15,7 @@ import (
 	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 
-	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/cntunglam/rat/internal/policy"
 )
 
 // lookPath locates a pre-installed Chrome/Chromium. It is a variable so tests

@@ -10,16 +10,16 @@ import (
 	"os/signal"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/verifier"
-	"github.com/lamcao/aipentest/internal/workspace"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/verifier"
+	"github.com/cntunglam/rat/internal/workspace"
 )
 
-const usage = "usage: aipentest <discover|approve|execute|verify|report|run> -workspace <dir> [-config <engagement.yaml>]\n" +
-	"       aipentest log -workspace <dir> [--phase P] [--kind K] [--since T] [--grep S] [--tree] [--json]\n" +
-	"       aipentest mcp --config <engagement.yaml>   (MCP server over stdio)\n" +
-	"       aipentest -config <engagement.yaml>   (legacy single-shot run)"
+const usage = "usage: rat <discover|approve|execute|verify|report|run> -workspace <dir> [-config <engagement.yaml>]\n" +
+	"       rat log -workspace <dir> [--phase P] [--kind K] [--since T] [--grep S] [--tree] [--json]\n" +
+	"       rat mcp --config <engagement.yaml>   (MCP server over stdio)\n" +
+	"       rat -config <engagement.yaml>   (legacy single-shot run)"
 
 // subcommands maps each phase subcommand to its handler. Handlers receive the
 // args following the subcommand name and return a process exit code.

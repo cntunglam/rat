@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/config"
 )
 
 // makeJWT builds a syntactically valid (unsigned-shape) JWT carrying payload, for

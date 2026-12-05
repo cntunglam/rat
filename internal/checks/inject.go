@@ -4,7 +4,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/cntunglam/rat/internal/httpengine"
 )
 
 // Injection location: the active injection checks can probe either a GET query

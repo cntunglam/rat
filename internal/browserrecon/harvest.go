@@ -5,8 +5,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // maxHarvestPages is a safety bound only; when reached, remaining queued pages

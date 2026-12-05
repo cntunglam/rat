@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/config"
 )
 
 // LoginWithCapture against the fake browser returns the fake's deterministic

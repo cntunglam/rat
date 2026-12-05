@@ -15,10 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/audit"
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/cntunglam/rat/internal/audit"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/policy"
 )
 
 var (

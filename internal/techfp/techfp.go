@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lamcao/aipentest/internal/kb"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/kb"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // TechProfile is the detected technology stack of one host.

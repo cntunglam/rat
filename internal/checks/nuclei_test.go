@@ -9,12 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/kb"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/techfp"
-	"github.com/lamcao/aipentest/internal/toolexec"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/kb"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/techfp"
+	"github.com/cntunglam/rat/internal/toolexec"
 )
 
 const nucleiCVE = `{"template-id":"CVE-2021-1234","info":{"name":"Some CVE","severity":"high","description":"bad","classification":{"cve-id":["CVE-2021-1234"]}},"type":"http","host":"http://a.test","matched-at":"http://a.test/vuln","matcher-status":true}`

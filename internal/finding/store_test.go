@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/audit"
+	"github.com/cntunglam/rat/internal/audit"
 	"github.com/stretchr/testify/require"
 )
 

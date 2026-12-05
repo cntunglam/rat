@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/config"
 )
 
 type seenReq struct{ cookie, auth string }

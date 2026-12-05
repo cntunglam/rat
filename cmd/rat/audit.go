@@ -6,12 +6,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/lamcao/aipentest/internal/audit"
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/plan"
-	"github.com/lamcao/aipentest/internal/verifier"
-	"github.com/lamcao/aipentest/internal/workspace"
+	"github.com/cntunglam/rat/internal/audit"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/plan"
+	"github.com/cntunglam/rat/internal/verifier"
+	"github.com/cntunglam/rat/internal/workspace"
 )
 
 // auditFileName is the per-workspace audit database.

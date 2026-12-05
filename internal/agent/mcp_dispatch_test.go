@@ -8,11 +8,11 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/recon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

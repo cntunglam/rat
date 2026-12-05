@@ -3,7 +3,7 @@ package policy
 import (
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/config"
 	"github.com/stretchr/testify/require"
 )
 

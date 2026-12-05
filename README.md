@@ -1,4 +1,9 @@
-# aipentest
+# rat
+
+An autonomous, LLM-driven web-app pentest agent: it recons a target, runs
+natively-verified checks (zero false positives — every reported finding is
+proven), and writes a report. It can also expose its checks to a coding agent
+over MCP.
 
 ## LLM provider configuration
 

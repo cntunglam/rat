@@ -9,11 +9,11 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/kb"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/techfp"
-	"github.com/lamcao/aipentest/internal/toolexec"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/kb"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/techfp"
+	"github.com/cntunglam/rat/internal/toolexec"
 )
 
 var nucleiCVERe = regexp.MustCompile(`(?i)^cve-`)

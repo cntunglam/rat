@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/config"
 )
 
 // TestLoginWithCaptureLive_CapturesLoginRequest drives a real Chrome login

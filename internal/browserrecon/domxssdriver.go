@@ -4,7 +4,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/cntunglam/rat/internal/finding"
 )
 
 // DOMXSSCheckID is the CheckID carried by a deterministic DOM-XSS plan item so the

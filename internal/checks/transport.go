@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
 )
 
 // allCipherSuites returns every cipher suite Go knows (secure and insecure) so

@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
 )
 
 // crlfHeaderName is the marker header the CRLF check tries to inject. A hit

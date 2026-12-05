@@ -12,15 +12,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/audit"
-	"github.com/lamcao/aipentest/internal/browserrecon"
-	"github.com/lamcao/aipentest/internal/checks"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/netscan"
-	"github.com/lamcao/aipentest/internal/plan"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/audit"
+	"github.com/cntunglam/rat/internal/browserrecon"
+	"github.com/cntunglam/rat/internal/checks"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/netscan"
+	"github.com/cntunglam/rat/internal/plan"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // injectionSchema is the shared JSON schema for the active injection tools

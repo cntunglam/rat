@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
 )
 
 // TokenLocation says how a JWT is carried on a request: as a bearer token in the

@@ -7,9 +7,9 @@ import (
 	"log"
 	"net/url"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
 )
 
 // CheckNoSQLi probes the query parameter param of rawURL for NoSQL

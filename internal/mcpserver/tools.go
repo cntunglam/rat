@@ -11,8 +11,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/agent"
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/agent"
+	"github.com/cntunglam/rat/internal/llm"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

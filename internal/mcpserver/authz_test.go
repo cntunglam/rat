@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/agent"
-	"github.com/lamcao/aipentest/internal/config"
+	"github.com/cntunglam/rat/internal/agent"
+	"github.com/cntunglam/rat/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

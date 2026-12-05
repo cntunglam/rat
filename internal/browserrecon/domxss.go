@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/cntunglam/rat/internal/finding"
 )
 
 // domXSSMarkerGlobal is the FIXED window property the injected payload assigns

@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/toolexec"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/toolexec"
 )
 
 type rawSecret struct {

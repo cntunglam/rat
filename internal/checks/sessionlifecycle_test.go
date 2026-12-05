@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/lamcao/aipentest/internal/browserrecon"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
+	"github.com/cntunglam/rat/internal/browserrecon"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

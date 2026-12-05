@@ -20,24 +20,24 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/agent"
-	"github.com/lamcao/aipentest/internal/audit"
-	"github.com/lamcao/aipentest/internal/browserrecon"
-	"github.com/lamcao/aipentest/internal/checks"
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/history"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/kb"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/plan"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/recon"
-	"github.com/lamcao/aipentest/internal/report"
-	"github.com/lamcao/aipentest/internal/techfp"
-	"github.com/lamcao/aipentest/internal/toolexec"
-	"github.com/lamcao/aipentest/internal/verifier"
-	"github.com/lamcao/aipentest/internal/workspace"
+	"github.com/cntunglam/rat/internal/agent"
+	"github.com/cntunglam/rat/internal/audit"
+	"github.com/cntunglam/rat/internal/browserrecon"
+	"github.com/cntunglam/rat/internal/checks"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/history"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/kb"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/plan"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/recon"
+	"github.com/cntunglam/rat/internal/report"
+	"github.com/cntunglam/rat/internal/techfp"
+	"github.com/cntunglam/rat/internal/toolexec"
+	"github.com/cntunglam/rat/internal/verifier"
+	"github.com/cntunglam/rat/internal/workspace"
 )
 
 // defaultMaxLoopbacks bounds how many times a verify-gate may loop the
@@ -294,7 +294,7 @@ func runReportInner(w *workspace.Workspace, outDir string, cfg *config.Engagemen
 
 // historyPath returns the operator-local history.db location. It is a package
 // var so tests can redirect it. AIPENTEST_HISTORY overrides; otherwise it is
-// <user config dir>/aipentest/history.db (e.g. ~/.config/aipentest on Linux).
+// <user config dir>/aipentest/history.db (e.g. ~/.config/rat on Linux).
 var historyPath = func() string {
 	if p := os.Getenv("AIPENTEST_HISTORY"); p != "" {
 		return p
@@ -1506,9 +1506,9 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	if dec.Action != "advance" {
 		fmt.Fprintf(out, "execute: the plan gate did not advance (decision: %q).\n", dec.Action)
 		fmt.Fprintln(out, "Approve the plan before executing, then re-run execute:")
-		fmt.Fprintf(out, "    aipentest approve -workspace %s --all-safe    # approve all non-mutating items\n", w.Dir)
-		fmt.Fprintf(out, "    aipentest approve -workspace %s --item <ID>   # approve a specific (incl. mutating) item\n", w.Dir)
-		fmt.Fprintf(out, "    aipentest approve -workspace %s --done        # mark the plan approved\n", w.Dir)
+		fmt.Fprintf(out, "    rat approve -workspace %s --all-safe    # approve all non-mutating items\n", w.Dir)
+		fmt.Fprintf(out, "    rat approve -workspace %s --item <ID>   # approve a specific (incl. mutating) item\n", w.Dir)
+		fmt.Fprintf(out, "    rat approve -workspace %s --done        # mark the plan approved\n", w.Dir)
 		return false, nil
 	}
 	// A prior results-gate verdict is now stale: this execute run produces fresh

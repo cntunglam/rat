@@ -16,9 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/plan"
-	"github.com/lamcao/aipentest/internal/workspace"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/plan"
+	"github.com/cntunglam/rat/internal/workspace"
 )
 
 // VerdictFile is the name of the file the verify command writes and a

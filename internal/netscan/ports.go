@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/toolexec"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/toolexec"
 )
 
 // ScanOpts controls the breadth of a port scan. Both false (the default) scans

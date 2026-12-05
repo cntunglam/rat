@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/plan"
-	"github.com/lamcao/aipentest/internal/workspace"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/plan"
+	"github.com/cntunglam/rat/internal/workspace"
 )
 
 // planWS creates a workspace at PhaseDiscovered with the given plan items saved.

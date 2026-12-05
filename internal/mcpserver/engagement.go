@@ -6,13 +6,13 @@ import (
 	"errors"
 	"log"
 
-	"github.com/lamcao/aipentest/internal/agent"
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/agent"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // Engagement is the shared state behind every MCP tool call: one policy, HTTP

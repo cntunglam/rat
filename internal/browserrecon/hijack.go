@@ -7,7 +7,7 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 
-	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/cntunglam/rat/internal/policy"
 )
 
 // KnownScopeLimitation describes the residual scope risk the CDP-Fetch

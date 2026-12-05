@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/toolexec"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/toolexec"
 )
 
 type techDetectResult struct {

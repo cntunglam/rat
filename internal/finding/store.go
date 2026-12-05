@@ -7,7 +7,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/lamcao/aipentest/internal/audit"
+	"github.com/cntunglam/rat/internal/audit"
 )
 
 // Store is a concurrency-safe in-memory collection of findings.

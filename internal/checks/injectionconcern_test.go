@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/recon"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // errProvider is an llm.Provider that always fails — the surfacer must then emit

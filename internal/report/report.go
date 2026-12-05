@@ -14,7 +14,7 @@ import (
 	"strings"
 	texttemplate "text/template"
 
-	"github.com/lamcao/aipentest/internal/finding"
+	"github.com/cntunglam/rat/internal/finding"
 )
 
 //go:embed templates/*.tmpl

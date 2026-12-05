@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/llm"
-	"github.com/lamcao/aipentest/internal/techfp"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/techfp"
 
 	_ "modernc.org/sqlite"
 )

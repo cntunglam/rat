@@ -7,9 +7,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/policy"
-	"github.com/lamcao/aipentest/internal/toolexec"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/toolexec"
 )
 
 const (

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/audit"
+	"github.com/cntunglam/rat/internal/audit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

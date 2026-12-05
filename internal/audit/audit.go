@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/llm"
 	_ "modernc.org/sqlite"
 )
 

@@ -8,8 +8,8 @@ import (
 	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/policy"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/policy"
 )
 
 // gatePolicy is a small scope with one out-of-scope host and one blocked path.

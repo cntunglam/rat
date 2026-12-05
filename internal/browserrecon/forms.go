@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/plan"
+	"github.com/cntunglam/rat/internal/plan"
 	"github.com/ysmood/gson"
 )
 

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/lamcao/aipentest/internal/config"
-	"github.com/lamcao/aipentest/internal/llm"
+	"github.com/cntunglam/rat/internal/config"
+	"github.com/cntunglam/rat/internal/llm"
 )
 
 const (

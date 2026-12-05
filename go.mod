@@ -1,4 +1,4 @@
-module github.com/lamcao/aipentest
+module github.com/cntunglam/rat
 
 go 1.25.0
 

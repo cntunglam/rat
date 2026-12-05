@@ -9,9 +9,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/lamcao/aipentest/internal/finding"
-	"github.com/lamcao/aipentest/internal/httpengine"
-	"github.com/lamcao/aipentest/internal/plan"
+	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/plan"
 )
 
 // StackCheck is one native, read-only tech-stack fingerprint check (Consumer 2).
