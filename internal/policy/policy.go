@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/cntunglam/rat/internal/config"
 )
@@ -19,6 +20,7 @@ type Decision struct {
 
 // Engine gates every target-touching request against scope and action policy.
 type Engine struct {
+	mu    sync.RWMutex // guards scope (SetScope may run while checks are in flight)
 	scope config.Scope
 	pc    config.PolicyConfig
 }
@@ -26,6 +28,14 @@ type Engine struct {
 // New builds an Engine from the engagement scope and policy config.
 func New(scope config.Scope, pc config.PolicyConfig) *Engine {
 	return &Engine{scope: scope, pc: pc}
+}
+
+// SetScope replaces the engagement scope in place, so every holder of this
+// Engine (the HTTP engine, the browser interceptor) sees the new scope.
+func (e *Engine) SetScope(scope config.Scope) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.scope = scope
 }
 
 func deny(format string, a ...any) Decision {
@@ -41,6 +51,8 @@ func deny(format string, a ...any) Decision {
 // must not be denied merely for being a mutating method. Check layers the
 // method rule on top of this for the HTTP engine.
 func (e *Engine) CheckScope(rawURL string) Decision {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return deny("invalid or hostless URL %q: out of scope", rawURL)
@@ -106,6 +118,8 @@ func (e *Engine) Check(method, rawURL string) Decision {
 // The address is unmapped and de-zoned first, so an IPv4-mapped IPv6 form
 // cannot slip past an IPv4 exclusion entry.
 func (e *Engine) CheckIP(ip string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return false

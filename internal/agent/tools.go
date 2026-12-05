@@ -448,6 +448,17 @@ type GateRequest struct {
 // nil (the default) keeps the CLI behavior.
 func (a *Agent) SetApprovalSource(fn func(GateRequest) bool) { a.approvalSource = fn }
 
+// isCheckTool reports whether a tool is check-class (touches the target or runs
+// a scan) and so must wait for a configured engagement. recon (a getter),
+// record_finding and propose_action are not.
+func isCheckTool(name string) bool {
+	switch name {
+	case "recon", "record_finding", "propose_action":
+		return false
+	}
+	return true
+}
+
 // DispatchTool runs one tool call by name through the normal dispatch path.
 func (a *Agent) DispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, error) {
 	return a.dispatch(ctx, llm.ToolCall{Name: name, Args: rawArgs})
@@ -576,6 +587,8 @@ func marshal(v any) (string, error) {
 // It is nil-safe: with no audit sink it is exactly dispatchTool(ctx, tc) — ctx
 // is not wrapped, so the tool runs under the span it was handed.
 func (a *Agent) dispatch(ctx context.Context, tc llm.ToolCall) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.audit == nil {
 		return a.dispatchTool(ctx, tc)
 	}
@@ -696,6 +709,12 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 	// longer trips the scope policy's hostless-URL guard. No-op for absolute URLs and
 	// for tools without those args.
 	tc.Args = a.resolveToolURLs(tc.Args)
+	if a.promptable && !a.configured() && isCheckTool(tc.Name) {
+		return "", errors.New("engagement not configured: set scope, targets and run discovery first")
+	}
+	if tc.Name == "compare_access" && len(a.accounts) < 2 {
+		return "", errors.New("compare_access requires 2 accounts: add accounts first")
+	}
 	switch tc.Name {
 	case "recon":
 		// The provider never sees raw frontend secret values; a.surface stays raw.

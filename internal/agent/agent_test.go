@@ -2874,3 +2874,46 @@ func TestTestRegistrationRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
 	assert.Equal(t, replayN+1, wellFormed, "RateLimitN must drive N loop attempts past the guard (plus the 1 guard duplicate probe)")
 	mu.Unlock()
 }
+
+func newPromptableAgent(t *testing.T) *Agent {
+	t.Helper()
+	pol := policy.New(config.Scope{}, config.PolicyConfig{})
+	return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil,
+		config.Budgets{}, pol, nil, "", nil, NetworkOptions{}, PhaseOptions{Promptable: true})
+}
+
+func newConfiguredAgent(t *testing.T) *Agent {
+	t.Helper()
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"in.test"}, nil)
+	require.NoError(t, a.SetTargets([]string{"http://in.test/"}))
+	a.surface = recon.Surface{Endpoints: []string{"http://in.test/x"}}
+	return a
+}
+
+func TestAgent_CheckToolRefusedBeforeConfigured(t *testing.T) {
+	a := newPromptableAgent(t)
+	_, err := a.DispatchTool(context.Background(), "test_sqli", mustJSONArgs(map[string]string{"url": "http://h/x", "param": "q"}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "engagement not configured")
+}
+
+func TestAgent_SetTargets_RejectsOutOfScope(t *testing.T) {
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"in.test"}, nil)
+	assert.Error(t, a.SetTargets([]string{"http://out.test/"}))
+	assert.NoError(t, a.SetTargets([]string{"http://in.test/"}))
+}
+
+func TestAgent_CompareAccess_RequiresTwoAccounts(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.AddAccount(config.Account{ID: "a"})
+	_, err := a.DispatchTool(context.Background(), "compare_access", mustJSONArgs(map[string]string{"owner_id": "a", "other_id": "b", "url": "http://in.test/x"}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires 2 accounts")
+}
+
+func mustJSONArgs(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}

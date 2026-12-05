@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cntunglam/rat/internal/audit"
@@ -96,6 +97,13 @@ const (
 
 // Agent drives the model against the target within budgets.
 type Agent struct {
+	// mu guards the mutable engagement state (scope/targets/accounts/
+	// allowDestructive/surface) and serialises tool dispatch against it.
+	mu sync.Mutex
+	// promptable marks an agent whose engagement is supplied at runtime; its
+	// check tools refuse until Configured().
+	promptable bool
+
 	p        llm.Provider
 	eng      *httpengine.Engine
 	store    *finding.Store
@@ -201,10 +209,79 @@ type Agent struct {
 // before, and a nil *audit.Log is a valid no-op Sink.
 func (a *Agent) SetAudit(s audit.Sink) { a.audit = s }
 
+// SetScope replaces the in/out-of-scope lists on the shared policy engine, so
+// the HTTP engine and every other holder of it enforce the new scope.
+func (a *Agent) SetScope(in, out []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pol != nil {
+		a.pol.SetScope(config.Scope{InScope: in, OutOfScope: out})
+	}
+}
+
+// SetTargets stores the engagement targets after checking each is in the
+// current scope. It does not run discovery.
+func (a *Agent) SetTargets(targets []string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pol == nil {
+		return errors.New("no policy engine: cannot validate targets against scope")
+	}
+	for _, t := range targets {
+		if d := a.pol.CheckScope(t); !d.Allowed {
+			return fmt.Errorf("target %q is out of scope: %s", t, d.Reason)
+		}
+	}
+	a.targets = append([]string(nil), targets...)
+	return nil
+}
+
+// AddAccount registers an account with the agent and its HTTP engine.
+func (a *Agent) AddAccount(acct config.Account) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range a.accounts {
+		if a.accounts[i].ID == acct.ID {
+			a.accounts[i] = acct
+			if a.eng != nil {
+				a.eng.AddAccount(acct)
+			}
+			return
+		}
+	}
+	a.accounts = append(a.accounts, acct)
+	if a.eng != nil {
+		a.eng.AddAccount(acct)
+	}
+}
+
+// SetAllowDestructive flips the allow_destructive master switch.
+func (a *Agent) SetAllowDestructive(v bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.allowDestructive = v
+}
+
+// Configured reports whether a recon surface exists.
+func (a *Agent) Configured() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.configured()
+}
+
+// configured is Configured without locking (caller holds a.mu).
+func (a *Agent) configured() bool {
+	s := a.surface
+	return len(s.Endpoints) > 0 || len(s.FrontendSecrets) > 0 || len(s.Signals) > 0
+}
+
 // PhaseOptions scopes the agent to a single engagement phase. The zero value
 // (Phase == "") preserves the legacy single-phase behaviour: the full tool set
 // and no plan gate.
 type PhaseOptions struct {
+	// Promptable gates every check tool until a recon surface exists (the
+	// engagement is configured at runtime over MCP).
+	Promptable bool
 	// Phase is "", "discover" or "execute". Any other value is treated as
 	// unknown and fails closed: no tools are offered and every dispatch is
 	// refused.
@@ -334,7 +411,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		phase: phaseOpts.Phase, allTools: phaseOpts.AllTools, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
+		promptable: phaseOpts.Promptable, phase: phaseOpts.Phase, allTools: phaseOpts.AllTools, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }
