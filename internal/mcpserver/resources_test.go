@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cntunglam/rat/internal/finding"
@@ -58,6 +59,13 @@ func TestResources_FindingsPartition(t *testing.T) {
 		assert.NotContains(t, readRes(t, cs, "aipentest://report"), s)
 	}
 	assert.Contains(t, readRes(t, cs, "aipentest://report"), "verified one")
+}
+
+func TestMethodology_TeachesAskAndNeverInvent(t *testing.T) {
+	cs := resClient(t, &Engagement{Store: finding.NewStore()})
+	body := readRes(t, cs, "aipentest://skill/methodology")
+	assert.Contains(t, body, "ask the operator")
+	assert.Contains(t, strings.ToLower(body), "never invent a target")
 }
 
 func TestResources_SurfaceJSON(t *testing.T) {
