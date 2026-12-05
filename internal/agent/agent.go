@@ -103,6 +103,8 @@ type Agent struct {
 	// promptable marks an agent whose engagement is supplied at runtime; its
 	// check tools refuse until Configured().
 	promptable bool
+	// discover runs recon for SetTargets; nil disables discovery.
+	discover Discoverer
 
 	p        llm.Provider
 	eng      *httpengine.Engine
@@ -219,20 +221,90 @@ func (a *Agent) SetScope(in, out []string) {
 	}
 }
 
-// SetTargets stores the engagement targets after checking each is in the
-// current scope. It does not run discovery.
-func (a *Agent) SetTargets(targets []string) error {
+// Discoverer maps a target's attack surface (recon.Discover's signature).
+type Discoverer func(ctx context.Context, eng *httpengine.Engine, startURLs []string, apiSpecPath string) (recon.Surface, error)
+
+// SetDiscoverer replaces the discovery function SetTargets runs (tests inject a
+// stub). nil disables discovery.
+func (a *Agent) SetDiscoverer(d Discoverer) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.discover = d
+}
+
+// RequestsUsed reports the HTTP requests the engine has spent this session.
+func (a *Agent) RequestsUsed() int {
+	if a.eng == nil {
+		return 0
+	}
+	return a.eng.RequestsUsed()
+}
+
+// Store returns the current finding store.
+func (a *Agent) Store() *finding.Store {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.store
+}
+
+// hostSet returns the sorted, joined hostnames of targets, for retarget detection.
+func hostSet(targets []string) string {
+	seen := map[string]bool{}
+	var hs []string
+	for _, t := range targets {
+		if h := hostnameOf(t); h != "" && !seen[h] {
+			seen[h] = true
+			hs = append(hs, h)
+		}
+	}
+	sort.Strings(hs)
+	return strings.Join(hs, ",")
+}
+
+// SetTargets stores the engagement targets after checking each is in the
+// current scope, runs discovery on them and stores the resulting surface.
+// Changing to a different host resets the findings, surface and discovered
+// hosts; the engine's request-budget counter is session-wide and is kept.
+//
+// Locking: a.mu is non-reentrant and held for a whole dispatch, so discovery
+// runs with it released and it is re-taken only to write the results.
+func (a *Agent) SetTargets(targets []string) error {
+	a.mu.Lock()
 	if a.pol == nil {
+		a.mu.Unlock()
 		return errors.New("no policy engine: cannot validate targets against scope")
 	}
 	for _, t := range targets {
 		if d := a.pol.CheckScope(t); !d.Allowed {
+			a.mu.Unlock()
 			return fmt.Errorf("target %q is out of scope: %s", t, d.Reason)
 		}
 	}
+	prev := a.targets
 	a.targets = append([]string(nil), targets...)
+	discover, eng := a.discover, a.eng
+	a.mu.Unlock()
+
+	if discover == nil || eng == nil {
+		return nil
+	}
+	surface, err := discover(context.Background(), eng, targets, "")
+	if err != nil {
+		a.mu.Lock()
+		a.targets = prev
+		a.mu.Unlock()
+		return fmt.Errorf("discovery: %w", err)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(prev) > 0 && hostSet(prev) != hostSet(targets) {
+		if a.store != nil {
+			a.store.Reset()
+		}
+		a.discoveredHosts = nil
+	}
+	a.surface = surface
 	return nil
 }
 
@@ -407,7 +479,11 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 			techProfiles[h] = p
 		}
 	}
-	return &Agent{p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets,
+	var disc Discoverer
+	if phaseOpts.Promptable {
+		disc = recon.Discover
+	}
+	return &Agent{discover: disc, p: p, eng: eng, store: store, surface: surface, accounts: accounts, budgets: budgets,
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,

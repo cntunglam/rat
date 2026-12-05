@@ -2878,8 +2878,12 @@ func TestTestRegistrationRateLimit_RecordsFindingOnMissingBrake(t *testing.T) {
 func newPromptableAgent(t *testing.T) *Agent {
 	t.Helper()
 	pol := policy.New(config.Scope{}, config.PolicyConfig{})
-	return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil,
+	a := New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil,
 		config.Budgets{}, pol, nil, "", nil, NetworkOptions{}, PhaseOptions{Promptable: true})
+	a.SetDiscoverer(func(_ context.Context, _ *httpengine.Engine, urls []string, _ string) (recon.Surface, error) {
+		return recon.Surface{Endpoints: append([]string(nil), urls...)}, nil
+	})
+	return a
 }
 
 func newConfiguredAgent(t *testing.T) *Agent {
@@ -2916,4 +2920,39 @@ func TestAgent_CompareAccess_RequiresTwoAccounts(t *testing.T) {
 func mustJSONArgs(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+func TestRetarget_ResetsFindingsKeepsBudget(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.SetScope([]string{"in.test", "other.test"}, nil)
+	a.Store().Add(context.Background(), finding.Finding{Class: "xss", Endpoint: "http://in.test/x", Title: "t"})
+	a.discoveredHosts = []string{"sub.in.test"}
+	require.True(t, a.eng.TakeRequest())
+	used := a.RequestsUsed()
+	require.Equal(t, 1, used)
+
+	require.NoError(t, a.SetTargets([]string{"http://other.test/"}))
+	assert.Empty(t, a.Store().List())
+	assert.Empty(t, a.discoveredHosts)
+	assert.Equal(t, []string{"http://other.test/"}, a.surface.Endpoints)
+	assert.True(t, a.Configured())
+	assert.Equal(t, used, a.RequestsUsed())
+}
+
+func TestSetTargets_SameHostKeepsFindings(t *testing.T) {
+	a := newConfiguredAgent(t)
+	a.Store().Add(context.Background(), finding.Finding{Class: "xss", Endpoint: "http://in.test/x", Title: "t"})
+	require.NoError(t, a.SetTargets([]string{"http://in.test/other"}))
+	assert.Len(t, a.Store().List(), 1)
+}
+
+func TestSetTargets_DiscoveryRunsUnlocked(t *testing.T) {
+	a := newPromptableAgent(t)
+	a.SetScope([]string{"in.test"}, nil)
+	a.SetDiscoverer(func(_ context.Context, _ *httpengine.Engine, _ []string, _ string) (recon.Surface, error) {
+		a.SetAllowDestructive(true) // would deadlock if a.mu were held
+		return recon.Surface{Endpoints: []string{"http://in.test/x"}}, nil
+	})
+	require.NoError(t, a.SetTargets([]string{"http://in.test/"}))
+	assert.True(t, a.Configured())
 }
