@@ -27,7 +27,8 @@ model.
 - **Model-agnostic.** Drive it with Anthropic, OpenAI, or any OpenAI-compatible
   local/self-hosted model (Ollama, vLLM, llama.cpp, LM Studio).
 - **Usable by other agents.** `rat mcp` exposes its verified checks as an MCP
-  server, so a coding agent can drive them under the same safety gates.
+  server; a coding agent can configure and drive an engagement **by prompt**,
+  with every authority-widening step gated by a human approval.
 
 ## How it works
 
@@ -105,6 +106,9 @@ authorization_ack: true          # you assert you are authorized
 output_dir: ./out
 ```
 
+Or scaffold a starting config with `rat init --target https://app.example.test
+--scope app.example.test` and fill in the account tokens.
+
 2. Run the pipeline:
 
 ```bash
@@ -174,12 +178,57 @@ tool-calling is not implemented.
 
 ## MCP server mode
 
-`rat mcp --config engagement.yaml` runs rat as an MCP server over stdio,
-exposing its verified checks (and read-only findings/surface/report resources)
-to an MCP-capable client such as a coding agent. Destructive checks require
-per-use approval via MCP elicitation, under the same `allow_destructive` and
-production interlock as the CLI. Response bodies that carry secrets are redacted
-in the resources.
+`rat mcp` runs rat as an MCP server over stdio, exposing its verified checks
+(plus read-only `findings` / `surface` / `report` resources) to an MCP-capable
+client such as a coding agent. There are two ways to run it.
+
+### Promptable mode (no `--config`)
+
+```bash
+rat mcp
+```
+
+The server starts **unconfigured**: only the config tools and read-only
+resources are live, and the check tools stay locked until a target is set and
+recon runs. The connected agent builds the engagement **by prompt** using:
+
+| Tool | Sets |
+|---|---|
+| `set_scope(in_scope, out_of_scope)` | the authorization boundary |
+| `set_target(targets)` | the target(s) — must sit within approved scope; triggers recon |
+| `add_account(id, role, bearer_token)` | an account for IDOR / cross-account checks |
+| `set_destructive(enabled)` | the destructive switch |
+| `engagement_status()` | current scope, targets, account count, destructive state, recon state |
+
+**Injection guardrail.** Any action that *widens authority* — a new in-scope
+host, a removed exclusion, a new account, or enabling destructive — triggers a
+human **MCP elicitation** you approve out-of-band. The prompt text is rendered
+server-side from the validated arguments and matched **exact-string** (no
+subset/CIDR/wildcard), so a hijacked agent that asks for `evil.com` produces a
+prompt that literally says `evil.com` — which you decline. De-escalations
+(narrowing scope, disabling destructive) don't prompt. This is what keeps
+"configure everything by prompt" safe against prompt injection from a target.
+
+Enabling destructive refuses with no target set and is re-asserted when the
+target host changes; the operator asserts the host is authorized and
+**non-production** at enable time.
+
+### Launch-config mode (`--config`)
+
+```bash
+rat mcp --config engagement.yaml
+```
+
+Fully configured at launch from the same engagement file as the CLI; recon runs
+at startup and the config tools above are **not** registered. Use this when the
+engagement is fixed up front.
+
+### Both modes
+
+Destructive checks require per-use approval via MCP elicitation, under the same
+`allow_destructive` and production interlock as the CLI; a config with
+`is_production: true` hard-blocks destructive regardless. Response bodies that
+carry secrets are redacted in the resources.
 
 ## Safety model
 
