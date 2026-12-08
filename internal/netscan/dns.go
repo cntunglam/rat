@@ -231,7 +231,7 @@ func inZoneLabel(target, host string) string {
 // IsWildcardPhantom reports whether ips is explained entirely by a wildcard
 // zone: true iff wildcardIPs is non-empty AND every ip is within wildcardIPs.
 // Callers use it to drop externally sourced names (e.g. CT) that resolve only
-// into the wildcard set, which would otherwise flood a scan of a wildcard zone.
+// into the wildcard set, so they do not flood a scan of a wildcard zone.
 func IsWildcardPhantom(ips, wildcardIPs []string) bool {
 	if len(wildcardIPs) == 0 {
 		return false

@@ -145,8 +145,8 @@ func finalReport(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 
 // buildVerifier selects the gate for a run. --auto (or verifier: "model") builds
 // the ModelVerifier from VerifierModel; everything else keeps a human in the
-// loop. It refuses an autonomous run whose verifier_model is unset rather than
-// silently falling back to a cloud default.
+// loop. It refuses an autonomous run whose verifier_model is unset, so no run
+// silently uses a cloud default.
 func buildVerifier(cfg *config.Engagement, auto bool) (verifier.Verifier, error) {
 	if !auto && cfg.Verifier != config.VerifierModelName {
 		return verifier.HumanVerifier{}, nil

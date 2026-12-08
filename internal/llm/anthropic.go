@@ -56,8 +56,7 @@ func (p *AnthropicProvider) Chat(ctx context.Context, msgs []Message, tools []To
 	// lastToolResultIdx tracks the index of the most recently appended
 	// user message that carries tool_result blocks, so parallel tool_results
 	// answering the same assistant turn coalesce into ONE user message (the
-	// Messages API expects all tool_results for a turn in a single user turn)
-	// rather than several consecutive user messages.
+	// Messages API expects all tool_results for a turn in a single user turn).
 	lastToolResultIdx := -1
 	for _, m := range msgs {
 		if m.Role != "tool" {
@@ -197,7 +196,7 @@ func wrapAnthropicErr(err error) error {
 			return fmt.Errorf("%w: %s", ErrProviderLimit, msg)
 		}
 		// Rate-limit (429) and overloaded (Anthropic's 529) are recoverable limits,
-		// not hard failures, so the agent stops cleanly rather than crashing. Auth
+		// not hard failures, so the agent stops cleanly. Auth
 		// (401/403) and other validation 400s fall through to the generic hard error.
 		if apierr.StatusCode == 429 || apierr.StatusCode == 529 ||
 			strings.Contains(low, "rate limit") || strings.Contains(low, "too many requests") ||

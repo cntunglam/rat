@@ -120,7 +120,7 @@ type Agent struct {
 	sourceRepoPath   string
 	runner           toolexec.Runner
 
-	// Network reconnaissance (Task 6).
+	// Network reconnaissance.
 	resolver     netscan.Resolver
 	ctDoer       netscan.HTTPDoer
 	enableCT     bool
@@ -135,7 +135,7 @@ type Agent struct {
 	// so a later scan_ports also scans them, not just the configured targets.
 	discoveredHosts []string
 
-	// Phased-engagement state (Task 3).
+	// Phased-engagement state.
 	//   phase: "" (legacy: full tool set), "discover" (propose-only + passive
 	//   detection), or "execute" (intrusive checks hard-gated against approvedPlan).
 	//   An unrecognised phase exposes NO tools and refuses every dispatch
@@ -184,7 +184,7 @@ type Agent struct {
 	// restore hook (the shared browser is left as the checks left it).
 	reauthBrowser func(context.Context)
 
-	// Tech fingerprinting (Task 7). techProfiles are the per-host fingerprints
+	// Tech fingerprinting. techProfiles are the per-host fingerprints
 	// detected in discover (threaded in so run_nuclei can target additively and
 	// the discover model sees a per-host tech summary); kb is the fingerprint
 	// knowledge base run_nuclei consults for tech->tag mappings. Both are
@@ -402,7 +402,7 @@ type PhaseOptions struct {
 	// TechProfiles are the per-host tech fingerprints from discover. run_nuclei
 	// uses them to target templates additively (and exclude confidently-ruled-out
 	// peers), and the discover model is shown a per-host tech summary. Nil means
-	// no fingerprinting ran; the pipeline then behaves exactly as before.
+	// no fingerprinting ran.
 	TechProfiles map[string]techfp.TechProfile
 	// KB is the opened fingerprint knowledge base run_nuclei consults for
 	// tech->nuclei-tag mappings. Nil-safe: a nil kb makes RunNuclei fall open to
@@ -410,7 +410,7 @@ type PhaseOptions struct {
 	KB *kb.KB
 	// Browser is the scope-gated recon browser the execute-phase run_dom_xss tool
 	// drives. Nil means no browser is available, so run_dom_xss is not offered and
-	// execute proceeds exactly as before. The caller owns its lifecycle (builds it,
+	// execute proceeds without it. The caller owns its lifecycle (builds it,
 	// injects the session, and Closes it after the run).
 	Browser browserrecon.Browser
 	// LoginSpec is the engagement's browser-login form (config.BrowserLogin). The

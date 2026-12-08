@@ -76,8 +76,8 @@ func toolDefs() []llm.ToolDef {
 }
 
 // proposeActionDef is the discover-phase tool the model uses to PROPOSE an
-// intrusive test instead of running it. The proposal is persisted for human
-// approval; nothing is executed. Intrusive tests (SQLi, XSS, access-control
+// intrusive test. The proposal is persisted for human approval; nothing is
+// executed. Intrusive tests (SQLi, XSS, access-control
 // checks) are not offered in discover, so this is the only way to queue one.
 func proposeActionDef() llm.ToolDef {
 	return llm.ToolDef{Name: "propose_action",
@@ -90,8 +90,8 @@ func proposeActionDef() llm.ToolDef {
 // hard-gated in dispatch: the check's class is taken from the registry by
 // check_id (never from model args) and the run is refused unless an approved
 // plan item matches (class, target, check_id). A hit records a native-verified
-// finding. It is execute-only, so it is appended in the execute branch of
-// toolDefsFor rather than living in the always-on toolDefs set.
+// finding. It is execute-only, so it is appended only in the execute branch of
+// toolDefsFor.
 func runStackCheckDef() llm.ToolDef {
 	return llm.ToolDef{Name: "run_stack_check",
 		Description: "Run an approved native stack-fingerprint check against its target (execute phase). Permitted only for an approved plan item whose check_id matches; refused otherwise. A detection records a native-verified finding.",
@@ -254,7 +254,7 @@ var (
 
 // toolDefsFor returns the tools advertised for a phase. "" is legacy (the full
 // current set, unchanged). An unrecognised phase returns NO tools, so a
-// misconfigured phase fails closed rather than exposing intrusive tools.
+// misconfigured phase fails closed and exposes no intrusive tools.
 func toolDefsFor(phase string) []llm.ToolDef {
 	switch phase {
 	case "":
@@ -298,7 +298,7 @@ func filterToolDefs(allow map[string]bool) []llm.ToolDef {
 // toolAllowedInPhase reports whether a tool name may be dispatched in the
 // current phase. Legacy ("") allows the full set. It is a dispatch-level guard
 // so a model that emits a tool the phase does not advertise (e.g. test_sqli in
-// discover) is refused rather than reaching the check.
+// discover) is refused before reaching the check.
 func (a *Agent) toolAllowedInPhase(name string) bool {
 	if a.phase == "" {
 		return true
@@ -326,7 +326,7 @@ const gateRefusalPrefix = "refused: no approved plan item"
 // httpGateRefusalPrefix begins every http_request phase-gate refusal. Like
 // gateRefusalPrefix, the loop matches it to count a refusal as unproductive for
 // stall detection, so a model that keeps emitting mutating requests is stopped
-// instead of running to the iteration cap.
+// by stall detection before the iteration cap.
 const httpGateRefusalPrefix = "refused: http_request"
 
 // jwtGateRefusalPrefix begins the test_jwt destructive-switch refusal. Like
@@ -543,9 +543,9 @@ func (a *Agent) approvedMutatingFor(class, target, param string) bool {
 }
 
 // stackGate enforces the execute-phase approval gate for one native stack
-// check. It mirrors executeGate but keys on the check's registry CheckID as
-// well as its class and target, so an approval for one stack check never gates
-// another sharing the same class+target. The class is taken from the registry
+// check. It keys on the check's registry CheckID as well as its class and
+// target, so an approval for one stack check never gates another sharing the
+// same class+target. The class is taken from the registry
 // (by CheckID), never from model arguments. A non-empty return is a refusal:
 // the caller must run no check and record nothing.
 func (a *Agent) stackGate(check checks.StackCheck, target string) string {
@@ -962,10 +962,9 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return a.checkResult(nil, nil)
 		}
 		// Both outcomes are backed by the native CheckJWTForgery check, so the
-		// finding is stored DIRECTLY (mirroring run_dom_xss / run_stack_check)
-		// rather than via model-mediated record_finding — which rebuilds the
-		// finding from model args and DROPS Verification. Storing natively
-		// preserves the natively built Verification so each outcome is routed
+		// finding is stored DIRECTLY to preserve the natively built Verification
+		// (model-mediated record_finding rebuilds the finding from model args and
+		// DROPS Verification). Each outcome is then routed
 		// correctly by report.partition: a proven forgery (Verification unset,
 		// Unverified=false) is promoted to the proven tier by the results gate,
 		// while a weak-secret concern (Verification="concern", Unverified=true)
@@ -1363,7 +1362,7 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		}
 		return marshal(map[string]any{"recorded": len(sensitive), "unknown": masked})
 	case "run_nuclei":
-		// Task 7: pass the detected profiles and the fingerprint kb so nuclei is
+		// Pass the detected profiles and the fingerprint kb so nuclei is
 		// targeted additively (and confidently-ruled-out peers excluded). Both are
 		// nil-safe: a nil kb makes RunNuclei fall open to the untargeted run.
 		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets, a.techProfiles, a.kb)
@@ -1386,9 +1385,9 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if err := json.Unmarshal(tc.Args, &f); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
-		// The model only ever sees redacted evidence, so attach the raw
-		// originals captured by the tools instead of its copy. Model-supplied
-		// evidence and the model-supplied Unverified flag are never accepted.
+		// The model only ever sees redacted evidence, so the stored evidence is
+		// the raw originals captured by the tools. Model-supplied evidence and
+		// the model-supplied Unverified flag are never accepted.
 		ev, native := a.rawEvidenceFor(f)
 		f.Evidence = ev
 		// Credibility gate: a finding is verified only when a successful
@@ -1706,7 +1705,7 @@ func (a *Agent) enumerateDNS(ctx context.Context) (string, error) {
 
 		// Takeover-check the apex host's own CNAME. The sub loop covers
 		// subdomains and CT names but never the apex itself, so a dangling apex
-		// CNAME would otherwise go unchecked.
+		// CNAME is checked here.
 		if cnames := res.Records["CNAME"]; len(cnames) > 0 {
 			if _, done := checkedTakeover[host]; !done {
 				checkedTakeover[host] = struct{}{}

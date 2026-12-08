@@ -15,9 +15,9 @@ const skillURI = "aipentest://skill/methodology"
 //go:embed skill/methodology.md
 var skillMarkdown []byte
 
-// registerSkill exposes the methodology as a plain MCP resource. The pinned
-// SDK (v1.9.0) has no first-class Skills-over-MCP API, so this is the
-// degraded path.
+// registerSkill exposes the methodology as a plain MCP resource. The SDK has
+// no first-class Skills-over-MCP API, so the methodology is served as a
+// resource.
 func registerSkill(s *mcp.Server) {
 	s.AddResource(&mcp.Resource{
 		URI: skillURI, Name: "methodology",

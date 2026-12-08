@@ -270,7 +270,7 @@ type setCookie struct {
 // flags. The engine joins repeated Set-Cookie headers with a newline (see
 // httpengine.flatten), so each line is exactly one cookie: splitting on "\n" is
 // unambiguous, and a comma in a cookie value or an Expires date stays inside its
-// line instead of being mistaken for a cookie boundary. A line whose first
+// line and is not treated as a cookie boundary. A line whose first
 // attribute is not name=value (no "=") is not a cookie and is skipped.
 func parseSetCookie(v string) []setCookie {
 	var out []setCookie

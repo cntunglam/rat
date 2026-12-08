@@ -37,17 +37,16 @@ func DefaultRateLimitOptions() RateLimitOptions {
 	return RateLimitOptions{N: 12, LatencyFactor: 3.0}
 }
 
-// lockoutPhrases are case-insensitive substrings in a response body that signal
-// the server throttled or locked the account rather than merely rejecting the
-// credentials.
+// lockoutPhrases are case-insensitive substrings in a response body that indicate
+// the server throttled or locked the account.
 var lockoutPhrases = []string{"too many", "rate limit", "locked", "try again later", "captcha"}
 
 // rateLimitKind parameterizes the shared rate-limit replay core by endpoint
 // variety: the plan/finding class plus every piece of report wording, so a login
 // replay and a password-reset replay produce endpoint-appropriate findings and
-// concerns from one code path. loginRateLimitKind reproduces the historical login
-// wording and the "missing-rate-limit" class byte-for-byte (the v1.1a login
-// output must never change); resetRateLimitKind carries password-reset wording and
+// concerns from one code path. loginRateLimitKind fixes the login wording and
+// the "missing-rate-limit" class byte-for-byte (the login output must never
+// change); resetRateLimitKind carries password-reset wording and
 // the distinct "missing-rate-limit-reset" class.
 type rateLimitKind struct {
 	class string
@@ -75,8 +74,8 @@ type rateLimitKind struct {
 	abortOnAnySuccess bool
 }
 
-// loginRateLimitKind reproduces the v1.1a login wording and class EXACTLY; every
-// string here must stay byte-identical so the login check's report output never
+// loginRateLimitKind fixes the login wording and class EXACTLY; every string
+// here must stay byte-identical so the login check's report output never
 // changes.
 var loginRateLimitKind = rateLimitKind{
 	class:              "missing-rate-limit",
@@ -185,13 +184,13 @@ func CheckRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserreco
 // identical generic 2xx ("if that account exists, a link was sent") for existent
 // and nonexistent emails make the bad probe look like a success (or make the
 // bad-vs-malformed probes look equivalent), so the shared core degrades to a
-// concern rather than claiming a finding. A reset endpoint that returns a 2xx body
+// concern, never a finding. A reset endpoint that returns a 2xx body
 // for a well-formed request can therefore only ever yield a concern here.
 func CheckResetRateLimit(ctx context.Context, eng *httpengine.Engine, cap browserrecon.LoginRequest, opts RateLimitOptions) (finding.Finding, error) {
 	red := llm.RedactURL(cap.URL)
 
 	// Without the submitted email value we cannot rewrite the body robustly, so
-	// we degrade — mirrors CheckRateLimit.
+	// we degrade to a concern.
 	realUser := cap.SubmittedUser
 	if realUser == "" || !bodyContainsUser(cap.Body, realUser) {
 		return rateLimitConcern(resetRateLimitKind, red, "the submitted email is unknown or not present in the captured password-reset body, so a safe non-destructive replay cannot be built"), nil
@@ -200,8 +199,7 @@ func CheckResetRateLimit(ctx context.Context, eng *httpengine.Engine, cap browse
 	badBody := rewriteBody(cap.Body, realUser, newUser)
 	// Drop the email field from the already-rewritten badBody (not the captured
 	// body): if the real address also sits in a second field, this guarantees the
-	// malformed probe carries no real email either, and it mirrors
-	// dropPasswordField(badBody) in CheckRateLimit.
+	// malformed probe carries no real email either.
 	malformedBody := dropIdentityField(badBody, cap.UserField, newUser)
 
 	headers := replayHeaders(cap.Headers)
@@ -284,7 +282,7 @@ func CheckRegistrationRateLimit(ctx context.Context, eng *httpengine.Engine, cap
 
 	// The identity marker must be present in the captured body to build a safe
 	// malformed probe (and to confirm the body really carries the duplicate
-	// identity); without it we degrade — mirrors CheckRateLimit / CheckResetRateLimit.
+	// identity); without it we degrade to a concern.
 	realUser := cap.SubmittedUser
 	if realUser == "" || !bodyContainsUser(cap.Body, realUser) {
 		return rateLimitConcern(registrationRateLimitKind, red, "the submitted identity is unknown or not present in the captured registration body, so a safe non-destructive replay cannot be built"), nil

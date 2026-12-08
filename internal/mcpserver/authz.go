@@ -8,9 +8,8 @@ import (
 	"github.com/cntunglam/rat/internal/agent"
 )
 
-// nonDestructiveApproval is the phase-1 approval source: non-destructive checks
-// self-authorize; destructive ones are always refused until phase 2 adds
-// elicitation.
+// nonDestructiveApproval approves non-destructive checks and refuses
+// destructive ones.
 func nonDestructiveApproval(req agent.GateRequest) bool {
 	return !req.Destructive
 }
@@ -21,9 +20,9 @@ func nonDestructiveApproval(req agent.GateRequest) bool {
 type dispatcher struct {
 	eng *Engagement
 	mu  sync.Mutex
-	// pending maps an approvalKey tuple to the single server-issued nonce that
-	// is currently awaiting a human answer. Guarded by mu (elicit runs inside
-	// call). A nonce is consumed on use so an approval is single-use.
+	// pending maps an approvalKey tuple to the single server-issued nonce
+	// awaiting a human answer. Guarded by mu (elicit runs inside call). A nonce
+	// is consumed on use so an approval is single-use.
 	pending map[string]string
 
 	// Config-tool state, guarded by mu. approvedIn is the cumulative set of
@@ -86,11 +85,11 @@ func (d *dispatcher) allowlisted(class, target string) bool {
 	return false
 }
 
-// hybridApproval is the phase-2 approval source. Non-destructive checks
-// self-authorize. A destructive check is approved if its (class,target) is on
-// the config allowlist (no round-trip), otherwise only if elicit returns
-// (true, nil). An elicit error refuses. It replaces the human-yes source only;
-// the agent's allow_destructive interlock still applies.
+// hybridApproval is the approval source used while serving checks.
+// Non-destructive checks self-authorize. A destructive check is approved if its
+// (class,target) is on the config allowlist (no round-trip), otherwise only if
+// elicit returns (true, nil). An elicit error refuses. The agent's
+// allow_destructive interlock still applies.
 func (d *dispatcher) hybridApproval(elicit func(agent.GateRequest) (bool, error)) func(agent.GateRequest) bool {
 	return func(req agent.GateRequest) bool {
 		if !req.Destructive {
