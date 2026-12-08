@@ -199,9 +199,9 @@ func CheckSessionInvalidation(ctx context.Context, eng *httpengine.Engine, targe
 
 // sessionProbe issues one GET to target carrying the given cookies as a single
 // multi-cookie request header ("Cookie: n1=v1; n2=v2"), or no Cookie header when
-// cookies is empty. It mirrors probe's rejection handling — an ErrAuthFailed is
-// returned as usable evidence, not a hard error — but builds its own multi-cookie
-// request so v1a's single-cookie probe is left untouched.
+// cookies is empty. An ErrAuthFailed is returned as usable evidence, not a hard
+// error. It builds its own multi-cookie request, separate from the single-cookie
+// probe.
 func sessionProbe(ctx context.Context, eng *httpengine.Engine, target string, cookies []*http.Cookie) (finding.Evidence, error) {
 	headers := cookieHeader(cookies)
 	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: target, Headers: headers})

@@ -28,7 +28,7 @@ type ScanOpts struct {
 var isPrivileged = func() bool { return os.Geteuid() == 0 }
 
 // edgePortThreshold is the open-port count above which a host is treated as an
-// edge/CDN/load-balancer front rather than a single origin. Such a host often
+// edge/CDN/load-balancer front. Such a host often
 // answers on every probed port (the fronting device, not the origin), so its
 // non-sensitive opens carry no signal and its sensitive findings are annotated.
 const edgePortThreshold = 20

@@ -141,7 +141,7 @@ func addUniqueSub(list []Subresource, sub Subresource) []Subresource {
 		if x.URL == sub.URL && x.Kind == sub.Kind {
 			// If any occurrence of this URL+Kind lacks integrity, the resource is
 			// unprotected: keep the worse case so a mixed duplicate (one tag with
-			// integrity, one without) still reports (M2, under-report fix).
+			// integrity, one without) still reports.
 			list[i].HasIntegrity = x.HasIntegrity && sub.HasIntegrity
 			return list
 		}

@@ -14,9 +14,9 @@ import (
 // own CheckIDs.
 const DOMXSSCheckID = "dom-xss-sink"
 
-// domXSSClass is the vulnerability class recorded for a DOM-XSS finding; it mirrors
-// the agent's domXSSClass constant so a deterministic hit and a model-driven hit
-// score identically.
+// domXSSClass is the vulnerability class recorded for a DOM-XSS finding. It must
+// equal the agent's domXSSClass constant so a deterministic hit and a
+// model-driven hit score identically.
 const domXSSClass = "dom-xss"
 
 // DOMXSSTarget is one (page URL, parameter) the DOM-XSS driver will probe: a

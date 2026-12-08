@@ -46,7 +46,7 @@ func logFrom(ctx context.Context) *audit.Log {
 //     the returned closer is a no-op so the outermost acquirer owns Close.
 //   - Otherwise, when cfg is non-nil the log is opened iff cfg.AuditLog; when cfg
 //     is nil (a config-less phase such as approve) it is opened iff an audit.db
-//     already exists (RA7: a separate phase reopens the same audit.db in append
+//     already exists (a separate phase reopens the same audit.db in append
 //     mode).
 //   - On open failure the run proceeds with a nil log and a redacted warning;
 //     auditing never changes control flow.

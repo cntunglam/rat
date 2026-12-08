@@ -1,6 +1,6 @@
 // Package browserrecon drives a headless browser to discover client-side
 // attack surface. The Browser abstraction is injectable so callers and tests
-// can use a fake instead of a real Chrome.
+// can supply a fake Chrome.
 package browserrecon
 
 import (

@@ -227,7 +227,7 @@ func renderTree(out io.Writer, events []audit.Event) {
 }
 
 // renderJSON marshals the events as indented JSON. A nil result is emitted as
-// an empty array rather than JSON null.
+// an empty array [].
 func renderJSON(out, errOut io.Writer, events []audit.Event) int {
 	if events == nil {
 		events = []audit.Event{}

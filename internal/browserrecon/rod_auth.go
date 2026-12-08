@@ -16,13 +16,12 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
-// requestSubmitJS submits the element's form programmatically (requestSubmit)
-// rather than with a synthetic mouse click: a real pointer event lets Chrome's
-// navigation predictor open a speculative preconnect to the form action, a
-// connection the Fetch gate cannot pause. It falls back to a click only when the
-// form lacks requestSubmit. Shared by the login submit (SubmitForm) and the
-// generalized form-flow submit (CaptureFormFlow) so both keep the same
-// preconnect-safe behavior.
+// requestSubmitJS submits the element's form programmatically (requestSubmit),
+// which does not trigger the navigation predictor's speculative preconnect to
+// the form action — a connection the Fetch gate cannot pause. It falls back to a
+// click only when the form lacks requestSubmit. Shared by the login submit
+// (SubmitForm) and the generalized form-flow submit (CaptureFormFlow) so both
+// keep the same preconnect-safe behavior.
 const requestSubmitJS = `() => { if (this.form && this.form.requestSubmit) { this.form.requestSubmit(this.type === 'submit' ? this : undefined); } else { this.click(); } }`
 
 // formFieldsJS lists the page's inputs and buttons with a selector for each.
@@ -202,9 +201,9 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (SubmitRe
 			p.captured = p.r.disarmLoginCapture()
 			return SubmitResult{}, fmt.Errorf("submit element %q: %w", sub.SubmitSelector, err)
 		}
-		// Submit programmatically rather than with a synthetic mouse click: a
-		// real pointer event lets Chrome's navigation predictor open a
-		// speculative preconnect to the form action, a connection the Fetch
+		// Submit programmatically (requestSubmit): it does not trigger the
+		// navigation predictor's speculative preconnect to the form action, a
+		// connection the Fetch
 		// gate cannot pause.
 		if _, err := btn.Eval(requestSubmitJS); err != nil {
 			p.captured = p.r.disarmLoginCapture()
@@ -222,7 +221,7 @@ func (p *livePage) SubmitForm(ctx context.Context, sub FormSubmission) (SubmitRe
 		return SubmitResult{}, errors.New("login submission did not complete (blocked or failed navigation)")
 	}
 	// Storage can be unreadable mid-navigation; retry briefly, and treat a
-	// persistent failure as a failed login rather than "no password field".
+	// persistent failure as a failed login.
 	var (
 		sess  Session
 		still bool

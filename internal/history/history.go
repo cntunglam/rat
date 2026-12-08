@@ -70,7 +70,7 @@ func mask(s string) string { return llm.Redact(s) }
 // so no raw secret is ever stored. A secrets-exposure finding's body IS the
 // secrets file (an .env with APP_KEY=/DATABASE_URL=, or a bare harvested
 // frontend token), and llm.Redact's narrow value regexes miss those, so the
-// body is stored as this marker rather than redacted in place.
+// body is stored as this marker.
 const secretBodyMarker = "[REDACTED secrets-file body]"
 
 // isSecretExposureClass reports whether a finding's class means its evidence

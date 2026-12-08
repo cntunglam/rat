@@ -43,7 +43,7 @@ import (
 // defaultMaxLoopbacks bounds how many times a verify-gate may loop the
 // engagement back to an earlier phase. Safety property: loop-backs are bounded,
 // so a model (or operator) cannot cycle discover/execute indefinitely and blow
-// past the engagement budget. Task 6 wires this to a config field.
+// past the engagement budget.
 const defaultMaxLoopbacks = 3
 
 // OutcomeLoopCapReached is printed, and a terminal phase set, when the verify
@@ -373,8 +373,7 @@ var newBrowser = func(opts browserrecon.Options) (browserrecon.Browser, error) {
 // package var so a test can force the Chrome-absent degradation path.
 var chromeAvailable = browserrecon.ChromeAvailable
 
-// browserMaxDepth bounds the browser pass's same-origin crawl (mirrors recon's
-// static crawl depth).
+// browserMaxDepth bounds the browser pass's same-origin crawl.
 const browserMaxDepth = 2
 
 // concernSurfacerTimeout bounds the passive injection-concern surfacer's single
@@ -475,7 +474,7 @@ func (f *formCollector) items() []plan.Item {
 // not offered). It emits the known scope-residual warning, threads the session so
 // the DOM-XSS check runs authenticated, and returns the browser for the CALLER to
 // Close. Every browser/auth failure is non-fatal: it degrades to no browser (or
-// an unauthenticated one) rather than failing the phase.
+// an unauthenticated one) without failing the phase.
 func buildExecuteBrowser(ctx context.Context, w *workspace.Workspace, cfg *config.Engagement, pol *policy.Engine, eng *httpengine.Engine) browserrecon.Browser {
 	if !cfg.BrowserRecon {
 		return nil
@@ -560,9 +559,9 @@ func firstInScopeHost(targets []string, pol *policy.Engine) string {
 // browser surface and collects form plan items, and returns them for the caller
 // to merge. The captured session is returned RAW for the caller to persist
 // LOCALLY; it is never sent to the provider. Every browser failure degrades to
-// static-only (a redacted warning on stderr) rather than failing the phase. The
-// known WebSocket/preconnect scope residual (carried ruling from Task 2) is
-// printed PROMINENTLY whenever the pass actually runs.
+// static-only (a redacted warning on stderr) without failing the phase. The
+// known WebSocket/preconnect scope residual is printed PROMINENTLY whenever the
+// pass actually runs.
 func runBrowserPass(ctx context.Context, w *workspace.Workspace, cfg *config.Engagement, pol *policy.Engine, eng *httpengine.Engine) (surface recon.Surface, forms []plan.Item, sess browserrecon.Session, captured bool, rawForms []browserrecon.Form) {
 	b, err := newBrowser(browserrecon.Options{Pol: pol, Budget: eng, ChromePath: cfg.ChromePath})
 	if err != nil {
@@ -618,7 +617,7 @@ func runBrowserPass(ctx context.Context, w *workspace.Workspace, cfg *config.Eng
 // It opens the knowledge base, runs Detection A (signal matching) and, when
 // nuclei is available, enriches with Detection B (nuclei tech-detection). It
 // degrades gracefully: a kb that will not open, or a detection error, disables
-// fingerprinting for this run and returns a nil kb and nil profiles rather than
+// fingerprinting for this run and returns a nil kb and nil profiles without
 // failing the phase. When the returned kb is non-nil it is still open and the
 // caller MUST Close it (it is also handed to the agent for run_nuclei).
 func detectTechProfiles(ctx context.Context, pol *policy.Engine, targets []string, surface recon.Surface) (*kb.KB, map[string]techfp.TechProfile) {
@@ -756,8 +755,8 @@ func stackCheckProposals(profiles map[string]techfp.TechProfile, targets []strin
 		}
 		for _, ref := range refs {
 			// ProposedItem returns false for a kb CheckID with no registered
-			// stack check (future-proofing): skip those rather than propose a
-			// check that can never run.
+			// stack check; skip those so the plan never proposes a check that
+			// can never run.
 			if item, ok := checks.ProposedItem(ref.CheckID, t); ok {
 				out = append(out, item)
 			}
@@ -768,8 +767,9 @@ func stackCheckProposals(profiles map[string]techfp.TechProfile, targets []strin
 
 // accountsHaveJWT reports whether at least one configured account carries a
 // JWT-shaped credential — a bearer token, or any cookie value, that
-// checks.IsJWT. It mirrors the agent's actingJWT detection so a jwt-forgery item
-// is proposed exactly when test_jwt would have a token to forge from.
+// checks.IsJWT. It applies checks.IsJWT the same way the agent's actingJWT
+// detection does, so a jwt-forgery item is proposed exactly when test_jwt would
+// have a token to forge from.
 func accountsHaveJWT(accounts []config.Account) bool {
 	for _, acct := range accounts {
 		if checks.IsJWT(acct.BearerToken) {
@@ -1022,9 +1022,9 @@ func csrfProposals(forms []browserrecon.Form, cookies []*http.Cookie, cfg *confi
 // uniquely-marked, non-destructive marker (it sets a window global and nothing
 // else), so each item is Mutating:false and its class "dom-xss" is a read-class:
 // `approve --all-safe` accepts it (no explicit approval needed) and plan.Merge
-// dedups it against any model-proposed dom-xss item. Seeding the fragment sink is
-// what closes the documented gap where the DOM-XSS check only injected query-string
-// params and so could never reach the Angular `#/search?q=` sink.
+// dedups it against any model-proposed dom-xss item. Seeding the fragment sink
+// lets the DOM-XSS check reach hash-routed sinks such as the Angular
+// `#/search?q=` sink.
 func domXSSProposals(cfg *config.Engagement, pol *policy.Engine, browserRan bool) []plan.Item {
 	if !browserRan {
 		return nil
@@ -1201,11 +1201,10 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	span := audit.Span{ID: audit.NewSpanID(), Phase: "discover"}
 	ctx = audit.WithSpan(ctx, span)
 	// phaseOutcome is the TRUE stop reason for the phase-complete event. agent.Run
-	// returns nil for a budget/stall/truncation stop, so a bare `err` would log
-	// such a run as "ok": the real reason is read from ag.Outcome() below. An
-	// error return (recon or an artifact save) is a fallback "stopped" while the
-	// outcome is still its "ok" default, preserving today's behaviour on those
-	// paths. The defer is registered before ag exists, so the variable is the
+	// returns nil for a budget/stall/truncation stop as well as a clean finish, so
+	// the real reason is read from ag.Outcome() below. An error return (recon or an
+	// artifact save) falls back to "stopped" while the outcome keeps its "ok"
+	// default. The defer is registered before ag exists, so the variable is the
 	// single source of truth it reads.
 	phaseOutcome := "ok"
 	if alog != nil {
@@ -1231,7 +1230,7 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 		}
 		return fmt.Errorf("recon: %w", err)
 	}
-	// Opt-in browser-recon pass (Task 6). Default OFF. It runs only when the
+	// Opt-in browser-recon pass. Default OFF. It runs only when the
 	// operator enabled it AND a Chrome binary is available (an explicit
 	// chrome_path or a discovered binary). It is strictly ADDITIVE: browser-
 	// harvested endpoints merge into the static surface before anything downstream
@@ -1259,7 +1258,7 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 			fmt.Fprintln(stderr, "NOTE: browser_recon is enabled but no local Chrome/Chromium was found; continuing with static discovery only.")
 		}
 	}
-	// Tech fingerprinting (Task 7): detect per-host profiles, thread them into the
+	// Tech fingerprinting: detect per-host profiles, thread them into the
 	// agent (run_nuclei targeting + a model-visible tech summary), and derive the
 	// deterministic native stack-check proposals. The kb stays open through the
 	// agent run (run_nuclei consults it) and is closed on return.
@@ -1320,7 +1319,7 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	for _, f := range checks.SRIFindings(surface) {
 		store.Add(ctx, f)
 	}
-	// Passive command-injection / XXE concern surfacer (Task 9), run only after the
+	// Passive command-injection / XXE concern surfacer, run only after the
 	// budget is durable (above) since it makes a network call. A deterministic
 	// signal pass over the merged recon surface plus ONE bounded, out-of-budget
 	// provider call for a rationale + confidence per candidate; NO injection payload
@@ -1371,7 +1370,7 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// Deterministic surface-driven active checks: drive the unauthenticated-
 	// exposure check over every in-scope PRIVILEGED endpoint (discovered admin/
 	// actuator/metrics/debug paths plus a small seed), so a working check is always
-	// aimed at the real sinks instead of waiting for the model to guess them.
+	// aimed at the real sinks.
 	// Non-mutating, so the --all-safe sweep approves them; plan.Merge dedups.
 	merged = plan.Merge(merged, exposureProposals(surface, cfg.Targets, pol))
 	// Deterministic IDOR/BOLA: for each account carrying a JWT, derive the URL of
@@ -1391,7 +1390,7 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// auto-approvable (not switch-gated), so the --all-safe sweep approves them;
 	// plan.Merge dedups so a re-run never double-adds either.
 	merged = plan.Merge(merged, sessionLifecycleProposals(cfg, surface, pol, browserRan))
-	// A07 v1.1a: when the browser pass ran AND allow_destructive is on, propose the
+	// A07: when the browser pass ran AND allow_destructive is on, propose the
 	// switch-gated missing-rate-limit item targeting the configured login page. Its
 	// switch-gated class keeps it out of the --all-safe sweep (approve --item only);
 	// plan.Merge dedups so a re-run never double-adds it.
@@ -1408,18 +1407,17 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	merged = plan.Merge(merged, csrfProposals(rawBrowserForms, browserSession.Cookies, cfg, pol, browserRan))
 	// A03 DOM-XSS: when the browser pass ran, propose a non-mutating DOM-XSS check
 	// for each well-known hash-routed fragment sink (#/search?q=) on every in-scope
-	// target. Non-mutating read-class, so the --all-safe sweep accepts it; it closes
-	// the documented gap where the check only reached query-string params.
+	// target. Non-mutating read-class, so the --all-safe sweep accepts it.
 	// plan.Merge dedups so a re-run never double-adds it.
 	merged = plan.Merge(merged, domXSSProposals(cfg, pol, browserRan))
-	// A07 v1.1b: when the browser pass ran AND allow_destructive is on, propose the
+	// A07: when the browser pass ran AND allow_destructive is on, propose the
 	// switch-gated missing-rate-limit-reset item targeting the configured
 	// password-reset page. Its distinct class keeps it from colliding with the login
 	// rate-limit item after CanonTarget drops a hash-routed SPA's fragment, and
 	// being switch-gated keeps it out of the --all-safe sweep (approve --item only);
 	// plan.Merge dedups so a re-run never double-adds it.
 	merged = plan.Merge(merged, resetRateLimitProposals(cfg, pol, browserRan))
-	// A07 v1.1c: when the browser pass ran AND allow_destructive is on AND a login
+	// A07: when the browser pass ran AND allow_destructive is on AND a login
 	// identity exists to duplicate, propose the switch-gated
 	// missing-rate-limit-registration item targeting the configured sign-up page.
 	// Its distinct class keeps it from colliding with the login/reset rate-limit
@@ -1469,10 +1467,10 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	var eng *httpengine.Engine
 	span := audit.Span{ID: audit.NewSpanID(), Phase: "execute"}
 	ctx = audit.WithSpan(ctx, span)
-	// phaseOutcome carries the agent's real stop reason (agent.Run returns nil for
-	// a budget/stall stop, so a bare `err`/`ran` check would log such a run "ok").
-	// A plan-gate pause (ran=false) or an error falls back to "stopped" while the
-	// outcome is still its "ok" default, preserving today's behaviour.
+	// phaseOutcome carries the agent's real stop reason, since agent.Run returns
+	// nil for a budget/stall stop as well as a clean finish. A plan-gate pause
+	// (ran=false) or an error falls back to "stopped" while the outcome keeps its
+	// "ok" default.
 	phaseOutcome := "ok"
 	if alog != nil {
 		emitPhase(alog, span, "execute start", "", 0)
@@ -1522,9 +1520,9 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	if alog != nil {
 		eng.SetAudit(alog)
 	}
-	// Opt-in execute browser for the gated DOM-XSS native check (Task 7). nil when
+	// Opt-in execute browser for the gated DOM-XSS native check. nil when
 	// browser-recon is off or Chrome is absent, so run_dom_xss is simply not
-	// offered and execute proceeds exactly as before. The browser shares the
+	// offered and execute proceeds without it. The browser shares the
 	// scope-gated policy + the per-engagement request budget (its only safety).
 	execBrowser := buildExecuteBrowser(ctx, w, cfg, pol, eng)
 	// Surface the execute browser's out-of-scope aborts (from login/inject in
@@ -1626,8 +1624,9 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	start := time.Now()
 	runErr := ag.Run(ctx)
 	// Record the agent's real stop reason for the phase-complete event: Run returns
-	// nil for a budget/stall/truncation/iteration-cap stop, which would otherwise
-	// be logged "ok". A genuine provider error is non-nil and logged "error".
+	// nil both for a clean finish and for a budget/stall/truncation/iteration-cap
+	// stop, so the outcome is taken from ag.Outcome(). A genuine provider error is
+	// non-nil and logged "error".
 	if runErr != nil {
 		phaseOutcome = "error"
 	} else if oc := ag.Outcome(); oc != "" && oc != agent.OutcomeCompleted {
@@ -1636,12 +1635,12 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	elapsed := time.Since(start)
 
 	// Findings produced this phase came from executing approved tests: flag them
-	// active, leaving discover's passive findings unchanged. Task 7's report
-	// relies on this active-vs-passive distinction.
+	// active, leaving discover's passive findings unchanged. The report relies on
+	// this active-vs-passive distinction.
 	store.MarkActiveExcept(preRun)
 
 	// Surface the execute browser's out-of-scope aborts before the budget write-
-	// back persists the state (mirrors discover's runBrowserPass tally).
+	// back persists the state.
 	tallyExecAborts()
 
 	// Persist the budget spend first: a later artifact-save failure must never
@@ -1674,8 +1673,8 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 func runPostureChecks(ctx context.Context, approved []plan.Item, eng *httpengine.Engine, accountID string, isProduction bool, store *finding.Store) {
 	parent, hasParent := audit.SpanFrom(ctx)
 	for _, it := range approved {
-		// The engine builds requests without the context, so a cancelled execute
-		// would otherwise keep firing sweep GETs. Stop at the cancellation (I).
+		// The engine builds requests without the context; stop here when the
+		// execute is cancelled so no more sweep GETs fire.
 		if ctx.Err() != nil {
 			return
 		}
@@ -1684,9 +1683,8 @@ func runPostureChecks(ctx context.Context, approved []plan.Item, eng *httpengine
 			continue
 		}
 		// Give each posture check its own child span so its http/finding events
-		// group under a per-check node instead of sitting flat under the phase
-		// (RA6; stack/DOM checks already get a child span via dispatch). When ctx
-		// carries no span, keep the existing behaviour (the fallback span).
+		// group under a per-check node (stack/DOM checks already get a child span
+		// via dispatch). When ctx carries no span, use the fallback span.
 		cctx := ctx
 		if hasParent {
 			cctx = audit.WithSpan(ctx, audit.Span{ID: audit.NewSpanID(), Phase: parent.Phase, ParentID: parent.ID})
@@ -1887,7 +1885,7 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 		return gerr
 	}
 	// approve has no config in scope; reuse the engagement's audit.db when one
-	// already exists (RA7: a separate phase reopens the same log). A nil log makes
+	// already exists (a separate phase reopens the same log). A nil log makes
 	// the gate/phase events below no-ops.
 	ctx, alog, closeAudit := acquireAudit(context.Background(), nil, w.Dir)
 	defer closeAudit()

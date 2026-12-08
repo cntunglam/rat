@@ -25,8 +25,7 @@ import (
 
 // ErrLoopCap is returned by RecordLoop once the number of loop-backs exceeds the
 // configured maximum. It is a sentinel so a caller can stop the engagement with
-// a terminal outcome instead of looping forever. Safety property: loop-backs are
-// bounded.
+// a terminal outcome. Safety property: loop-backs are bounded.
 var ErrLoopCap = errors.New("loop-back cap reached")
 
 // Phase values recorded in State.Phase.
@@ -217,7 +216,7 @@ func (w *Workspace) LoadSession() (browserrecon.Session, error) {
 func transcriptFile(phase string) string { return "phase-" + phase + ".transcript.json" }
 
 // SaveTranscript persists the phase's conversation so a later run of the same
-// phase (e.g. after a loop-back) can continue it instead of starting over.
+// phase (e.g. after a loop-back) can continue it.
 func (w *Workspace) SaveTranscript(phase string, msgs []llm.Message) error {
 	return writeJSON(filepath.Join(w.Dir, transcriptFile(phase)), msgs)
 }

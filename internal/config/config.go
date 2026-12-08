@@ -78,9 +78,9 @@ type Engagement struct {
 	BrowserRecon bool   `yaml:"browser_recon"`
 	ChromePath   string `yaml:"chrome_path,omitempty"`
 
-	// Network reconnaissance options (Task 6). EnableCT additionally queries
+	// Network reconnaissance options. EnableCT additionally queries
 	// certificate transparency for subdomains; FullPortScan sweeps all TCP
-	// ports instead of the top-1000 set; UDPScan adds a (privileged) UDP scan.
+	// ports; UDPScan adds a (privileged) UDP scan.
 	EnableCT     bool `yaml:"enable_ct"`
 	FullPortScan bool `yaml:"full_port_scan"`
 	UDPScan      bool `yaml:"udp_scan"`
@@ -342,9 +342,9 @@ func (e *Engagement) validate() error {
 	if e.Budgets.MaxRequests <= 0 {
 		return fmt.Errorf("budgets.max_requests must be positive (an autonomous run needs a request bound to avoid a silent false-clean with no requests sent), got %d", e.Budgets.MaxRequests)
 	}
-	// The model gate runs fully autonomously, so its provider must be configured:
-	// a missing verifier_model would otherwise silently fall back to a cloud
-	// default when the run builds the verifier's provider.
+	// The model gate runs fully autonomously, so its provider must be configured;
+	// an unset verifier_model is refused here so the verifier's provider is never
+	// built from a cloud default.
 	if e.Verifier == VerifierModelName && strings.TrimSpace(e.VerifierModel.Name) == "" {
 		return errors.New("verifier_model.name is required when verifier is \"model\"")
 	}

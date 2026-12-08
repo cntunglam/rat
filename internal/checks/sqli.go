@@ -240,7 +240,7 @@ func sqliFinding(rawURL, param, kind string, ev ...finding.Evidence) *finding.Fi
 }
 
 // appendNote appends add to an existing note (e.g. an engine redirect note)
-// instead of overwriting it.
+// without overwriting it.
 func appendNote(existing, add string) string {
 	if existing == "" {
 		return add

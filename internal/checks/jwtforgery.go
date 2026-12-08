@@ -14,8 +14,8 @@ import (
 )
 
 // TokenLocation says how a JWT is carried on a request: as a bearer token in the
-// Authorization header (the default), or as a named cookie. Task 3 constructs
-// this value, so it and its fields are exported.
+// Authorization header (the default), or as a named cookie. It is constructed
+// outside this package, so it and its fields are exported.
 type TokenLocation struct {
 	InCookie   bool
 	CookieName string

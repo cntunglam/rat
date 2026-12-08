@@ -63,8 +63,8 @@ type reportData struct {
 // partition splits the store by lifecycle: passive findings and active findings
 // verified by the results gate are reported; rejected ones are dropped; those
 // marked needs_rerun are listed separately as unresolved. An active finding
-// with no verification yet (e.g. a loop-capped partial report) is unresolved
-// rather than silently reported as proven. Passive injection-risk concerns
+// with no verification yet (e.g. a loop-capped partial report) is unresolved,
+// never reported as proven. Passive injection-risk concerns
 // (Verification=="concern") are manual-review candidates and are also routed to
 // the unresolved tier, never to the reported/verified list.
 func partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
