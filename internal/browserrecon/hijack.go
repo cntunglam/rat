@@ -12,9 +12,9 @@ import (
 
 // KnownScopeLimitation describes the residual scope risk the CDP-Fetch
 // interceptor cannot close, for the operator-facing warning. The browser-recon
-// pass ships OPT-IN and accepts this residual with an explicit warning (the
-// decision was: no forward proxy and no host-resolver egress lock for now).
-// Task 6 prints this prominently whenever the browser pass is enabled.
+// pass ships OPT-IN and accepts this residual with an explicit warning (no
+// forward proxy and no host-resolver egress lock). It is printed prominently
+// whenever the browser pass is enabled.
 //
 // What IS gated: every HTTP(S) request the page makes — document, script, XHR,
 // fetch, image/media/font/stylesheet, and redirect hops (each hop re-pauses) —
@@ -147,7 +147,7 @@ func (r *rodBrowser) maybeCapture(h *rod.Hijack, req Request) {
 	headers := map[string]string{}
 	var ct string
 	// Do not use HijackRequest.Header(): a missing key yields a zero gson value
-	// whose String() is not "" (mirrors continueWithAuth).
+	// whose String() is not "".
 	for name, v := range h.Request.Headers() {
 		hv := v.String()
 		headers[name] = hv

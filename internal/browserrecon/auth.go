@@ -110,7 +110,7 @@ func Login(ctx context.Context, b Browser, spec config.LoginSpec) (Session, erro
 // LoginWithBaseline runs the same flow as Login but returns both the post-login
 // Session and the pre-submit baseline (PreAuth) captured on the login page just
 // before the credentials were submitted. Login is a thin wrapper that discards
-// PreAuth. The empty-session failure guard applies to Session exactly as before.
+// PreAuth. The empty-session failure guard applies to Session.
 func LoginWithBaseline(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, error) {
 	res, _, err := loginFlow(ctx, b, spec)
 	return res, err
@@ -220,7 +220,7 @@ var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // ExpandEnv replaces ${VAR} references with the environment value. Only the
 // braced form is expanded (a bare $ in a password is left alone); an unset
-// variable is an error rather than a silent empty credential. The variable
+// variable is an error, never a silent empty credential. The variable
 // NAME (never a value) appears in the error.
 func ExpandEnv(s string) (string, error) {
 	var missing string

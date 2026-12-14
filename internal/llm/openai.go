@@ -39,7 +39,7 @@ func NewOpenAI(apiKey, model, baseURL string, maxTokens int) *OpenAIProvider {
 
 // NewOpenAICompatible builds a provider for a local/self-hosted OpenAI-compatible
 // endpoint. It strips the cloud-identifying OpenAI-Organization / OpenAI-Project
-// headers (which the SDK would otherwise pick up from the ambient environment)
+// headers (the SDK reads them from the ambient environment by default)
 // so they never ride to an NDA-scoped local endpoint, and sends maxTokens > 0 as
 // the legacy max_tokens field that such servers understand.
 func NewOpenAICompatible(apiKey, model, baseURL string, maxTokens int) *OpenAIProvider {

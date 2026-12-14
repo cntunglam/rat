@@ -104,8 +104,8 @@ func (e *Engine) SetAudit(s audit.Sink) { e.audit = s }
 
 // SeedRequests presets the consumed-request counter so the engagement-wide
 // budget carries across phases: a later phase's engine starts where the prior
-// phase left off instead of getting a fresh per-process allowance. It is set
-// once at engine construction, before any request is sent.
+// phase left off. It is set once at engine construction, before any request is
+// sent.
 func (e *Engine) SeedRequests(n int) {
 	if n < 0 {
 		n = 0
@@ -184,9 +184,8 @@ func (e *Engine) logHTTP(ctx context.Context, method, rawURL, token, outcome str
 
 func (e *Engine) do(ctx context.Context, acct *config.Account, req Request) (ev finding.Evidence, err error) {
 	// A cancelled context must not consume budget: reserve() and the request come
-	// below, so a cancelled run would otherwise burn a request per call (and that
-	// spend persists across phases). Bail before any side effect, so no budget is
-	// reserved and no http event is logged.
+	// below, and a reserved request's spend persists across phases. Bail before
+	// any side effect, so no budget is reserved and no http event is logged.
 	if cerr := ctx.Err(); cerr != nil {
 		return finding.Evidence{}, cerr
 	}
@@ -260,7 +259,7 @@ const finalURLNotePrefix = "final URL after redirects: "
 // FinalURL returns the post-redirect URL the engine recorded in ev.Note, or ""
 // when the request was not redirected. A caller that must grade a transport-level
 // property (HSTS, cookie Secure) on the scheme the browser actually ended on reads
-// it here instead of re-parsing the note format.
+// it here.
 func FinalURL(ev finding.Evidence) string {
 	if i := strings.Index(ev.Note, finalURLNotePrefix); i >= 0 {
 		return strings.TrimSpace(ev.Note[i+len(finalURLNotePrefix):])

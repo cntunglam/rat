@@ -32,8 +32,8 @@ type DOMXSSObservation struct {
 // non-destructive payload into one parameter of a target URL and reports whether
 // the marker executed in a DOM sink. Implementations MUST take NO destructive or
 // off-target action: the payload only sets a unique marker, it never navigates
-// off-target, exfiltrates, or mutates state. The browser is already scope-gated
-// (Task 2); an implementation still confirms the target host is in scope before
+// off-target, exfiltrates, or mutates state. The browser is already scope-gated;
+// an implementation still confirms the target host is in scope before
 // injecting (defense in depth).
 type DOMXSSProber interface {
 	ProbeDOMXSS(ctx context.Context, injectedURL, param, marker string) (DOMXSSObservation, error)
@@ -146,7 +146,7 @@ func injectParam(target, param, payload string) (string, error) {
 			fq, _ := url.ParseQuery(rawFragQuery)
 			fq.Set(param, payload)
 			// Assemble the fragment ourselves so url.String() does not re-escape (and
-			// so double-encode) it, and emit %20 rather than + for spaces so a
+			// so double-encode) it, and emit %20 for spaces so a
 			// fragment parser that does not treat + as a space still decodes the
 			// payload intact.
 			enc := strings.ReplaceAll(fq.Encode(), "+", "%20")

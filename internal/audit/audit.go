@@ -77,7 +77,7 @@ type Log struct {
 // via net/url so a workspace path containing '?', '#' or '%' is not misparsed
 // (both Go's first-'?'-wins DSN split and SQLite's own URI path parser), and a
 // busy_timeout pragma is set so a concurrent reader (e.g. `aipentest log`)
-// during an active run retries briefly instead of failing with SQLITE_BUSY.
+// during an active run retries briefly on a locked database.
 // When readOnly is set the database is opened mode=ro.
 //
 // OmitHost keeps a relative path (e.g. "aipentest-workspace/audit.db") from

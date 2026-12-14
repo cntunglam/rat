@@ -20,7 +20,7 @@ type HTTPDoer interface {
 // CTSubdomains queries the crt.sh certificate-transparency log for certificates
 // issued under domain and returns the distinct hostnames at or below domain,
 // sorted. This talks to a THIRD-PARTY service (crt.sh), not the target, so it
-// takes an injectable doer rather than the target-scoped httpengine.
+// takes an injectable doer.
 //
 // It is best-effort: any transport, status, or parse problem returns a non-nil
 // error so the caller can skip CT. It never panics.

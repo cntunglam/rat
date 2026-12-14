@@ -76,8 +76,7 @@ func (HumanVerifier) ReviewResults(_ context.Context, w *workspace.Workspace) (D
 }
 
 // FakeVerifier pops scripted decisions in order, for tests. When a list is
-// exhausted it pauses, so a test that under-scripts fails closed rather than
-// looping.
+// exhausted it pauses, so a test that under-scripts fails closed.
 type FakeVerifier struct {
 	Plan    []Decision
 	Results []Decision
@@ -215,9 +214,9 @@ func (m ModelVerifier) ReviewPlan(ctx context.Context, w *workspace.Workspace) (
 			// Switch-gated class (e.g. jwt-forgery): GET-safe yet governed by the
 			// allow_destructive master switch, so the model may never auto-approve it
 			// — not even under ApproveAll. It stays proposed (needs-explicit-approval),
-			// so only an operator's explicit `approve --item` can arm it. This mirrors
-			// AutoApprovable excluding it from the CLI `--all-safe` sweep, making
-			// plan.IsSwitchGated the single source of truth across both paths.
+			// so only an operator's explicit `approve --item` can arm it.
+			// plan.IsSwitchGated is the single source of truth here and in the CLI
+			// `--all-safe` sweep (AutoApprovable), so both paths treat it the same.
 		default:
 			it.Status = plan.StatusApproved
 			changed = true
@@ -290,7 +289,7 @@ func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace
 		return Decision{Action: "loop", To: d.To, Notes: d.Notes}, nil
 	default:
 		// An unknown action, a pause, or a loop to an invalid target is not a
-		// recognised decision: fail closed rather than silently advancing.
+		// recognised decision: fail closed and do not advance.
 		return Decision{}, fmt.Errorf("%w: unrecognised action %q (to=%q)", ErrUnparseableResults, d.Action, d.To)
 	}
 }

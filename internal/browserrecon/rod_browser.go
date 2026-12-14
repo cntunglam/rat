@@ -325,7 +325,7 @@ func (r *rodBrowser) ProbeDOMXSS(ctx context.Context, injectedURL, param, marker
 	}
 
 	// An <img onerror> sink fires asynchronously after the (failed) image load,
-	// so poll the marker briefly rather than reading it once. The marker VALUE is
+	// so poll the marker briefly. The marker VALUE is
 	// unique per probe, so a true read is proof THIS payload executed.
 	executed := false
 	for i := 0; i < 20; i++ {

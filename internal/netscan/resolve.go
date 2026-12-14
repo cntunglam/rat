@@ -13,8 +13,8 @@ import (
 // for a CIDR-scoped engagement, outside the in-scope ranges.
 //
 // It is best-effort: a host whose lookup errors is skipped. If ctx is
-// cancelled, the IPs collected so far are returned (no error, since callers in
-// Task 4 consume the slice directly). Sorting is lexical over the IP strings
+// cancelled, the IPs collected so far are returned (no error, since callers
+// consume the slice directly). Sorting is lexical over the IP strings
 // (slices.Sort), so e.g. "10.0.0.10" sorts before "10.0.0.5".
 func ResolveInScopeIPs(ctx context.Context, r Resolver, pol *policy.Engine, hosts []string) []string {
 	seen := map[string]struct{}{}

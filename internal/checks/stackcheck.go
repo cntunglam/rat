@@ -158,8 +158,8 @@ func responseIsHTML(r finding.CapturedResponse) bool {
 }
 
 // soft404 probes a random nonexistent path under root and reports whether the
-// host answered it 200 (a catch-all / soft-404 host). It mirrors recon's
-// soft-404 canary. The returned error is the engine/transport error, if any.
+// host answered it 200 (a catch-all / soft-404 host). The returned error is the
+// engine/transport error, if any.
 func soft404(ctx context.Context, eng *httpengine.Engine, root string) (bool, error) {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])

@@ -12,7 +12,7 @@ import (
 // endpoint's real method (the login/auth/search POST case). The GET path is
 // non-destructive and runs unconditionally; the BODY path is a non-GET request
 // and therefore DESTRUCTIVE-CAPABLE — callers must only reach it when the
-// engagement's allow_destructive kill-switch is on (Task 2's master gate) AND an
+// engagement's allow_destructive kill-switch is on AND an
 // approved mutating plan item covers it. Benign canaries only, identical to the
 // GET checks; the detector that reads the response is unchanged between the two
 // locations.

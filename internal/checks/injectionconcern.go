@@ -27,7 +27,7 @@ const (
 )
 
 // DefaultConcernFloor is the confidence floor the surfacer applies when its
-// caller passes a non-positive floor (it mirrors config.DefaultInjectionConcernFloor).
+// caller passes a non-positive floor. It matches config.DefaultInjectionConcernFloor.
 const DefaultConcernFloor = 0.5
 
 // Bounds that keep the single provider call and its output bounded regardless of

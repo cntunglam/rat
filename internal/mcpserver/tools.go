@@ -16,7 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Tool input shapes. Each mirrors the args the matching case in
+// Tool input shapes. Each corresponds to the args the matching case in
 // agent.dispatchTool reads. Only the non-destructive fields are exposed.
 
 type noArgs struct{}
@@ -63,9 +63,9 @@ func approvalKey(name string, g agent.GateRequest) string {
 	return "approve-" + hex.EncodeToString(sum[:8])
 }
 
-// approver is the per-call elicit for a destructive tool. The SDK (protocol
-// 2026-07-28) forbids a server-initiated elicitation while serving a call, so
-// approval uses multi round-trip: an unanswered gate refuses (no side effects:
+// approver is the per-call elicit for a destructive tool. The MCP protocol
+// forbids a server-initiated elicitation while serving a call, so approval
+// uses multi round-trip: an unanswered gate refuses (no side effects:
 // gates sit before any probe), records an ElicitParams, and the handler returns
 // it as InputRequests; the client answers and retries with InputResponses, which
 // elicit then reads. For clients on older protocol versions the SDK's server
