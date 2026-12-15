@@ -761,6 +761,9 @@ func TestDiscover_BrowserPassMergesRuntimeEndpoints(t *testing.T) {
 	// Ruling D: the browser's only safety is the scope engine + the shared budget.
 	assert.NotNil(t, gotOpts.Pol, "browser Options must carry the policy engine")
 	assert.NotNil(t, gotOpts.Budget, "browser Options must carry the shared request budget")
+	// The discover browser carries the operator SecretSource so a passwordless
+	// login can obtain its magic link / OTP during the discover pass.
+	assert.NotNil(t, gotOpts.SecretSource, "discover browser Options must carry the operator SecretSource")
 
 	// The runtime XHR endpoint is merged into the persisted discover surface.
 	surface, err := w.LoadSurface()
@@ -1478,8 +1481,10 @@ func TestExecuteBrowserRequiresDestructive(t *testing.T) {
 	defer func() { chromeAvailable = origCA }()
 	origNB := newBrowser
 	built := 0
-	newBrowser = func(browserrecon.Options) (browserrecon.Browser, error) {
+	var gotOpts browserrecon.Options
+	newBrowser = func(opts browserrecon.Options) (browserrecon.Browser, error) {
 		built++
+		gotOpts = opts
 		return browserrecon.NewFakeBrowser(map[string]browserrecon.FakePage{}), nil
 	}
 	defer func() { newBrowser = origNB }()
@@ -1506,6 +1511,8 @@ func TestExecuteBrowserRequiresDestructive(t *testing.T) {
 	b = buildExecuteBrowser(context.Background(), w, cfg, nil, nil)
 	assert.NotNil(t, b)
 	assert.Equal(t, 1, built)
+	assert.NotNil(t, gotOpts.SecretSource,
+		"the execute browser must carry an operator SecretSource for passwordless login flows")
 }
 
 // The execute wiring must re-authenticate the SHARED execute browser after

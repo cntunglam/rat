@@ -469,6 +469,25 @@ func (f *formCollector) items() []plan.Item {
 	return append([]plan.Item(nil), f.got...)
 }
 
+// operatorSecretWait bounds how long the browser pass waits for an operator to
+// paste an out-of-band login secret; a magic link or OTP code expires, so the
+// wait is finite.
+const operatorSecretWait = 5 * time.Minute
+
+// sharedOperatorSecrets memoizes one operator SecretSource per process so the
+// discover and execute browser passes share a single reader over os.Stdin (two
+// readers would race on it). The phases run sequentially, so a plain memo is
+// enough. operatorSecrets is a package var so a test can substitute a scripted
+// source, mirroring the newBrowser seam.
+var sharedOperatorSecrets browserrecon.SecretSource
+
+var operatorSecrets = func() browserrecon.SecretSource {
+	if sharedOperatorSecrets == nil {
+		sharedOperatorSecrets = browserrecon.NewOperatorSecretSource(os.Stdin, stderr, operatorSecretWait)
+	}
+	return sharedOperatorSecrets
+}
+
 // buildExecuteBrowser builds the scope-gated recon browser the execute-phase
 // run_dom_xss tool drives, or returns nil when browser-recon is off or no Chrome
 // is available (execute then proceeds exactly as today, with run_dom_xss simply
@@ -488,7 +507,12 @@ func buildExecuteBrowser(ctx context.Context, w *workspace.Workspace, cfg *confi
 		fmt.Fprintln(stderr, "NOTE: browser_recon is enabled but no local Chrome/Chromium was found; the DOM-XSS execute check, the session-lifecycle checks (test_session) and the rate-limit checks (test_rate_limit / test_reset_rate_limit / test_registration_rate_limit) are unavailable this run.")
 		return nil
 	}
-	b, err := newBrowser(browserrecon.Options{Pol: pol, Budget: eng, ChromePath: cfg.ChromePath})
+	b, err := newBrowser(browserrecon.Options{
+		Pol:          pol,
+		Budget:       eng,
+		ChromePath:   cfg.ChromePath,
+		SecretSource: operatorSecrets(),
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "WARNING: browser-recon unavailable: %s; the DOM-XSS execute check, the session-lifecycle checks (test_session) and the rate-limit checks (test_rate_limit / test_reset_rate_limit / test_registration_rate_limit) are skipped this run.\n", llm.Redact(err.Error()))
 		return nil
@@ -564,7 +588,7 @@ func firstInScopeHost(targets []string, pol *policy.Engine) string {
 // known WebSocket/preconnect scope residual (carried ruling from Task 2) is
 // printed PROMINENTLY whenever the pass actually runs.
 func runBrowserPass(ctx context.Context, w *workspace.Workspace, cfg *config.Engagement, pol *policy.Engine, eng *httpengine.Engine) (surface recon.Surface, forms []plan.Item, sess browserrecon.Session, captured bool, rawForms []browserrecon.Form) {
-	b, err := newBrowser(browserrecon.Options{Pol: pol, Budget: eng, ChromePath: cfg.ChromePath})
+	b, err := newBrowser(browserrecon.Options{Pol: pol, Budget: eng, ChromePath: cfg.ChromePath, SecretSource: operatorSecrets()})
 	if err != nil {
 		fmt.Fprintf(stderr, "WARNING: browser-recon unavailable: %s; continuing with static discovery only.\n", llm.Redact(err.Error()))
 		auditWarn(ctx, "browser-recon unavailable; continuing with static discovery only")
