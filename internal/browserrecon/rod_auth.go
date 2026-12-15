@@ -143,6 +143,46 @@ func (p *livePage) Links() []string                { return nil }
 func (p *livePage) Scripts() []ScriptBody          { return nil }
 func (p *livePage) Session() Session               { s, _, _ := p.capture(); return s }
 
+// SettledSession reads the session, retrying briefly while the read is
+// unreliable (capture reports !ok on a mid-navigation Eval failure, which still
+// returns cookies but EMPTY LocalStorage/BearerToken): it returns the first
+// reliable capture with ok=true, else the last read with ok=false. The
+// passwordless flows read their pre/post baselines through it so a transiently-
+// unreadable storage cannot make a real login look like no session change (and a
+// baseline that never settles fails closed). ctx bounds the wait (it returns
+// early on cancellation). The one-shot Session() is left unchanged.
+func (p *livePage) SettledSession(ctx context.Context) (Session, bool) {
+	return settleCapture(ctx, func() (Session, bool) {
+		s, _, ok := p.capture()
+		return s, ok
+	})
+}
+
+// settleCapture retries capture up to 5×200ms while a read is unreliable
+// (ok==false): it returns the first reliable read, else the last read with
+// ok=false. ctx bounds the wait (it returns early on cancellation). It is the
+// pure retry seam behind livePage.SettledSession, split out so the loop is
+// unit-testable without a live browser.
+func settleCapture(ctx context.Context, capture func() (Session, bool)) (Session, bool) {
+	var sess Session
+	for i := 0; i < 5; i++ {
+		s, ok := capture()
+		sess = s
+		if ok {
+			return sess, true
+		}
+		if i == 4 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return sess, false
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return sess, false
+}
+
 func (p *livePage) FormFields() []FormField {
 	res, err := p.page.Eval(formFieldsJS)
 	if err != nil {
@@ -418,6 +458,10 @@ func (r *rodBrowser) SetSession(s Session) error {
 	r.mu.Unlock()
 	return nil
 }
+
+// SecretSource makes rodBrowser a SecretSourced, exposing the source
+// passwordless login flows use to obtain an emailed link or OTP code.
+func (r *rodBrowser) SecretSource() SecretSource { return r.secretSource }
 
 // CaptureFormFlow fills the given (already selector-resolved) fields, submits the
 // form programmatically with the login-capture buffer armed, and returns the

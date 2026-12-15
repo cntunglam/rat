@@ -150,10 +150,24 @@ type Scope struct {
 	OutOfScope []string `yaml:"out_of_scope"`
 }
 
+// Login method values accepted in LoginSpec.Method. An empty Method is treated
+// as LoginMethodPassword.
+const (
+	LoginMethodPassword  = "password"
+	LoginMethodMagicLink = "magic_link"
+	LoginMethodOTP       = "otp"
+)
+
 // LoginSpec describes a browser login form. The selector fields are optional;
 // when empty the form fields are located heuristically. Username and Password
 // may reference environment variables as ${VAR} (expanded at login time; an
 // unset variable is an error) so plaintext passwords need not live in YAML.
+//
+// Method selects the login flow: password (the default), magic_link or otp. The
+// passwordless flows add a request step (EmailField, RequestSubmitField) and a
+// verification step: magic_link substitutes a bare pasted token into the {code}
+// placeholder of VerifyURLPattern (unused when the operator pastes a full URL),
+// while otp types the code into CodeField and submits via CodeSubmitField.
 type LoginSpec struct {
 	URL         string `yaml:"url"`
 	Username    string `yaml:"username"`
@@ -165,12 +179,30 @@ type LoginSpec struct {
 	// explicit logout path or URL (resolved relative to the authenticated page),
 	// used by browserrecon.Logout to exercise session invalidation.
 	Logout string `yaml:"logout,omitempty"`
+
+	// Method is the login flow: "password" (default when empty), "magic_link" or
+	// "otp".
+	Method string `yaml:"method,omitempty"`
+	// EmailField is the selector for the email input of the magic-link / otp
+	// request step (empty => located heuristically).
+	EmailField string `yaml:"email_field,omitempty"`
+	// RequestSubmitField is the selector for the submit button of the request step.
+	RequestSubmitField string `yaml:"request_submit_field,omitempty"`
+	// VerifyURLPattern is the magic-link verification URL whose {code} placeholder
+	// receives a bare pasted token; unused when the operator pastes a full URL.
+	VerifyURLPattern string `yaml:"verify_url_pattern,omitempty"`
+	// CodeField is the selector for the OTP code input.
+	CodeField string `yaml:"code_field,omitempty"`
+	// CodeSubmitField is the selector for the OTP submit button.
+	CodeSubmitField string `yaml:"code_submit_field,omitempty"`
 }
 
 // String and GoString mask the credentials so an accidental %v/%+v/%#v of an
-// Engagement (or a LoginSpec) never prints the username or password.
+// Engagement (or a LoginSpec) never prints the username or password. The method,
+// selectors and verify_url_pattern carry no secrets and are printed verbatim.
 func (l LoginSpec) String() string {
-	return fmt.Sprintf("LoginSpec{URL:%q Username:[REDACTED] Password:[REDACTED] UserField:%q PassField:%q SubmitField:%q}", l.URL, l.UserField, l.PassField, l.SubmitField)
+	return fmt.Sprintf("LoginSpec{URL:%q Username:[REDACTED] Password:[REDACTED] UserField:%q PassField:%q SubmitField:%q Method:%q EmailField:%q RequestSubmitField:%q VerifyURLPattern:%q CodeField:%q CodeSubmitField:%q}",
+		l.URL, l.UserField, l.PassField, l.SubmitField, l.Method, l.EmailField, l.RequestSubmitField, l.VerifyURLPattern, l.CodeField, l.CodeSubmitField)
 }
 
 // GoString implements fmt.GoStringer; see String.
@@ -348,7 +380,34 @@ func (e *Engagement) validate() error {
 	if e.Verifier == VerifierModelName && strings.TrimSpace(e.VerifierModel.Name) == "" {
 		return errors.New("verifier_model.name is required when verifier is \"model\"")
 	}
+	if err := validateBrowserLogin(e.BrowserLogin); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateBrowserLogin checks the structural completeness of the browser login
+// flow. An empty method defaults to password and needs nothing new; otp requires
+// code_field. magic_link needs no field: an empty verify_url_pattern means the
+// operator pastes the full magic link at login time (the pattern only rebuilds a
+// URL from a bare pasted token). ${ENV} references are not expanded here (that
+// happens at login time); this only checks that required fields are non-empty.
+func validateBrowserLogin(l LoginSpec) error {
+	switch strings.TrimSpace(l.Method) {
+	case "", LoginMethodPassword:
+		return nil
+	case LoginMethodMagicLink:
+		// No required field: an empty verify_url_pattern means the operator pastes
+		// the full magic link at login time.
+		return nil
+	case LoginMethodOTP:
+		if strings.TrimSpace(l.CodeField) == "" {
+			return fmt.Errorf("browser_login.code_field is required when browser_login.method is %q", LoginMethodOTP)
+		}
+		return nil
+	default:
+		return fmt.Errorf("browser_login.method %q is invalid: must be one of %q, %q, %q (or empty for password)", l.Method, LoginMethodPassword, LoginMethodMagicLink, LoginMethodOTP)
+	}
 }
 
 // looksLikeIPEntry reports whether a scope entry is intended to be an IP or CIDR

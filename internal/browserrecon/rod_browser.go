@@ -42,6 +42,9 @@ type Options struct {
 	// Budget is the per-engagement request budget every allowed request is
 	// charged against. It is required: a nil budget fails closed.
 	Budget BudgetCounter
+	// SecretSource is the source passwordless login flows use to obtain an
+	// emailed link or OTP code. Optional.
+	SecretSource SecretSource
 }
 
 // ChromeAvailable reports whether a local Chrome/Chromium binary exists.
@@ -71,6 +74,10 @@ type rodBrowser struct {
 
 	pol    *policy.Engine
 	budget BudgetCounter
+
+	// secretSource, when set, is the source passwordless login flows use to
+	// obtain an emailed link or OTP code.
+	secretSource SecretSource
 
 	// renderMu serializes Render calls so the single browser-level interceptor
 	// attributes allowed requests to exactly one active collector.
@@ -143,7 +150,7 @@ func NewRodBrowser(opts Options) (Browser, error) {
 		l.Cleanup()
 		return nil, fmt.Errorf("browserrecon: connect: %w", err)
 	}
-	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget}
+	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget, secretSource: opts.SecretSource}
 	// Fail closed: if the interceptor cannot be installed, nothing renders
 	// ungated.
 	if err := r.installHijack(); err != nil {

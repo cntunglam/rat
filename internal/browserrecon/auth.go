@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -157,6 +158,25 @@ func loginFlow(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitRes
 	if spec.Password, err = ExpandEnv(spec.Password); err != nil {
 		return SubmitResult{}, nil, fmt.Errorf("browserrecon: login password: %w", err)
 	}
+	switch strings.TrimSpace(spec.Method) {
+	case "", config.LoginMethodPassword:
+		return passwordLogin(ctx, b, spec)
+	case config.LoginMethodMagicLink:
+		return magicLinkLogin(ctx, b, spec)
+	case config.LoginMethodOTP:
+		return otpLogin(ctx, b, spec)
+	default:
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: unknown login method %q", spec.Method)
+	}
+}
+
+// passwordLogin drives a classic username/password form: render the login page,
+// assert it is drivable, locate the fields (explicit selectors win, else the
+// name/type/placeholder heuristic), submit, and best-effort capture the
+// credential request. spec.Username/Password are already env-expanded by
+// loginFlow; the empty-session result is reported as a failure, never success.
+func passwordLogin(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, *LoginRequest, error) {
+	var err error
 	var page Page
 	if lr, ok := b.(LiveRenderer); ok {
 		lp, err := lr.RenderLive(ctx, spec.URL)
@@ -214,6 +234,238 @@ func loginFlow(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitRes
 		return SubmitResult{}, nil, errors.New("browserrecon: login produced no session (cookies, storage or token); treating as failed")
 	}
 	return res, login, nil
+}
+
+// magicLinkLogin drives a passwordless email magic-link flow: submit the email
+// request form to trigger the mail (best-effort capture), obtain the operator-
+// pasted link or token from the secret source, resolve it to a verify URL,
+// scope-check that URL before any navigation (the link arrives by email and is
+// attacker-influenceable), then navigate it. Success is gated on a real session
+// change between the request-step baseline and the post-verification session, so
+// a failed verify that merely inherits the request step's anonymous cookie is
+// reported as failure and the pre-auth baseline is carried for the fixation check.
+// spec.Username (the email) is already env-expanded by loginFlow. The pasted
+// token and resolved verify URL are secrets: they are never logged and never
+// appear verbatim in a returned error (a verify URL is shown only as its
+// scheme://host origin, since the token may sit in the path, query or fragment).
+func magicLinkLogin(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, *LoginRequest, error) {
+	src := secretSourceFrom(b)
+	if src == nil {
+		return SubmitResult{}, nil, errors.New("browserrecon: magic_link login needs an operator secret source and none is configured")
+	}
+	// Request step: submit the email form to trigger the magic-link email.
+	// Best-effort capture: a nil request is not an error; a real driving error
+	// (off-scope URL, page not drivable) is propagated. The returned session is
+	// the pre-verification baseline for the session-change gate below.
+	req, pre, baselineOK, err := captureFormRequestWithSession(ctx, b, FormFlowSpec{
+		URL:            spec.URL,
+		Fields:         []FormFlowField{{Selector: spec.EmailField, Value: spec.Username}},
+		SubmitSelector: spec.RequestSubmitField,
+		MarkerValue:    spec.Username,
+	})
+	if err != nil {
+		return SubmitResult{}, nil, err
+	}
+	// Fail CLOSED on an unreadable baseline: an empty one could make the post-
+	// verification session look like a login even on a failed verify.
+	if !baselineOK {
+		return SubmitResult{}, nil, errors.New("browserrecon: magic_link login could not read a reliable pre-authentication baseline")
+	}
+	pasted, err := src.Fetch(ctx, spec.Username, "magic link URL or token")
+	if err != nil {
+		return SubmitResult{}, nil, err
+	}
+	verifyURL, err := resolveMagicLink(pasted, spec.VerifyURLPattern)
+	if err != nil {
+		return SubmitResult{}, nil, err
+	}
+	// SAFETY (pre-navigation scope check): refuse an off-scope verify URL before
+	// ANY navigation. The URL may carry a secret token in its query, so the error
+	// carries only the redacted form, never the raw value.
+	if sg, ok := b.(ScopeGuard); ok && !sg.InScope(verifyURL) {
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: magic-link verify url out of scope: %s", magicURLForError(verifyURL))
+	}
+	page, err := b.Render(ctx, verifyURL)
+	if err != nil {
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: navigate magic link %s: %s", magicURLForError(verifyURL), redactMagicErr(err, verifyURL, pasted))
+	}
+	post := page.Session()
+	if !sessionChanged(pre, post) {
+		return SubmitResult{}, nil, errors.New("browserrecon: magic-link verification produced no new or changed session credential; treating as failed")
+	}
+	return SubmitResult{Session: post, PreAuth: pre}, req, nil
+}
+
+// resolveMagicLink turns the operator-pasted value into a verify URL. A value
+// whose scheme is http:// or https:// (matched case-insensitively) is used
+// as-is; otherwise it is a bare token substituted into pattern's literal {code}
+// placeholder (pattern must be configured and contain {code}). The token is
+// substituted verbatim, as magic-link tokens are URL-safe by construction, so no
+// URL-encoding is applied. An empty (or whitespace-only) value is refused.
+func resolveMagicLink(pasted, pattern string) (string, error) {
+	v := strings.TrimSpace(pasted)
+	if v == "" {
+		return "", errors.New("browserrecon: no magic link or token was provided")
+	}
+	if lower := strings.ToLower(v); strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return v, nil
+	}
+	if pattern == "" {
+		return "", errors.New("browserrecon: a bare token was pasted but no verify_url_pattern is configured; paste the full magic link instead")
+	}
+	if !strings.Contains(pattern, "{code}") {
+		return "", errors.New("browserrecon: verify_url_pattern must contain the {code} placeholder to substitute a bare token")
+	}
+	return strings.ReplaceAll(pattern, "{code}", v), nil
+}
+
+// magicURLForError reduces a magic-link verify URL to scheme://host for an error
+// message. A token may sit in the path, query or fragment, so only the origin is
+// ever shown; a URL that will not parse yields a fixed placeholder.
+func magicURLForError(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[the magic-link URL]"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// redactMagicErr scrubs a navigation error before it is returned: the verify URL
+// and the trimmed pasted value are secrets, so both are replaced with their
+// redacted forms wherever the underlying error echoes them.
+func redactMagicErr(err error, verifyURL, pasted string) string {
+	msg := strings.ReplaceAll(err.Error(), verifyURL, magicURLForError(verifyURL))
+	if token := strings.TrimSpace(pasted); token != "" {
+		msg = strings.ReplaceAll(msg, token, maskedValue)
+	}
+	return msg
+}
+
+// settledSessioner is an optional Page extension whose SettledSession retries a
+// transiently-unreadable session read (mid-navigation) before returning, so a
+// real login is not mis-reported as "no session change". The returned bool is
+// false when the read never settled (storage/bearer may be missing), letting a
+// baseline read fail closed. The live rod page implements it; a page that does
+// not is read once and treated as reliable.
+type settledSessioner interface {
+	SettledSession(ctx context.Context) (Session, bool)
+}
+
+// settledSession reads p's session through SettledSession when p supports it,
+// else a single Session() read treated as reliable (ok=true), matching the plain
+// rod/fake page behaviour.
+func settledSession(ctx context.Context, p Page) (Session, bool) {
+	if ss, ok := p.(settledSessioner); ok {
+		return ss.SettledSession(ctx)
+	}
+	return p.Session(), true
+}
+
+// otpLogin drives a one-time-code passwordless flow on ONE live page held open
+// across both submits and the operator paste: request the code (the email/
+// identifier, plus the password when one is configured), obtain the operator-
+// pasted code from the secret source, then type it into the code field on the
+// SAME page and submit. The page is kept open (RenderLive + deferred Close) for
+// the whole flow so the request-step session, the code submit, and the post-
+// verification session all belong to one browser context. Success is gated on a
+// real session change between the pre-auth baseline and the post-verification
+// session, so a code submit that mints no new credential is reported as failure
+// and the baseline is carried for the fixation check. spec.Username (and
+// Password, when set) are already env-expanded by loginFlow. The pasted code is
+// a secret: it is never logged and never appears verbatim in a returned error.
+func otpLogin(ctx context.Context, b Browser, spec config.LoginSpec) (SubmitResult, *LoginRequest, error) {
+	src := secretSourceFrom(b)
+	if src == nil {
+		return SubmitResult{}, nil, errors.New("browserrecon: otp login needs an operator secret source and none is configured")
+	}
+	lr, ok := b.(LiveRenderer)
+	if !ok {
+		return SubmitResult{}, nil, errors.New("browserrecon: otp login requires a live browser")
+	}
+	lp, err := lr.RenderLive(ctx, spec.URL)
+	if err != nil {
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: load login page: %w", err)
+	}
+	defer lp.Close()
+	cap, ok := lp.(formFlowCapturer)
+	if !ok {
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: otp login page is not drivable: %w", ErrUnsupported)
+	}
+
+	// Step 1 (request the code): fill the email/identifier, and the password when
+	// one is configured, then submit to trigger the out-of-band code.
+	fields := lp.FormFields()
+	emailSel := spec.EmailField
+	if emailSel == "" {
+		ef := findEmailField(fields)
+		if ef == nil {
+			return SubmitResult{}, nil, errors.New("browserrecon: no email field found on otp login page (set browser_login.email_field)")
+		}
+		emailSel = ef.Selector
+	}
+	step1 := []FormFlowField{{Selector: emailSel, Value: spec.Username}}
+	if spec.Password != "" {
+		passSel := spec.PassField
+		if passSel == "" {
+			pf := findPasswordField(fields)
+			if pf == nil {
+				return SubmitResult{}, nil, errors.New("browserrecon: a password was configured but no password field was found on the otp login page (set browser_login.pass_field)")
+			}
+			passSel = pf.Selector
+		}
+		step1 = append(step1, FormFlowField{Selector: passSel, Value: spec.Password})
+	}
+	// Capture the request-step submit (the identifier POST that triggers the
+	// code) so the login/OTP-request rate-limit and login-SQLi checks can replay
+	// it, mirroring the magic-link request step. Best-effort: nil when the page
+	// cannot capture.
+	requested, err := cap.CaptureFormFlow(ctx, step1, spec.RequestSubmitField)
+	if err != nil {
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: submit otp request: %w", err)
+	}
+	req := selectLoginRequest(requested, spec.Username)
+
+	// Baseline AFTER the request step: any cookie the request step set (CSRF,
+	// otp_pending, an anonymous session) is part of the pre-code baseline, so only
+	// a credential the CODE submit mints counts as success. Carried as PreAuth for
+	// the fixation check. The baseline fails CLOSED: an unreadable one could be
+	// missing storage/bearer and make a wrong code look like a login.
+	pre, ok := settledSession(ctx, lp)
+	if !ok {
+		return SubmitResult{}, nil, errors.New("browserrecon: otp login could not read a reliable pre-authentication baseline")
+	}
+
+	// Operator pastes the code delivered out of band. Fetch never leaks the value.
+	code, err := src.Fetch(ctx, spec.Username, "OTP code")
+	if err != nil {
+		return SubmitResult{}, nil, err
+	}
+
+	// Step 2 (submit the code): same live page. A wrapped error is scrubbed of the
+	// code, which must never reach a returned error even if the underlying error
+	// echoed the filled value.
+	if _, err := cap.CaptureFormFlow(ctx, []FormFlowField{{Selector: spec.CodeField, Value: code}}, spec.CodeSubmitField); err != nil {
+		return SubmitResult{}, nil, fmt.Errorf("browserrecon: submit otp code: %s", redactOTPErr(err, code))
+	}
+	// Post: an unreadable read returns empty, so sessionChanged is false and the
+	// gate already fails closed; no explicit error is needed here.
+	post, _ := settledSession(ctx, lp)
+	if !sessionChanged(pre, post) {
+		return SubmitResult{}, nil, errors.New("browserrecon: otp verification produced no new or changed session credential; treating as failed")
+	}
+	return SubmitResult{Session: post, PreAuth: pre}, req, nil
+}
+
+// redactOTPErr scrubs a step-2 error before it is returned: the pasted OTP code
+// is a secret, so it is replaced with its masked form wherever the underlying
+// error echoes it. An empty code is left untouched (a wholesale replace of the
+// empty string would corrupt the message).
+func redactOTPErr(err error, code string) string {
+	msg := err.Error()
+	if code != "" {
+		msg = strings.ReplaceAll(msg, code, maskedValue)
+	}
+	return msg
 }
 
 var envRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

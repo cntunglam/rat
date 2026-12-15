@@ -129,6 +129,37 @@ default**. Enabling them requires, together: `policy.read_only: false`,
 `allow_model_approved_mutations: true`, and `is_production: false`. rat refuses
 to run destructive checks against a target marked `is_production` — by design.
 
+## Browser-recon & authenticated login
+
+`browser_recon: true` opts into a headless-browser crawl during `discover`, with
+an optional authenticated login. It is **CLI-only** — the MCP server has no
+browser, so `browser_recon` and `browser_login` do nothing there. The crawl
+gates off-scope requests at the CDP interceptor, but WebSocket handshakes and
+`<link rel=preconnect>` open a connection before the interceptor can pause it —
+an accepted off-scope residual that can't be gated.
+
+`browser_login.method` selects the login flow:
+
+- `password` (default when empty) — the username/password form flow
+  (`user_field` / `pass_field` / `submit_field`).
+- `magic_link` — rat fills the email and submits to trigger the email, then the
+  operator pastes either the full magic link or just the token.
+  - `email_field` — email input selector (optional; located heuristically if omitted).
+  - `request_submit_field` — submit button of the request step (optional).
+  - `verify_url_pattern` — optional; a bare pasted token is substituted into its
+    `{code}` placeholder. Omit it to paste the full link. The resolved URL
+    arrives by email, so it's scope-checked (as untrusted) before navigation.
+- `otp` — rat fills the email (and `password`, if set) and submits, then the
+  operator pastes the code, which rat types into `code_field` and submits.
+  - `code_field` — one-time-code input selector (**required** for `otp`).
+  - `code_submit_field` — submit button (optional).
+
+`magic_link` and `otp` make `rat execute` (and the discover browser pass)
+**interactive**: rat prints a prompt to stderr and waits for the operator to
+paste the link/code (5-minute default), so these can't run fully unattended. The
+pasted token/code is never logged, and a verify URL appears in any error only as
+its `scheme://host` origin — never the token.
+
 ## LLM provider configuration
 
 Set `provider.name` in the engagement config. Three values are supported:
