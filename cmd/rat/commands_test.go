@@ -180,6 +180,36 @@ func TestRunPipeline_ResultsGateGarbageFailsClosed(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "no report on a failed-closed results gate")
 }
 
+// `rat init` scaffolds a config with no output_dir (and even with one, an
+// empty cfg.OutputDir used to reach Render verbatim): a run that made it all
+// the way to verified must render its report into the workspace dir and exit
+// 0, not die on mkdir "" after the priced work already happened.
+func TestRunPipeline_EmptyOutputDirRendersIntoWorkspace(t *testing.T) {
+	pr := newPathRecorder(t)
+	cfg := testCfg(pr.srv.URL, "")
+	require.Empty(t, cfg.OutputDir)
+
+	wsDir := t.TempDir()
+	w, err := workspace.Create(wsDir, workspace.ConfigDigest(cfg))
+	require.NoError(t, err)
+	store := finding.NewStore()
+	store.Add(context.Background(), finding.Finding{Title: "verified thing", Class: "sqli", Severity: "high",
+		Endpoint: pr.srv.URL + "/x", Consequence: "c", Remediation: "r", Active: true, Verification: "verified"})
+	require.NoError(t, w.SaveResults(store))
+	w.State.Phase = workspace.PhaseVerified
+	require.NoError(t, w.Save())
+
+	// From PhaseVerified the pipeline short-circuits to finalReport: no model call.
+	require.NoError(t, runPipeline(context.Background(), w, cfg, llm.NewFake(), verifier.HumanVerifier{}, 3, &bytes.Buffer{}),
+		"the run must complete (exit 0) with output_dir unset")
+
+	assert.Equal(t, workspace.PhaseReported, w.State.Phase)
+	for _, f := range []string{"report.md", "findings.json"} {
+		_, serr := os.Stat(filepath.Join(wsDir, f))
+		assert.NoError(t, serr, f+" must exist in the workspace dir")
+	}
+}
+
 func TestBuildVerifier_AutoRequiresVerifierModel(t *testing.T) {
 	// --auto with no verifier_model must fail closed, not fall back to a cloud
 	// default provider.

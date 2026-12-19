@@ -566,6 +566,31 @@ func TestApprove_ValidItemPrintsDecisionAndHandlerExits0(t *testing.T) {
 	assert.Contains(t, out2, "2 approved, 0 rejected, 0 still proposed")
 }
 
+// output_dir is optional: unset, the report renders into the workspace dir
+// (the standalone report command's fallback) instead of failing with
+// mkdir "" after the whole priced run already succeeded.
+func TestRunReportInner_EmptyOutputDirFallsBackToWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	w, err := workspace.Create(dir, "d")
+	require.NoError(t, err)
+	store := finding.NewStore()
+	store.Add(context.Background(), finding.Finding{Title: "thing", Class: "sqli", Severity: "high", Endpoint: "/x",
+		Consequence: "c", Remediation: "r", Active: true, Verification: "verified"})
+	require.NoError(t, w.SaveResults(store))
+	w.State.Phase = workspace.PhaseVerified
+	require.NoError(t, w.Save())
+
+	require.NoError(t, runReportInner(w, "", nil))
+
+	for _, f := range []string{"report.md", "report.html", "findings.json"} {
+		_, serr := os.Stat(filepath.Join(dir, f))
+		assert.NoError(t, serr, f+" must render into the workspace dir when output_dir is unset")
+	}
+	w2, err := workspace.Open(dir)
+	require.NoError(t, err)
+	assert.Equal(t, workspace.PhaseReported, w2.State.Phase)
+}
+
 // phaseCompleteOutcome returns the Outcome recorded on the "<phase> complete"
 // event in the workspace's audit.db, or "" when it is absent.
 func phaseCompleteOutcome(t *testing.T, dir, phase string) string {

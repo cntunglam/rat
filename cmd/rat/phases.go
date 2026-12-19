@@ -265,6 +265,13 @@ func runReportInner(w *workspace.Workspace, outDir string, cfg *config.Engagemen
 		return fmt.Errorf("report: engagement is in phase %q; run `verify --advance` first (report needs %q or %q)",
 			w.State.Phase, workspace.PhaseVerified, workspace.PhaseStopped)
 	}
+	// output_dir is optional: when unset, the report renders into the workspace
+	// directory (the same fallback the standalone report command applies).
+	// Without it a full run dies at the final step on mkdir "" after all the
+	// risky, priced work already succeeded.
+	if strings.TrimSpace(outDir) == "" {
+		outDir = w.Dir
+	}
 	store, err := loadOrNewResults(w)
 	if err != nil {
 		return err
