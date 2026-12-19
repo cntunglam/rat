@@ -226,7 +226,71 @@ func (r *rodBrowser) newGatedPage(ctx context.Context) (*rod.Page, error) {
 	return page, nil
 }
 
+// renderIdleWindow is how long a rendered page's network must be quiet before
+// Render snapshots the DOM; renderIdleCap bounds the total wait so one chatty
+// page (polling, long-poll, streaming) cannot stall the crawl. The window
+// matches the 500ms WaitRequestIdle the login/submit paths already use.
+const (
+	renderIdleWindow = 500 * time.Millisecond
+	renderIdleCap    = 5 * time.Second
+)
+
+// settlingPage is the post-load capability Render needs from a page: bind a
+// bounded context, wait for the network to go idle, then evaluate the DOM
+// snapshot. rodSettlingPage adapts *rod.Page; the interface exists so the
+// ordering (settle BEFORE snapshot) and the context bounds are unit-testable
+// without a real browser.
+type settlingPage interface {
+	withContext(ctx context.Context) settlingPage
+	waitRequestIdle(d time.Duration)
+	evalSnapshot() (*proto.RuntimeRemoteObject, error)
+}
+
+// rodSettlingPage adapts a *rod.Page to settlingPage.
+type rodSettlingPage struct{ p *rod.Page }
+
+func (r rodSettlingPage) withContext(ctx context.Context) settlingPage {
+	return rodSettlingPage{r.p.Context(ctx)}
+}
+
+// waitRequestIdle blocks until the page's network has been quiet for d. rod
+// binds the wait to the page's context, so a ctx-bounded clone ends it early.
+func (r rodSettlingPage) waitRequestIdle(d time.Duration) {
+	r.p.WaitRequestIdle(d, nil, nil, nil)()
+}
+
+func (r rodSettlingPage) evalSnapshot() (*proto.RuntimeRemoteObject, error) {
+	return r.p.Eval(renderSnapshotJS)
+}
+
+// renderSnapshotJS extracts everything Harvest needs from a settled page: anchor
+// hrefs as resolved absolute URLs (fragments included, so hash routes survive),
+// script srcs/bodies, localStorage and the form inventory.
+const renderSnapshotJS = `() => ({
+		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
+		scripts: Array.from(document.scripts).map(s => ({url: s.src, body: s.src ? '' : s.textContent})),
+		ls: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])),
+		forms: (` + formsJS + `)()
+	})`
+
+// settleThenSnapshot waits for post-load network idle BEFORE extracting the DOM.
+// SPA bootstrap XHRs and async route rendering commonly fire after the load
+// event, so snapshotting straight after WaitLoad missed exactly the runtime API
+// endpoints Harvest exists to capture. The wait is bounded: it runs on a context
+// clone capped at renderIdleCap and derived from ctx, so it also ends when the
+// caller's ctx is cancelled. A still-chatty page is not an error — the snapshot
+// proceeds with whatever has rendered. The settlingPage seam keeps the ordering
+// and the context bounds unit-testable without a real browser.
+func settleThenSnapshot(ctx context.Context, p settlingPage) (*proto.RuntimeRemoteObject, error) {
+	idleCtx, cancel := context.WithTimeout(ctx, renderIdleCap)
+	defer cancel()
+	p.withContext(idleCtx).waitRequestIdle(renderIdleWindow)
+	return p.evalSnapshot()
+}
+
 // Render navigates to url and extracts links, inline scripts and session state.
+// Between load and extraction it waits (bounded, ctx-bound) for the network to
+// go idle, so SPA bootstrap XHRs fired after the load event are captured too.
 // Every network request the page makes is gated by the installed interceptor;
 // allowed requests are recorded and exposed via InterceptedRequests.
 func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
@@ -266,12 +330,7 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 		return nil, err
 	}
 	out := &rodPage{}
-	res, err := page.Eval(`() => ({
-		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
-		scripts: Array.from(document.scripts).map(s => ({url: s.src, body: s.src ? '' : s.textContent})),
-		ls: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])),
-		forms: (` + formsJS + `)()
-	})`)
+	res, err := settleThenSnapshot(ctx, rodSettlingPage{page})
 	if err != nil {
 		return nil, err
 	}
