@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+
+	"github.com/cntunglam/rat/internal/config"
 )
 
 const (
@@ -30,6 +32,12 @@ func initHandler(args []string) int {
 		fmt.Fprintln(os.Stderr, "init: --target and --scope are required")
 		return 2
 	}
+	// The scaffolded config must load: reject a target here that config.Load
+	// would refuse (a scheme-less host, a relative path).
+	if err := config.ValidTarget(*target); err != nil {
+		fmt.Fprintln(os.Stderr, "init:", err)
+		return 2
+	}
 	if _, err := os.Stat(*out); err == nil && !*force {
 		fmt.Fprintf(os.Stderr, "init: %s exists (use --force to overwrite)\n", *out)
 		return 1
@@ -47,9 +55,9 @@ func initHandler(args []string) int {
 
 // renderInitConfig builds the scaffold. Values are quoted with strconv.Quote
 // (valid YAML double-quoted scalars) so user input cannot break the document.
-// The scaffold must satisfy the command init itself prints (`run --auto`): a
-// model verifier with its verifier_model block, and an output_dir so the final
-// report step has somewhere to render.
+// The scaffold carries the verifier_model block `run --auto` requires and an
+// output_dir for the report step; the verifier itself stays at its human
+// default, so a plain `run` keeps the operator in the loop.
 func renderInitConfig(target, scope, provider, model string) string {
 	q := strconv.Quote
 	return "name: " + q("engagement-"+scope) + "\n" +
@@ -62,8 +70,7 @@ func renderInitConfig(target, scope, provider, model string) string {
 		"policy:\n  read_only: true\n  allow_mutations: false\n" +
 		"budgets:\n  max_requests: 400\n  max_duration: 20m\n  max_tokens: 600000\n" +
 		"provider:\n  name: " + q(provider) + "\n  model: " + q(model) + "\n" +
-		"verifier: model  # gates approve/verify; \"model\" is required for `run --auto` (\"human\" gates by hand)\n" +
-		"verifier_model:  # the gate model; mirrors provider unless you want a different one\n" +
+		"verifier_model:  # the model that gates approve/verify under `run --auto`; a plain `run` stays human-gated\n" +
 		"  name: " + q(provider) + "\n  model: " + q(model) + "\n" +
 		"output_dir: \"./out\"  # where report.md / report.html / findings.json are written\n"
 }
