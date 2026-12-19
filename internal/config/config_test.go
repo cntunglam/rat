@@ -1,11 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
@@ -126,6 +130,7 @@ func TestValidate_ModelVerifierRequiresModel(t *testing.T) {
 	base := func() *Engagement {
 		return &Engagement{
 			Provider:         ProviderConfig{Name: ProviderAnthropic},
+			Targets:          []string{"https://host"},
 			Accounts:         []Account{{ID: "a"}, {ID: "b"}},
 			Scope:            Scope{InScope: []string{"host"}},
 			AuthorizationAck: true,
@@ -220,6 +225,98 @@ func TestValidate_RejectsWhitespaceOnlyBaseURL(t *testing.T) {
 	}
 	err := e.validate()
 	require.ErrorContains(t, err, "base_url")
+}
+
+// targetsBase is a minimal otherwise-valid engagement for the targets rules.
+func targetsBase(targets ...string) *Engagement {
+	return &Engagement{
+		Provider:         ProviderConfig{Name: ProviderAnthropic},
+		Targets:          targets,
+		Accounts:         []Account{{ID: "a"}, {ID: "b"}},
+		Scope:            Scope{InScope: []string{"app.example.com"}},
+		AuthorizationAck: true,
+		Budgets:          Budgets{MaxRequests: 1},
+	}
+}
+
+// An engagement with no targets runs a full priced LLM scan that sends zero
+// requests and reports "0 findings" — a false-clean trap that must be refused
+// at Load.
+func TestValidate_RequiresAtLeastOneTarget(t *testing.T) {
+	require.ErrorContains(t, targetsBase().validate(), "at least one")
+}
+
+// A scheme-less host (denied by the policy engine on every fetch) or any
+// non-absolute http(s) URL is a config error, not a silent no-op run.
+func TestValidate_RejectsNonAbsoluteTargets(t *testing.T) {
+	for _, bad := range []string{"app.example.com", "/relative/path", "ftp://app.example.com", "http://", "   "} {
+		require.ErrorContains(t, targetsBase(bad).validate(), "absolute http(s) URL", bad)
+	}
+}
+
+func TestValidate_AcceptsAbsoluteHTTPTargets(t *testing.T) {
+	require.NoError(t, targetsBase("https://app.example.com", "http://127.0.0.1:3000/").validate())
+}
+
+// writeEngagement renders a loadable YAML engagement for the given targets and
+// in_scope patterns.
+func writeEngagement(t *testing.T, targets, inScope []string) string {
+	t.Helper()
+	q := func(s []string) string {
+		out := ""
+		for _, v := range s {
+			out += "\n    - " + yamlQuote(v)
+		}
+		return out
+	}
+	body := "name: warn-test" +
+		"\ntargets:" + q(targets) +
+		"\nscope:\n  in_scope:" + q(inScope) +
+		"\naccounts:\n  - {id: a, role: user, bearer_token: x}\n  - {id: b, role: user, bearer_token: y}" +
+		"\nauthorization_ack: true\nbudgets:\n  max_requests: 10\n"
+	p := filepath.Join(t.TempDir(), "e.yaml")
+	require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+	return p
+}
+
+func yamlQuote(s string) string { return fmt.Sprintf("%q", s) }
+
+func captureLoadLog(t *testing.T, path string) (*Engagement, error, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	e, err := Load(path)
+	return e, err, buf.String()
+}
+
+// A target whose host matches no in_scope pattern has every request denied at
+// run time: Load must still succeed (non-fatal) but warn loudly.
+func TestLoad_WarnsWhenTargetHostOutsideScope(t *testing.T) {
+	p := writeEngagement(t, []string{"https://other.example.com"}, []string{"staging.example.com"})
+	e, err, logged := captureLoadLog(t, p)
+	require.NoError(t, err, "an out-of-scope target is a warning, not an error")
+	require.NotNil(t, e)
+	assert.Contains(t, logged, "WARNING")
+	assert.Contains(t, logged, "other.example.com")
+	assert.Contains(t, logged, "matches no scope.in_scope pattern")
+}
+
+func TestLoad_NoScopeWarningWhenTargetInScope(t *testing.T) {
+	// Existing valid testdata still loads clean.
+	_, err, logged := captureLoadLog(t, "testdata/valid.yaml")
+	require.NoError(t, err)
+	assert.NotContains(t, logged, "matches no scope.in_scope pattern")
+
+	// Loopback aliases are equivalent (same canon as the policy engine), host
+	// globs match, and a pattern's /path suffix is ignored for the host check.
+	p := writeEngagement(t,
+		[]string{"http://localhost:3000", "http://127.0.0.1:8080/", "https://sub.example.com/x"},
+		[]string{"127.0.0.1", "*.example.com/admin*"})
+	_, err, logged = captureLoadLog(t, p)
+	require.NoError(t, err)
+	assert.NotContains(t, logged, "matches no scope.in_scope pattern")
 }
 
 func TestBootstrap_PromptableDefaults(t *testing.T) {
