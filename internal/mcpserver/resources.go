@@ -167,6 +167,16 @@ func redactSurface(s recon.Surface) recon.Surface {
 	return out
 }
 
+// mdInline flattens newlines in a client-controlled string interpolated into
+// the markdown report. llm redaction preserves newlines, so without this a
+// finding recorded via record_finding could embed heading or section lines
+// (e.g. a forged "## Reported findings" block or "### 1. ..." entry) and fake
+// proven-tier structure for a finding the server tiered as unverified.
+func mdInline(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
 func renderMarkdown(reported, unresolved []finding.Finding) string {
 	var b strings.Builder
 	b.WriteString("# aipentest report\n\n")
@@ -176,20 +186,20 @@ func renderMarkdown(reported, unresolved []finding.Finding) string {
 			b.WriteString("None.\n\n")
 		}
 		for i, f := range fs {
-			fmt.Fprintf(&b, "### %d. %s\n\n- Severity: %s\n- Class: %s\n- Endpoint: %s\n", i+1, f.Title, f.Severity, f.Class, f.Endpoint)
+			fmt.Fprintf(&b, "### %d. %s\n\n- Severity: %s\n- Class: %s\n- Endpoint: %s\n", i+1, mdInline(f.Title), mdInline(f.Severity), mdInline(f.Class), mdInline(f.Endpoint))
 			if f.Verification != "" {
-				fmt.Fprintf(&b, "- Verification: %s\n", f.Verification)
+				fmt.Fprintf(&b, "- Verification: %s\n", mdInline(f.Verification))
 			}
 			if f.Consequence != "" {
-				fmt.Fprintf(&b, "\n**Consequence:** %s\n", f.Consequence)
+				fmt.Fprintf(&b, "\n**Consequence:** %s\n", mdInline(f.Consequence))
 			}
 			if f.Remediation != "" {
-				fmt.Fprintf(&b, "\n**Remediation:** %s\n", f.Remediation)
+				fmt.Fprintf(&b, "\n**Remediation:** %s\n", mdInline(f.Remediation))
 			}
 			for _, e := range f.Evidence {
 				fmt.Fprintf(&b, "\nEvidence: `%s %s` -> %d\n", e.Request.Method, e.Request.URL, e.Response.Status)
 				if e.Note != "" {
-					fmt.Fprintf(&b, "\n%s\n", e.Note)
+					fmt.Fprintf(&b, "\n%s\n", mdInline(e.Note))
 				}
 			}
 			b.WriteString("\n")
