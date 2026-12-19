@@ -135,8 +135,8 @@ func TestNoSQLi_BracketedKeysIgnoredNoFinding(t *testing.T) {
 			_, _ = w.Write([]byte("<ul><li>alice</li></ul>")) // filtered results
 			return
 		}
-		// Every bracketed key (id[$ne], id[__rat_ctl]) is unknown to this backend:
-		// the parameter is effectively absent and the full list is shown.
+		// Every bracketed key (id[$eq], id[$ne]) is unknown to this backend: the
+		// parameter is effectively absent and the full list is shown.
 		_, _ = w.Write([]byte("<p>showing all 3 results</p>"))
 	})
 	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")

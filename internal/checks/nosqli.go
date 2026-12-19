@@ -32,10 +32,10 @@ import (
 //
 // A positive $eq operator control brackets the differential: param[$eq]=<orig>
 // must be body-equivalent to the baseline, and the $ne probe must differ
-// materially from both. A backend that parses bracketed keys (Express/qs,
-// PHP, …) answers {$eq: orig} with the baseline's own record set, while a
-// backend that ignores them answers every probe as "parameter absent" — that
-// family is inconclusive, never a hit. The control costs one extra request.
+// materially from both. A bracketed-key-parsing backend answers {$eq: orig}
+// with the baseline's own record set; a bracketed-key-ignoring backend answers
+// every probe as "parameter absent", and that family is inconclusive rather
+// than a hit. The control costs one extra request.
 // Conservative by design:
 //   - The probe response must itself be 2xx: a non-2xx body (throttling like
 //     429/5xx, or a framework rejecting the operator shape with a stable 400/500
@@ -130,8 +130,8 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		q.Set(opKey, orig)
 		return q
 	}
-	// eqQuery mirrors opQuery with the $eq control operator: identical shape,
-	// original parameter deleted, same value — only the operator differs.
+	// eqQuery replaces the plain param with the $eq operator form of the same
+	// value: original parameter deleted, only the operator differs from opQuery.
 	eqQuery := func() url.Values {
 		if !isGETLocation(method) {
 			return url.Values{eqKey: {orig}}
