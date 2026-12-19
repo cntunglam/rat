@@ -180,10 +180,8 @@ func TestRunPipeline_ResultsGateGarbageFailsClosed(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "no report on a failed-closed results gate")
 }
 
-// `rat init` scaffolds a config with no output_dir (and even with one, an
-// empty cfg.OutputDir used to reach Render verbatim): a run that made it all
-// the way to verified must render its report into the workspace dir and exit
-// 0, not die on mkdir "" after the priced work already happened.
+// output_dir is optional: a verified run renders its report into the
+// workspace's report/ subdir and exits 0.
 func TestRunPipeline_EmptyOutputDirRendersIntoWorkspace(t *testing.T) {
 	pr := newPathRecorder(t)
 	cfg := testCfg(pr.srv.URL, "")
@@ -205,8 +203,8 @@ func TestRunPipeline_EmptyOutputDirRendersIntoWorkspace(t *testing.T) {
 
 	assert.Equal(t, workspace.PhaseReported, w.State.Phase)
 	for _, f := range []string{"report.md", "findings.json"} {
-		_, serr := os.Stat(filepath.Join(wsDir, f))
-		assert.NoError(t, serr, f+" must exist in the workspace dir")
+		_, serr := os.Stat(filepath.Join(wsDir, "report", f))
+		assert.NoError(t, serr, f+" must exist in the workspace report dir")
 	}
 }
 
@@ -264,7 +262,7 @@ func TestReportCmd_RendersFromWorkspace(t *testing.T) {
 
 	require.Equal(t, 0, dispatch([]string{"report", "-workspace", dir}))
 
-	md, err := os.ReadFile(filepath.Join(dir, "report.md"))
+	md, err := os.ReadFile(filepath.Join(dir, "report", "report.md"))
 	require.NoError(t, err)
 	assert.Contains(t, string(md), "Verified thing")
 	assert.NotContains(t, string(md), "Rejected thing")

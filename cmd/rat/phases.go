@@ -265,12 +265,11 @@ func runReportInner(w *workspace.Workspace, outDir string, cfg *config.Engagemen
 		return fmt.Errorf("report: engagement is in phase %q; run `verify --advance` first (report needs %q or %q)",
 			w.State.Phase, workspace.PhaseVerified, workspace.PhaseStopped)
 	}
-	// output_dir is optional: when unset, the report renders into the workspace
-	// directory (the same fallback the standalone report command applies).
-	// Without it a full run dies at the final step on mkdir "" after all the
-	// risky, priced work already succeeded.
+	// output_dir is optional; when unset the report renders into a report/
+	// subdir of the workspace, keeping the shareable artifacts separate from
+	// the raw workspace state (Render creates the dir 0700).
 	if strings.TrimSpace(outDir) == "" {
-		outDir = w.Dir
+		outDir = filepath.Join(w.Dir, "report")
 	}
 	store, err := loadOrNewResults(w)
 	if err != nil {
@@ -2326,7 +2325,9 @@ func reportHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
-	outDir := w.Dir
+	// Without a config-provided output_dir the artifacts render into a report/
+	// subdir of the workspace, separate from the raw workspace state.
+	outDir := filepath.Join(w.Dir, "report")
 	var repCfg *config.Engagement
 	if *cfgPath != "" {
 		cfg, err := config.Load(*cfgPath)

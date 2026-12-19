@@ -591,9 +591,8 @@ func TestApprove_ValidItemPrintsDecisionAndHandlerExits0(t *testing.T) {
 	assert.Contains(t, out2, "2 approved, 0 rejected, 0 still proposed")
 }
 
-// output_dir is optional: unset, the report renders into the workspace dir
-// (the standalone report command's fallback) instead of failing with
-// mkdir "" after the whole priced run already succeeded.
+// output_dir is optional: unset, the report renders into the workspace's
+// report/ subdir, separate from the raw workspace state.
 func TestRunReportInner_EmptyOutputDirFallsBackToWorkspace(t *testing.T) {
 	dir := t.TempDir()
 	w, err := workspace.Create(dir, "d")
@@ -608,9 +607,12 @@ func TestRunReportInner_EmptyOutputDirFallsBackToWorkspace(t *testing.T) {
 	require.NoError(t, runReportInner(w, "", nil))
 
 	for _, f := range []string{"report.md", "report.html", "findings.json"} {
-		_, serr := os.Stat(filepath.Join(dir, f))
-		assert.NoError(t, serr, f+" must render into the workspace dir when output_dir is unset")
+		_, serr := os.Stat(filepath.Join(dir, "report", f))
+		assert.NoError(t, serr, f+" must render into the workspace report dir when output_dir is unset")
 	}
+	di, serr := os.Stat(filepath.Join(dir, "report"))
+	require.NoError(t, serr)
+	assert.Equal(t, os.FileMode(0o700), di.Mode().Perm(), "the fallback report dir must be owner-only")
 	w2, err := workspace.Open(dir)
 	require.NoError(t, err)
 	assert.Equal(t, workspace.PhaseReported, w2.State.Phase)
