@@ -226,36 +226,34 @@ func (r *rodBrowser) newGatedPage(ctx context.Context) (*rod.Page, error) {
 }
 
 // renderIdleWindow is how long a rendered page's network must be quiet before
-// Render snapshots the DOM; renderIdleCap bounds the total wait so one chatty
-// page (polling, long-poll, streaming) cannot stall the crawl. The window
-// matches the 500ms WaitRequestIdle the login/submit paths already use.
+// Render extracts the DOM; renderIdleCap bounds the total wait so one chatty page
+// (polling, long-poll, streaming) cannot stall the crawl.
 const (
 	renderIdleWindow = 500 * time.Millisecond
 	renderIdleCap    = 5 * time.Second
 )
 
-// settlingPage is the post-load capability Render needs from a page: bind a
-// bounded context, wait for the network to go idle, then evaluate the DOM
-// snapshot. rodSettlingPage adapts *rod.Page; the interface exists so the
-// ordering (settle BEFORE snapshot) and the context bounds are unit-testable
-// without a real browser.
+// settlingPage is the capability Render needs around a navigation: arm a
+// network-idle wait, then evaluate the DOM snapshot. rodSettlingPage adapts
+// *rod.Page; the interface exists so the ordering and the context bounds are
+// unit-testable without a real browser.
 type settlingPage interface {
-	withContext(ctx context.Context) settlingPage
-	waitRequestIdle(d time.Duration)
+	// armIdleWait registers the network-idle listener under ctx and returns the
+	// function that blocks until the page has been quiet for d. It must be called
+	// BEFORE the navigation: rod counts only the requests announced after the
+	// listener is registered, so arming later leaves the document request and any
+	// bootstrap XHR issued while parsing invisible to the wait.
+	armIdleWait(ctx context.Context, d time.Duration) func()
 	evalSnapshot() (*proto.RuntimeRemoteObject, error)
 }
 
 // rodSettlingPage adapts a *rod.Page to settlingPage.
 type rodSettlingPage struct{ p *rod.Page }
 
-func (r rodSettlingPage) withContext(ctx context.Context) settlingPage {
-	return rodSettlingPage{r.p.Context(ctx)}
-}
-
-// waitRequestIdle blocks until the page's network has been quiet for d. rod
-// binds the wait to the page's context, so a ctx-bounded clone ends it early.
-func (r rodSettlingPage) waitRequestIdle(d time.Duration) {
-	r.p.WaitRequestIdle(d, nil, nil, nil)()
+// armIdleWait binds rod's WaitRequestIdle to a clone of the page under ctx, so
+// the wait ends when ctx is cancelled or its deadline passes.
+func (r rodSettlingPage) armIdleWait(ctx context.Context, d time.Duration) func() {
+	return r.p.Context(ctx).WaitRequestIdle(d, nil, nil, nil)
 }
 
 func (r rodSettlingPage) evalSnapshot() (*proto.RuntimeRemoteObject, error) {
@@ -272,26 +270,36 @@ const renderSnapshotJS = `() => ({
 		forms: (` + formsJS + `)()
 	})`
 
-// settleThenSnapshot waits for post-load network idle BEFORE extracting the DOM.
-// SPA bootstrap XHRs and async route rendering commonly fire after the load
-// event, so snapshotting straight after WaitLoad missed exactly the runtime API
-// endpoints Harvest exists to capture. The wait is bounded: it runs on a context
-// clone capped at renderIdleCap and derived from ctx, so it also ends when the
-// caller's ctx is cancelled. A still-chatty page is not an error — the snapshot
-// proceeds with whatever has rendered. The settlingPage seam keeps the ordering
-// and the context bounds unit-testable without a real browser.
-func settleThenSnapshot(ctx context.Context, p settlingPage) (*proto.RuntimeRemoteObject, error) {
+// renderSettled arms the network-idle wait, navigates, waits for load, lets the
+// network go quiet, and only then extracts the DOM. Arming before the navigation
+// is what makes the wait cover the whole page lifecycle: bootstrap XHRs start
+// while the document is still parsing and async route rendering continues after
+// the load event, and a listener armed after WaitLoad counts neither. The wait
+// is bounded — it runs on a context clone capped at renderIdleCap and derived
+// from ctx, so it also ends when ctx is cancelled — and a still-chatty page is
+// not an error: the snapshot proceeds with whatever has rendered. A navigation
+// or load failure aborts before any snapshot is taken.
+func renderSettled(ctx context.Context, p settlingPage, navigate, waitLoad func() error) (*proto.RuntimeRemoteObject, error) {
 	idleCtx, cancel := context.WithTimeout(ctx, renderIdleCap)
 	defer cancel()
-	p.withContext(idleCtx).waitRequestIdle(renderIdleWindow)
+	settled := p.armIdleWait(idleCtx, renderIdleWindow)
+	if err := navigate(); err != nil {
+		return nil, err
+	}
+	if err := waitLoad(); err != nil {
+		return nil, err
+	}
+	settled()
 	return p.evalSnapshot()
 }
 
 // Render navigates to url and extracts links, inline scripts and session state.
-// Between load and extraction it waits (bounded, ctx-bound) for the network to
-// go idle, so SPA bootstrap XHRs fired after the load event are captured too.
-// Every network request the page makes is gated by the installed interceptor;
-// allowed requests are recorded and exposed via InterceptedRequests.
+// The DOM is extracted once the page's network has been quiet for
+// renderIdleWindow (bounded by renderIdleCap and ctx), with the idle listener
+// armed before the navigation so requests issued during parsing and SPA
+// bootstrap traffic after load are both captured. Every network request the page
+// makes is gated by the installed interceptor; allowed requests are recorded and
+// exposed via InterceptedRequests.
 func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	// Defense in depth: refuse an off-scope navigation target BEFORE opening the
 	// page. The Fetch interceptor gates every request, but Chrome can open a
@@ -322,14 +330,9 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	}
 	defer page.Close()
 
-	if err := page.Navigate(url); err != nil {
-		return nil, err
-	}
-	if err := page.WaitLoad(); err != nil {
-		return nil, err
-	}
 	out := &rodPage{}
-	res, err := settleThenSnapshot(ctx, rodSettlingPage{page})
+	res, err := renderSettled(ctx, rodSettlingPage{page},
+		func() error { return page.Navigate(url) }, page.WaitLoad)
 	if err != nil {
 		return nil, err
 	}
