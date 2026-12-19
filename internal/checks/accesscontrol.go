@@ -4,14 +4,22 @@ package checks
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
+	"log"
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/cntunglam/rat/internal/finding"
 	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
 )
 
 // CompareAccess tests for broken access control / IDOR on a resource that
@@ -100,8 +108,17 @@ func CompareAccessMarked(ctx context.Context, eng *httpengine.Engine, ownerID, o
 }
 
 // CheckUnauthenticatedAccess GETs resourceURL with no credentials. A 2xx
-// response with a non-empty body that is not a login page yields a
-// missing-authentication finding; 401/403/login redirects yield nil, nil.
+// response with a non-empty body that is neither a login/error page nor a
+// soft-404 shape yields a missing-authentication finding; 401/403/login
+// redirects yield nil, nil.
+//
+// A sibling-path canary guards catch-all hosts: when a finding is imminent, a
+// random path in the target's own directory is fetched, and a 2xx canary of the
+// same media type as the seed — or with a body equal after un-reflecting each
+// request's own echoed URI/path — identifies the answer as the catch-all body
+// and suppresses the finding. Verdicts memoize per (host, sibling directory);
+// a canary that cannot run for budget skips the candidate with a logged
+// warning; any other canary error propagates.
 func CheckUnauthenticatedAccess(ctx context.Context, eng *httpengine.Engine, resourceURL string) (*finding.Finding, error) {
 	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: resourceURL})
 	if err != nil {
@@ -110,8 +127,15 @@ func CheckUnauthenticatedAccess(ctx context.Context, eng *httpengine.Engine, res
 		}
 		return nil, fmt.Errorf("anonymous fetch of %s: %w", resourceURL, err)
 	}
-	if !isSuccess(ev) || notData(ev.Response.Body) {
+	if !isSuccess(ev) || notData(ev.Response.Body) || looksLikeSoft404(ev.Response.Body) {
 		return nil, nil
+	}
+	v, err := catchAllCanary(ctx, eng, resourceURL, ev.Response)
+	if err != nil {
+		return nil, err
+	}
+	if v != canaryProceed {
+		return nil, nil // catch-all body, or a budget-skipped candidate (warning logged)
 	}
 	ev.Note = "request sent with no credentials"
 	return &finding.Finding{
@@ -183,28 +207,31 @@ var (
 	// like <my-app-root>). A soft-404 SPA serves this same shell for unknown
 	// paths, so treating it as data would flag every probed path as exposed.
 	spaRe = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']|<[a-z][a-z0-9]*-root[\s/>]`)
-	// soft-404 wording: a catch-all host answers 2xx with a custom HTML page or
-	// a JSON envelope (msg/code keys, not just error/message) whose text says the
-	// resource does not exist. Only ever applied to HTML bodies and to JSON
-	// envelope message/code VALUES — never to a whole raw body — so genuine data
-	// that mentions 404s (e.g. a /metrics counter of 404 responses) still counts
-	// as data.
-	notFoundRe = regexp.MustCompile(`(?i)\b404\b|not[ _-]?found`)
+	// soft-404 wording, scoped by looksLikeSoft404 to <title>/<h1> text, short
+	// bodies and JSON msg/code envelope values — wording deeper inside a longer
+	// document ("404 Elm Street", "replaces invoice #404", a queue status) is
+	// content, not a denial.
+	notFoundRe  = regexp.MustCompile(`(?i)\b404\b|not[ _-]?found`)
+	titleTextRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	h1TextRe    = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
 )
 
+// soft404ShortBodyBytes bounds the short-body soft-404 rule: a small answer
+// carrying 404/not-found wording is a catch-all stub; the same wording inside a
+// larger document is content.
+const soft404ShortBodyBytes = 512
+
 // notData reports whether a 2xx body is clearly not application data: a login
-// page (password field, or HTML mentioning sign in/login/SSO), a SPA shell, an
-// HTML page carrying 404/not-found wording (a custom soft-404 page), or a JSON
-// error/denial envelope — including soft-404 envelopes that use msg/code keys or
-// say "not found". Intentionally conservative: when unsure it says "not data"
-// so no finding is raised.
+// page (password field, or HTML mentioning sign in/login/SSO), a SPA shell, or
+// a JSON error/denial envelope. Intentionally conservative: when unsure it
+// says "not data" so no finding is raised.
 func notData(body string) bool {
 	if looksLikeLoginPage(body) {
 		return true
 	}
 	lb := strings.ToLower(body)
 	if strings.Contains(lb, "<html") || strings.Contains(lb, "<!doctype html") || strings.Contains(lb, "<form") {
-		return loginRe.MatchString(body) || spaRe.MatchString(body) || notFoundRe.MatchString(body)
+		return loginRe.MatchString(body) || spaRe.MatchString(body)
 	}
 	var m map[string]any
 	if json.Unmarshal([]byte(body), &m) == nil {
@@ -217,8 +244,8 @@ func notData(body string) bool {
 		if m["success"] == false {
 			return true
 		}
-		for _, k := range []string{"message", "detail", "status", "error_description", "msg", "code"} {
-			if sv, ok := m[k].(string); ok && (denialRe.MatchString(sv) || notFoundRe.MatchString(sv)) {
+		for _, k := range []string{"message", "detail", "status", "error_description"} {
+			if sv, ok := m[k].(string); ok && denialRe.MatchString(sv) {
 				return true
 			}
 		}
@@ -226,7 +253,151 @@ func notData(body string) bool {
 	return false
 }
 
+// looksLikeSoft404 is the exposure-path companion to notData: it reports
+// whether a 2xx body is shaped like a catch-all host's "nothing here" answer —
+// a JSON envelope whose msg/code value carries denial or 404/not-found text, or
+// 404/not-found wording in an HTML <title>/<h1> or in a short body. Only
+// CheckUnauthenticatedAccess consults it; CompareAccess and the CSRF checks
+// keep notData alone, so data that merely mentions a 404 stays provable there.
+func looksLikeSoft404(body string) bool {
+	var m map[string]any
+	if json.Unmarshal([]byte(body), &m) == nil {
+		for _, k := range []string{"msg", "code"} {
+			if sv, ok := m[k].(string); ok && (denialRe.MatchString(sv) || notFoundRe.MatchString(sv)) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, re := range []*regexp.Regexp{titleTextRe, h1TextRe} {
+		for _, mm := range re.FindAllStringSubmatch(body, -1) {
+			if notFoundRe.MatchString(mm[1]) {
+				return true
+			}
+		}
+	}
+	return len(body) <= soft404ShortBodyBytes && notFoundRe.MatchString(body)
+}
+
 func looksLikeLoginPage(body string) bool {
 	b := strings.ToLower(body)
 	return strings.Contains(b, `type="password"`) || strings.Contains(b, `type='password'`)
+}
+
+// canaryVerdict is the outcome of the soft-404 canary probe in
+// CheckUnauthenticatedAccess.
+type canaryVerdict int
+
+const (
+	canaryProceed  canaryVerdict = iota // not a catch-all: report the candidate
+	canarySuppress                      // catch-all: the seed answer is the catch-all body
+	canarySkip                          // canary could not run (budget): skip the candidate, warning logged
+)
+
+// Canary verdicts memoize per (host root, sibling directory) for the process
+// lifetime: a host's catch-all behavior is stable within a run, and memoizing
+// keeps the exposure sweep from paying a canary per candidate path.
+var (
+	canaryMu       sync.Mutex
+	canaryVerdicts = map[string]canaryVerdict{}
+)
+
+// catchAllCanary probes a random sibling of resourceURL's path — a path in the
+// same directory, where prefix catch-alls (/rest/admin/* handlers, SPA
+// fallbacks) answer too — and decides whether the host serves the seed answer
+// to anything. A 2xx canary of the same media type as the seed, or with a body
+// equal after un-reflecting each request's own echoed URI/path, identifies a
+// catch-all. ErrAuthFailed on the canary means the host gates unknown paths
+// (not a catch-all); an exhausted request budget skips the candidate with a
+// logged warning so the drop is never silent; any other engine error
+// propagates.
+func catchAllCanary(ctx context.Context, eng *httpengine.Engine, resourceURL string, seed finding.CapturedResponse) (canaryVerdict, error) {
+	u, err := url.Parse(strings.TrimSpace(resourceURL))
+	if err != nil || u.Host == "" {
+		return canaryProceed, nil
+	}
+	dir := path.Dir(u.Path)
+	key := u.Scheme + "://" + u.Host + "|" + dir
+	canaryMu.Lock()
+	v, ok := canaryVerdicts[key]
+	canaryMu.Unlock()
+	if ok {
+		return v, nil
+	}
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	canaryPath := path.Join(dir, hex.EncodeToString(rnd[:]))
+	if !strings.HasPrefix(canaryPath, "/") {
+		canaryPath = "/" + canaryPath
+	}
+	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: u.Scheme + "://" + u.Host + canaryPath})
+	if err != nil {
+		switch {
+		case errors.Is(err, httpengine.ErrAuthFailed):
+			return rememberCanaryVerdict(key, canaryProceed), nil // host gates unknown paths: not a catch-all
+		case errors.Is(err, httpengine.ErrBudget):
+			log.Printf("WARNING: unauth-exposure: soft-404 canary for %s could not run (request budget exhausted); candidate exposure NOT reported", llm.RedactURL(resourceURL))
+			return canarySkip, nil
+		default:
+			return canaryProceed, fmt.Errorf("soft-404 canary for %s: %w", resourceURL, err)
+		}
+	}
+	v = canaryProceed
+	if ev.Response.Status >= 200 && ev.Response.Status < 300 &&
+		(mediaType(ev.Response) == mediaType(seed) ||
+			catchAllBody(ev.Response, seed, canaryPath, u.RequestURI(), u.Path)) {
+		v = canarySuppress
+	}
+	return rememberCanaryVerdict(key, v), nil
+}
+
+func rememberCanaryVerdict(key string, v canaryVerdict) canaryVerdict {
+	canaryMu.Lock()
+	canaryVerdicts[key] = v
+	canaryMu.Unlock()
+	return v
+}
+
+// mediaType returns the response's Content-Type without parameters
+// ("text/html" for "text/html; charset=utf-8"), lowercased; "" when the
+// response carries no Content-Type.
+func mediaType(r finding.CapturedResponse) string {
+	for k, v := range r.Headers {
+		if strings.EqualFold(k, "Content-Type") {
+			if i := strings.IndexByte(v, ';'); i >= 0 {
+				v = v[:i]
+			}
+			return strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	return ""
+}
+
+// catchAllPathPlaceholder stands in for each request's own URI/path when a
+// canary body is compared against a seed body, so a catch-all page echoing the
+// requested resource still compares equal across the two requests.
+const catchAllPathPlaceholder = "__rat_path__"
+
+// unreflectRequestEcho replaces the request's own URI and path — in raw and
+// HTML-escaped spellings — with a shared placeholder. The longer URI goes
+// first so the path substitution cannot leave a query remnant behind; strings
+// of one character or less are never substituted (a lone "/" occurs in
+// ordinary bodies and would mangle the comparison).
+func unreflectRequestEcho(body, requestURI, requestPath string) string {
+	for _, s := range []string{requestURI, requestPath, html.EscapeString(requestURI), html.EscapeString(requestPath)} {
+		if len(s) > 1 {
+			body = strings.ReplaceAll(body, s, catchAllPathPlaceholder)
+		}
+	}
+	return body
+}
+
+// catchAllBody reports whether the canary response body equals the seed body
+// under the shared body-shape comparison (jwtforgery.go) after each request's
+// own echoed URI/path is un-reflected.
+func catchAllBody(canary, seed finding.CapturedResponse, canaryPath, seedURI, seedPath string) bool {
+	c, s := canary, seed
+	c.Body = unreflectRequestEcho(canary.Body, canaryPath, canaryPath)
+	s.Body = unreflectRequestEcho(seed.Body, seedURI, seedPath)
+	return bodyShapeEquivalent(c, s)
 }

@@ -68,9 +68,9 @@ func TestRunUnauthExposure_EndToEnd(t *testing.T) {
 // TestRunUnauthExposure_CatchAllHostSuppressed: a catch-all host answering 200
 // with the same custom HTML for EVERY path — non-standard mount id, no login or
 // not-found wording, echoing the requested path — must yield ZERO
-// missing-authentication findings: the 2xx "data" on a sensitive path is the
-// catch-all body, not exposed data. Pre-fix, every seeded sensitive path on
-// such a host produced a false High.
+// missing-authentication findings: the 2xx body on a sensitive path is the
+// catch-all body, not exposed data. The driver inherits the sibling canary
+// from CheckUnauthenticatedAccess.
 func TestRunUnauthExposure_CatchAllHostSuppressed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
