@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -233,4 +234,122 @@ func TestBootstrap_PromptableDefaults(t *testing.T) {
 	require.False(t, e.IsProduction)
 	require.True(t, e.RefuseOnProduction)
 	require.NotEmpty(t, e.OutputDir)
+}
+
+func TestLoginSpec_PasswordlessFields_YAML(t *testing.T) {
+	// The passwordless fields round-trip through YAML with their exact tags.
+	var e Engagement
+	y := "browser_login:\n" +
+		"  url: https://x.test/login\n" +
+		"  method: magic_link\n" +
+		"  email_field: '#email'\n" +
+		"  request_submit_field: '#send'\n" +
+		"  verify_url_pattern: 'https://x.test/auth/magic-login/verify?token={code}'\n" +
+		"  code_field: '#otp'\n" +
+		"  code_submit_field: '#verify'\n"
+	require.NoError(t, yaml.Unmarshal([]byte(y), &e))
+	require.Equal(t, LoginSpec{
+		URL:                "https://x.test/login",
+		Method:             LoginMethodMagicLink,
+		EmailField:         "#email",
+		RequestSubmitField: "#send",
+		VerifyURLPattern:   "https://x.test/auth/magic-login/verify?token={code}",
+		CodeField:          "#otp",
+		CodeSubmitField:    "#verify",
+	}, e.BrowserLogin)
+}
+
+func browserLoginBase(login LoginSpec) *Engagement {
+	return &Engagement{
+		Provider:         ProviderConfig{Name: ProviderAnthropic},
+		Accounts:         []Account{{ID: "a"}, {ID: "b"}},
+		Scope:            Scope{InScope: []string{"host"}},
+		AuthorizationAck: true,
+		Budgets:          Budgets{MaxRequests: 1},
+		BrowserLogin:     login,
+	}
+}
+
+func TestValidate_BrowserLogin_PasswordDefault(t *testing.T) {
+	// An empty method defaults to password and requires none of the new fields.
+	require.NoError(t, browserLoginBase(LoginSpec{URL: "https://x.test/login", Username: "u", Password: "p"}).validate())
+	// An explicit password method also validates with nothing extra.
+	require.NoError(t, browserLoginBase(LoginSpec{URL: "https://x.test/login", Method: LoginMethodPassword}).validate())
+}
+
+func TestValidate_BrowserLogin_MagicLink(t *testing.T) {
+	// A complete magic_link spec (no email field needed; found heuristically) validates.
+	require.NoError(t, browserLoginBase(LoginSpec{
+		URL:              "https://x.test/login",
+		Method:           LoginMethodMagicLink,
+		VerifyURLPattern: "https://x.test/verify?token={code}",
+	}).validate())
+
+	// verify_url_pattern is optional: omitting it is valid and means the operator
+	// pastes the full magic link at login time.
+	require.NoError(t, browserLoginBase(LoginSpec{URL: "https://x.test/login", Method: LoginMethodMagicLink}).validate())
+}
+
+func TestValidate_BrowserLogin_OTP(t *testing.T) {
+	// A complete otp spec (code_field present) validates.
+	require.NoError(t, browserLoginBase(LoginSpec{
+		URL:       "https://x.test/login",
+		Method:    LoginMethodOTP,
+		CodeField: "#otp",
+	}).validate())
+
+	// Missing code_field is rejected, naming the field and the method.
+	err := browserLoginBase(LoginSpec{URL: "https://x.test/login", Method: LoginMethodOTP}).validate()
+	require.ErrorContains(t, err, "code_field")
+	require.ErrorContains(t, err, "otp")
+}
+
+func TestValidate_BrowserLogin_UnknownMethod(t *testing.T) {
+	err := browserLoginBase(LoginSpec{URL: "https://x.test/login", Method: "carrier_pigeon"}).validate()
+	require.ErrorContains(t, err, "carrier_pigeon")
+	// The error guides the operator by naming a valid method.
+	require.ErrorContains(t, err, LoginMethodMagicLink)
+}
+
+func TestLoad_BrowserLogin_MagicLinkRoundTrip(t *testing.T) {
+	// A magic_link block passes through Load (KnownFields(true) is on, so the
+	// tags must match exactly), both with verify_url_pattern (bare-token mode)
+	// and without it (operator pastes the full link).
+	dir := t.TempDir()
+	withPath := dir + "/magic_with.yaml"
+	withoutPath := dir + "/magic_without.yaml"
+	base, err := os.ReadFile("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(withPath, append(base, []byte("\nbrowser_login:\n  url: https://x.test/login\n  method: magic_link\n  verify_url_pattern: 'https://x.test/verify?token={code}'\n")...), 0o600))
+	require.NoError(t, os.WriteFile(withoutPath, append(base, []byte("\nbrowser_login:\n  url: https://x.test/login\n  method: magic_link\n")...), 0o600))
+
+	e, err := Load(withPath)
+	require.NoError(t, err)
+	require.Equal(t, LoginMethodMagicLink, e.BrowserLogin.Method)
+	require.Equal(t, "https://x.test/verify?token={code}", e.BrowserLogin.VerifyURLPattern)
+
+	e, err = Load(withoutPath)
+	require.NoError(t, err)
+	require.Equal(t, LoginMethodMagicLink, e.BrowserLogin.Method)
+}
+
+func TestLoginSpec_PasswordlessNeverPrintsCredentials(t *testing.T) {
+	e := Engagement{BrowserLogin: LoginSpec{
+		URL:                "https://x.test/login",
+		Username:           "alice-user",
+		Password:           "hunter2-pw",
+		Method:             LoginMethodMagicLink,
+		EmailField:         "#email",
+		RequestSubmitField: "#send",
+		VerifyURLPattern:   "https://x.test/verify?token={code}",
+		CodeField:          "#otp",
+		CodeSubmitField:    "#verify",
+	}}
+	for _, s := range []string{fmt.Sprintf("%v", e), fmt.Sprintf("%+v", e), fmt.Sprintf("%#v", e), fmt.Sprint(e.BrowserLogin)} {
+		require.NotContains(t, s, "hunter2-pw")
+		require.NotContains(t, s, "alice-user")
+		// The non-secret new fields are printed verbatim.
+		require.Contains(t, s, "magic_link")
+		require.Contains(t, s, "{code}")
+	}
 }

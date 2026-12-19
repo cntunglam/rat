@@ -57,10 +57,30 @@ type formFlowCapturer interface {
 // pre-connect to a navigation target cannot be paused by the Fetch interceptor).
 // The form action is re-checked before the submit, as SubmitForm does.
 func CaptureFormRequest(ctx context.Context, b Browser, spec FormFlowSpec) (*LoginRequest, error) {
+	// Reset callers discard the session, so wantSession=false skips the settled
+	// read (up to 5×200ms on a live page) that only a passwordless baseline needs.
+	req, _, _, err := captureFormRequestCore(ctx, b, spec, false)
+	return req, err
+}
+
+// captureFormRequestWithSession is the CaptureFormRequest flow that also returns
+// the form page's pre-verification baseline session and whether that read was
+// reliable (ok=false when a live read never settled). A passwordless login flow
+// uses the session to gate success on a real session change, and fails closed
+// when the baseline is unreadable.
+func captureFormRequestWithSession(ctx context.Context, b Browser, spec FormFlowSpec) (*LoginRequest, Session, bool, error) {
+	return captureFormRequestCore(ctx, b, spec, true)
+}
+
+// captureFormRequestCore drives the form and captures the identity request. It
+// reads and returns the page session (settled) ONLY when wantSession is set;
+// otherwise it returns a zero session with ok=true, so reset callers pay nothing
+// for a baseline they discard. On an error the session is unused by callers.
+func captureFormRequestCore(ctx context.Context, b Browser, spec FormFlowSpec, wantSession bool) (*LoginRequest, Session, bool, error) {
 	// Pre-navigation scope check: refuse an off-scope URL before ANY navigation
 	// (KnownScopeLimitation preconnect residual), identical to loginFlow.
 	if sg, ok := b.(ScopeGuard); ok && !sg.InScope(spec.URL) {
-		return nil, fmt.Errorf("browserrecon: form-flow url out of scope: %s", spec.URL)
+		return nil, Session{}, false, fmt.Errorf("browserrecon: form-flow url out of scope: %s", spec.URL)
 	}
 	var (
 		page Page
@@ -69,22 +89,23 @@ func CaptureFormRequest(ctx context.Context, b Browser, spec FormFlowSpec) (*Log
 	if lr, ok := b.(LiveRenderer); ok {
 		lp, err := lr.RenderLive(ctx, spec.URL)
 		if err != nil {
-			return nil, fmt.Errorf("browserrecon: load form page: %w", err)
+			return nil, Session{}, false, fmt.Errorf("browserrecon: load form page: %w", err)
 		}
 		defer lp.Close()
 		page = lp
 	} else if page, err = b.Render(ctx, spec.URL); err != nil {
-		return nil, fmt.Errorf("browserrecon: load form page: %w", err)
+		return nil, Session{}, false, fmt.Errorf("browserrecon: load form page: %w", err)
 	}
 	fp, ok := page.(FormPage)
 	if !ok {
-		return nil, fmt.Errorf("browserrecon: form page is not drivable: %w", ErrUnsupported)
+		return nil, Session{}, false, fmt.Errorf("browserrecon: form page is not drivable: %w", ErrUnsupported)
 	}
 	cap, ok := page.(formFlowCapturer)
 	if !ok {
 		// Best-effort: a page that cannot capture yields a nil request, never an
 		// error, exactly like the login capture degrades.
-		return nil, nil
+		sess, sok := baselineSession(ctx, page, wantSession)
+		return nil, sess, sok, nil
 	}
 	fields := fp.FormFields()
 	resolved := make([]FormFlowField, 0, len(spec.Fields))
@@ -93,7 +114,7 @@ func CaptureFormRequest(ctx context.Context, b Browser, spec FormFlowSpec) (*Log
 		if sel == "" {
 			ef := findEmailField(fields)
 			if ef == nil {
-				return nil, errors.New("browserrecon: no email field found on form page (set an explicit field selector)")
+				return nil, Session{}, false, errors.New("browserrecon: no email field found on form page (set an explicit field selector)")
 			}
 			sel = ef.Selector
 		}
@@ -107,11 +128,22 @@ func CaptureFormRequest(ctx context.Context, b Browser, spec FormFlowSpec) (*Log
 	}
 	captured, err := cap.CaptureFormFlow(ctx, resolved, submitSel)
 	if err != nil {
-		return nil, fmt.Errorf("browserrecon: submit form flow: %w", err)
+		return nil, Session{}, false, fmt.Errorf("browserrecon: submit form flow: %w", err)
 	}
 	// Pure selection: the non-GET request whose body carries the marker. A nil
 	// result (no match) is returned as-is, never an error.
-	return selectLoginRequest(captured, spec.MarkerValue), nil
+	sess, sok := baselineSession(ctx, page, wantSession)
+	return selectLoginRequest(captured, spec.MarkerValue), sess, sok, nil
+}
+
+// baselineSession reads page's settled session when want is set (a passwordless
+// baseline), else returns a zero session as reliable so reset callers skip the
+// read entirely.
+func baselineSession(ctx context.Context, page Page, want bool) (Session, bool) {
+	if !want {
+		return Session{}, true
+	}
+	return settledSession(ctx, page)
 }
 
 // findEmailField locates an email input for a reset-style flow: a field whose
