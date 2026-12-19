@@ -335,6 +335,7 @@ func TestLoginSpec_PasswordlessFields_YAML(t *testing.T) {
 func browserLoginBase(login LoginSpec) *Engagement {
 	return &Engagement{
 		Provider:         ProviderConfig{Name: ProviderAnthropic},
+		Targets:          []string{"https://x.test"},
 		Accounts:         []Account{{ID: "a"}, {ID: "b"}},
 		Scope:            Scope{InScope: []string{"host"}},
 		AuthorizationAck: true,
