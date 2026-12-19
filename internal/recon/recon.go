@@ -386,14 +386,15 @@ func IsStaticAsset(u *url.URL) bool {
 }
 
 // IsHashRoute reports whether a URL fragment denotes a client-side (hash-router)
-// route rather than an in-page anchor. Hash routers spell a route as a path
-// ("#/orders", "#!/search") and often carry the route's own query inside the
-// fragment ("#/search?q="), while an in-page anchor is a bare element id
-// ("#top", "#section-1") that only re-selects part of the SAME document. Both
+// route. Hash routers spell a route as a path ("#/orders", "#!/search") and often
+// carry the route's own query inside the fragment ("#/search?q="). An in-page
+// anchor ("#top", "#section-1") only re-selects part of the same document, and a
+// bare root fragment ("/" or "!/") IS that document, so neither is a route. Both
 // crawlers (this one and browserrecon.Harvest) use this one predicate, so
 // "fragment route" means the same thing everywhere.
 func IsHashRoute(fragment string) bool {
-	if fragment == "" {
+	switch fragment {
+	case "", "/", "!/":
 		return false
 	}
 	return strings.ContainsAny(fragment, "/?") || strings.HasPrefix(fragment, "!")
@@ -462,16 +463,19 @@ crawl:
 			// the crawl URL keeps the fragment stripped (re-fetching the document
 			// would only burn budget). The recorded form is path[?query]#route — a
 			// valid relative reference, so url.Parse/ResolveReference and
-			// query-param extraction downstream keep working.
+			// query-param extraction downstream keep working. EscapedFragment
+			// preserves the route's own percent-encoding, so an endpoint such as
+			// "/#/off?pct=100%25" still parses and a value containing an escaped
+			// "&" stays one parameter.
 			route := ""
 			if IsHashRoute(abs.Fragment) {
-				route = abs.Fragment
+				route = abs.EscapedFragment()
 			}
 			// A bare "#..." reference points at the CURRENT document (already
 			// crawled), so only its route is new surface — re-recording the
 			// document path itself would just add noise.
 			selfDoc := strings.HasPrefix(m[1], "#")
-			abs.Fragment = ""
+			abs.Fragment, abs.RawFragment = "", ""
 			// Record same-origin links as endpoints. Anchor/form/src links are
 			// otherwise crawled but never surfaced, so an endpoint reachable only
 			// via <a href>/<form action> never reaches the attack surface. Keep

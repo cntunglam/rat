@@ -14,11 +14,11 @@ import (
 const maxHarvestPages = 50
 
 // maxFragmentRoutesPerPage bounds how many distinct client-side hash routes ONE
-// page contributes to the crawl (each is rendered and recorded). A hash-routed
-// SPA renders a different view per route, so routes are real surface — but an
-// anchor/link farm must not be able to spend the whole page budget on fragment
-// variants of one document. Links past the cap fall back to the fragment-less
-// form: the document is still recorded and enqueued once.
+// page adds to the render queue. Every recognized route is still recorded as an
+// endpoint — routes are real surface in a hash-routed SPA — and the cap bounds
+// the expensive part, so an anchor/link farm cannot spend the page budget on
+// fragment variants of one document. Only routes the crawl has not already seen
+// count toward the cap.
 const maxFragmentRoutesPerPage = 10
 
 type harvestItem struct {
@@ -102,15 +102,15 @@ func Harvest(ctx context.Context, b Browser, startURLs []string, pol *policy.Eng
 				continue
 			}
 			// A same-origin link whose fragment is a hash route the page is not
-			// already on is a distinct view: keep the fragment for the crawl URL
-			// and the recorded endpoint. Past maxFragmentRoutesPerPage the
-			// fragment is dropped (bounded cost).
+			// already on is a distinct client-side view: keep the fragment for the
+			// crawl URL and the recorded endpoint. EscapedFragment preserves the
+			// route's own percent-encoding, so the endpoint still parses and its
+			// query holds the parameters the app actually reads.
 			route := ""
-			if recon.IsHashRoute(abs.Fragment) && abs.Fragment != base.Fragment && fragRoutes < maxFragmentRoutesPerPage {
-				route = abs.Fragment
-				fragRoutes++
+			if recon.IsHashRoute(abs.Fragment) && abs.Fragment != base.Fragment {
+				route = abs.EscapedFragment()
 			}
-			abs.Fragment = ""
+			abs.Fragment, abs.RawFragment = "", ""
 			// path[?query]#route is a valid relative reference, so downstream
 			// url.Parse/ResolveReference and query-param extraction keep working.
 			ep := abs.Path + querySuffix(abs)
@@ -126,6 +126,15 @@ func Harvest(ctx context.Context, b Browser, startURLs []string, pol *policy.Eng
 				continue
 			}
 			seen[next] = true
+			// Only a route the crawl has not seen counts toward the per-page cap,
+			// so repeated links to one route cannot use up the slots this page's
+			// other routes need.
+			if route != "" {
+				if fragRoutes >= maxFragmentRoutesPerPage {
+					continue
+				}
+				fragRoutes++
+			}
 			queue = append(queue, harvestItem{next, it.depth + 1})
 		}
 	}

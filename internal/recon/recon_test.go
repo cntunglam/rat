@@ -77,10 +77,10 @@ func TestDiscover_SurfacesAnchorOnlyEndpoints(t *testing.T) {
 }
 
 // A hash-routed SPA lists its views as href="#/route": the static crawler cannot
-// render them, but they must still appear in the surface (pre-fix linkRe stopped
-// at '#', so every route was invisible and the app collapsed to one page). The
-// fragment is recorded, never fetched — re-fetching the same document per route
-// would only burn budget — and an in-page anchor is not a route.
+// render them, but they must still appear in the surface, or a hash-routed app
+// collapses to the one document the crawler can fetch. The fragment is recorded,
+// never fetched — re-fetching the same document per route would only burn budget
+// — and an in-page anchor or a bare "#/" root fragment is not a route.
 func TestDiscover_SurfacesHashRoutes(t *testing.T) {
 	var rootHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +93,7 @@ func TestDiscover_SurfacesHashRoutes(t *testing.T) {
 <a href="#/search?q=cat">search</a>
 <a href="/app#/orders/1">orders</a>
 <a href="#top">in-page anchor</a>
+<a href="#/">root fragment</a>
 </body></html>`))
 	}))
 	t.Cleanup(srv.Close)
@@ -106,7 +107,35 @@ func TestDiscover_SurfacesHashRoutes(t *testing.T) {
 	for _, e := range s.Endpoints {
 		assert.NotContains(t, e, "top", "an in-page anchor is not a route and must not enter the surface")
 	}
+	assert.NotContains(t, s.Endpoints, "/#/", "a bare root fragment is the document itself, not a route")
 	assert.Equal(t, int32(1), rootHits.Load(), "fragment links must not re-fetch the document")
+}
+
+// A route's percent-encoding survives into the recorded endpoint. Decoding the
+// fragment on the way out would invent a parameter out of an escaped "&" and turn
+// an escaped "%" into a string url.Parse rejects, dropping the route.
+func TestDiscover_KeepsHashRoutePercentEncoding(t *testing.T) {
+	srv := site(t, `<html><body>
+<a href="#/search?q=a%26b%3Dc">search</a>
+<a href="#/off?pct=100%25">off</a>
+</body></html>`, ``)
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Contains(t, s.Endpoints, "/#/search?q=a%26b%3Dc")
+	assert.Contains(t, s.Endpoints, "/#/off?pct=100%25")
+
+	ep, err := url.Parse("/#/search?q=a%26b%3Dc")
+	require.NoError(t, err)
+	route, err := url.Parse(ep.EscapedFragment())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a&b=c"}, route.Query()["q"])
+	assert.NotContains(t, route.Query(), "b=c", "an escaped & must not invent a parameter")
+
+	pct, err := url.Parse("/#/off?pct=100%25")
+	require.NoError(t, err)
+	pctRoute, err := url.Parse(pct.EscapedFragment())
+	require.NoError(t, err, "an escaped % must keep the endpoint parseable")
+	assert.Equal(t, []string{"100%"}, pctRoute.Query()["pct"])
 }
 
 // IsHashRoute is the one predicate both crawlers use to tell a client-side route
@@ -117,6 +146,9 @@ func TestIsHashRoute(t *testing.T) {
 	}
 	for _, anchor := range []string{"", "top", "section-1", "install", "v1.2.3"} {
 		assert.False(t, IsHashRoute(anchor), "in-page anchor %q", anchor)
+	}
+	for _, root := range []string{"/", "!/"} {
+		assert.False(t, IsHashRoute(root), "a bare root fragment is the document itself, %q", root)
 	}
 }
 
