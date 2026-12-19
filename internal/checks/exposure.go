@@ -61,11 +61,12 @@ func IsSensitiveExposurePath(rawURL string) bool {
 // plus the seed paths resolved against each base target. Discovered endpoints
 // are recorded by recon as hostless relative paths ("/admin/config"); each is
 // resolved against every base with ResolveReference — the same join the seeds
-// use — because the scope/policy gate denies hostless URLs, so passing a
-// relative endpoint through verbatim would silently drop every discovered
-// privileged endpoint from the sweep. Endpoints that are already absolute
-// (scheme and host) are kept verbatim. A base with no host is retried with an
-// http:// scheme so a schemeless "host:port" target still resolves.
+// use — because the scope/policy gate denies hostless URLs. Sensitivity is
+// judged on the RESOLVED URL, so dot segments cannot smuggle a public path
+// into the sweep ("admin/../public" resolves to /public), and scheme+host are
+// lowercased before the dedupe set so entries differing only in case collapse.
+// A base with no host is retried with an http:// scheme so a schemeless
+// "host:port" target still resolves.
 func ExposureTargets(endpoints, bases []string) []string {
 	parsed := make([]*url.URL, 0, len(bases))
 	for _, b := range bases {
@@ -74,21 +75,29 @@ func ExposureTargets(endpoints, bases []string) []string {
 		}
 	}
 	set := map[string]bool{}
+	// normalize inserts u with scheme+host lowercased (paths keep their case) so
+	// entries differing only in case collapse in the dedupe set.
+	normalize := func(u *url.URL) {
+		n := *u
+		n.Scheme = strings.ToLower(n.Scheme)
+		n.Host = strings.ToLower(n.Host)
+		set[n.String()] = true
+	}
 	for _, e := range endpoints {
-		e = strings.TrimSpace(e)
-		if !IsSensitiveExposurePath(e) {
-			continue
-		}
-		ref, err := url.Parse(e)
+		ref, err := url.Parse(strings.TrimSpace(e))
 		if err != nil {
 			continue
 		}
 		if ref.Scheme != "" && ref.Host != "" {
-			set[e] = true // already absolute: kept verbatim
+			if IsSensitiveExposurePath(ref.String()) {
+				normalize(ref) // already absolute
+			}
 			continue
 		}
 		for _, base := range parsed {
-			set[base.ResolveReference(ref).String()] = true
+			if abs := base.ResolveReference(ref); IsSensitiveExposurePath(abs.String()) {
+				normalize(abs)
+			}
 		}
 	}
 	for _, base := range parsed {
@@ -97,7 +106,7 @@ func ExposureTargets(endpoints, bases []string) []string {
 			if err != nil {
 				continue
 			}
-			set[base.ResolveReference(ref).String()] = true
+			normalize(base.ResolveReference(ref)) // seeds are privileged by definition
 		}
 	}
 	out := make([]string, 0, len(set))
