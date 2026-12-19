@@ -173,8 +173,8 @@ func (w *Workspace) LoadResults() (*finding.Store, error) {
 
 // SaveResults persists the findings store (same JSON shape as ExportJSON).
 // Findings pass through report.RedactFinding first: results.json must never
-// carry live Authorization/Cookie header values or raw secret-exposure bodies.
-// The in-memory store keeps the raw captures for in-flight check logic; the
+// carry live credentials — in evidence headers, bodies, URLs or notes. The
+// in-memory store keeps the raw captures for in-flight check logic; the
 // redaction is idempotent, so reloading and re-saving (or the report export
 // re-redacting) is safe.
 func (w *Workspace) SaveResults(s *finding.Store) error {

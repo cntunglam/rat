@@ -177,7 +177,7 @@ func TestSaveResults_RedactsEvidenceCredentials(t *testing.T) {
 		Consequence: "c", Remediation: "r", Active: true, Verification: "verified",
 		Evidence: []finding.Evidence{{
 			Request: finding.CapturedRequest{
-				Method: "GET", URL: "http://t/x",
+				Method: "GET", URL: "http://t/x?access_token=URLTOKEN999",
 				Headers: map[string]string{"Authorization": "Bearer SECRET-TOKEN", "Cookie": "session=SECRET"},
 				Body:    "req-body",
 			},
@@ -186,16 +186,29 @@ func TestSaveResults_RedactsEvidenceCredentials(t *testing.T) {
 				Headers: map[string]string{"Set-Cookie": "session=SECRET; HttpOnly"},
 				Body:    "resp-body",
 			},
+			Note: "capture token=NOTETOKEN",
+		}},
+	})
+	// The login-SQLi evidence shape: the replayed request body carries the
+	// captured real password, the response body the issued session JWT.
+	s.Add(context.Background(), finding.Finding{
+		Title: "SQL injection authentication bypass", Class: "sql-injection", Severity: "critical", Endpoint: "http://t/login",
+		Consequence: "c", Remediation: "r", Active: true, Verification: "verified",
+		Evidence: []finding.Evidence{{
+			Request:  finding.CapturedRequest{Method: "POST", URL: "http://t/login", Body: `{"email":"user@example.com","password":"Pw!23456"}`},
+			Response: finding.CapturedResponse{Status: 200, Body: `{"token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.sig"}`},
 		}},
 	})
 	require.NoError(t, w.SaveResults(s))
 
 	raw, err := os.ReadFile(filepath.Join(dir, "results.json"))
 	require.NoError(t, err)
-	assert.NotContains(t, string(raw), "SECRET", "no credential value may reach results.json")
+	for _, secret := range []string{"SECRET", "URLTOKEN999", "NOTETOKEN", "Pw!23456", "user@example.com", "eyJhbGciOiJSUzI1NiIs"} {
+		assert.NotContains(t, string(raw), secret, "no credential value may reach results.json")
+	}
 	assert.Contains(t, string(raw), "[REDACTED]", "the redaction marker must be present")
 	assert.Contains(t, string(raw), `"method": "GET"`)
-	assert.Contains(t, string(raw), `"url": "http://t/x"`)
+	assert.Contains(t, string(raw), `"url": "http://t/x?access_token=[REDACTED]"`)
 	assert.Contains(t, string(raw), `"status": 200`)
 	assert.Contains(t, string(raw), "req-body")
 	assert.Contains(t, string(raw), "resp-body")
@@ -207,8 +220,12 @@ func TestSaveResults_RedactsEvidenceCredentials(t *testing.T) {
 	// The reload path yields the redacted copy; re-saving is idempotent.
 	got, err := w.LoadResults()
 	require.NoError(t, err)
-	require.Len(t, got.List(), 1)
-	assert.Equal(t, "Bearer [REDACTED]", got.List()[0].Evidence[0].Request.Headers["Authorization"])
+	require.Len(t, got.List(), 2)
+	for _, f := range got.List() {
+		if f.Endpoint == "http://t/x" {
+			assert.Equal(t, "Bearer [REDACTED]", f.Evidence[0].Request.Headers["Authorization"])
+		}
+	}
 	require.NoError(t, w.SaveResults(got))
 	raw2, err := os.ReadFile(filepath.Join(dir, "results.json"))
 	require.NoError(t, err)

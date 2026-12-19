@@ -72,30 +72,28 @@ func redactAll(in []finding.Finding) []finding.Finding {
 }
 
 func redactFinding(f finding.Finding) finding.Finding {
+	// report.RedactFinding is the canonical export redaction (headers by name,
+	// Endpoint/URL/Note/bodies through llm.Redact, secret-exposure bodies
+	// fingerprinted). MCP resource text can be forwarded to the client's model,
+	// so this surface hardens further: the summary fields are masked, URL
+	// queries/fragments are dropped whole (an unkeyed token can ride in them),
+	// and a secret-exposure body collapses to the history marker instead of a
+	// fingerprint.
+	f = report.RedactFinding(f)
 	f.Title = llm.Redact(f.Title)
 	f.Endpoint = llm.RedactURL(f.Endpoint)
 	f.Consequence = llm.Redact(f.Consequence)
 	f.Remediation = llm.Redact(f.Remediation)
-	// For secret-exposure classes the body IS the secret (.env, .git/config),
-	// which llm.Redact's regexes miss: use a marker, same policy as history.
 	body := llm.Redact
 	if history.IsSecretExposureClass(f.Class) {
 		body = func(string) string { return history.SecretBodyMarker }
 	}
-	ev := make([]finding.Evidence, 0, len(f.Evidence))
-	for _, e := range f.Evidence {
-		ev = append(ev, finding.Evidence{
-			Request: finding.CapturedRequest{
-				Method: e.Request.Method, URL: llm.RedactURL(e.Request.URL),
-				Headers: redactHdrs(e.Request.Headers), Body: bodyOrEmpty(body, e.Request.Body),
-			},
-			Response: finding.CapturedResponse{
-				Status: e.Response.Status, Headers: redactHdrs(e.Response.Headers), Body: bodyOrEmpty(body, e.Response.Body),
-			},
-			Note: llm.Redact(e.Note),
-		})
+	for i := range f.Evidence {
+		e := &f.Evidence[i]
+		e.Request.URL = llm.RedactURL(e.Request.URL)
+		e.Request.Body = bodyOrEmpty(body, e.Request.Body)
+		e.Response.Body = bodyOrEmpty(body, e.Response.Body)
 	}
-	f.Evidence = ev
 	return f
 }
 
