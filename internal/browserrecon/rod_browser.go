@@ -39,8 +39,12 @@ type Options struct {
 	// Pol is the policy engine every intercepted request is gated against. It is
 	// required: a nil policy fails closed and NewRodBrowser returns an error.
 	Pol *policy.Engine
-	// Budget is the per-engagement request budget every allowed request is
-	// charged against. It is required: a nil budget fails closed.
+	// Budget is the per-engagement request budget every allowed browser request
+	// is charged against, whatever its resource type or method. It is required: a
+	// nil budget fails closed. Passive decoration GETs
+	// (image/font/stylesheet/media/texttrack) are additionally bounded by a
+	// per-browser ceiling sized from this budget's maximum, so one asset-heavy
+	// page cannot spend the whole budget on decorations.
 	Budget BudgetCounter
 	// SecretSource is the source passwordless login flows use to obtain an
 	// emailed link or OTP code. Optional.
@@ -74,6 +78,9 @@ type rodBrowser struct {
 
 	pol    *policy.Engine
 	budget BudgetCounter
+	// subresources is this browser's ceiling on passive decoration GETs (see
+	// isPassiveSubresource); the engagement budget still charges every request.
+	subresources *subresourceBudget
 
 	// secretSource, when set, is the source passwordless login flows use to
 	// obtain an emailed link or OTP code.
@@ -150,7 +157,7 @@ func NewRodBrowser(opts Options) (Browser, error) {
 		l.Cleanup()
 		return nil, fmt.Errorf("browserrecon: connect: %w", err)
 	}
-	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget, secretSource: opts.SecretSource}
+	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget, secretSource: opts.SecretSource, subresources: newSubresourceBudgetFor(opts.Budget)}
 	// Fail closed: if the interceptor cannot be installed, nothing renders
 	// ungated.
 	if err := r.installHijack(); err != nil {
@@ -218,9 +225,81 @@ func (r *rodBrowser) newGatedPage(ctx context.Context) (*rod.Page, error) {
 	return page, nil
 }
 
+// renderIdleWindow is how long a rendered page's network must be quiet before
+// Render extracts the DOM; renderIdleCap bounds the total wait so one chatty page
+// (polling, long-poll, streaming) cannot stall the crawl.
+const (
+	renderIdleWindow = 500 * time.Millisecond
+	renderIdleCap    = 5 * time.Second
+)
+
+// settlingPage is the capability Render needs around a navigation: arm a
+// network-idle wait, then evaluate the DOM snapshot. rodSettlingPage adapts
+// *rod.Page; the interface exists so the ordering and the context bounds are
+// unit-testable without a real browser.
+type settlingPage interface {
+	// armIdleWait registers the network-idle listener under ctx and returns the
+	// function that blocks until the page has been quiet for d. It must be called
+	// BEFORE the navigation: rod counts only the requests announced after the
+	// listener is registered, so arming later leaves the document request and any
+	// bootstrap XHR issued while parsing invisible to the wait.
+	armIdleWait(ctx context.Context, d time.Duration) func()
+	evalSnapshot() (*proto.RuntimeRemoteObject, error)
+}
+
+// rodSettlingPage adapts a *rod.Page to settlingPage.
+type rodSettlingPage struct{ p *rod.Page }
+
+// armIdleWait binds rod's WaitRequestIdle to a clone of the page under ctx, so
+// the wait ends when ctx is cancelled or its deadline passes.
+func (r rodSettlingPage) armIdleWait(ctx context.Context, d time.Duration) func() {
+	return r.p.Context(ctx).WaitRequestIdle(d, nil, nil, nil)
+}
+
+func (r rodSettlingPage) evalSnapshot() (*proto.RuntimeRemoteObject, error) {
+	return r.p.Eval(renderSnapshotJS)
+}
+
+// renderSnapshotJS extracts everything Harvest needs from a settled page: anchor
+// hrefs as resolved absolute URLs (fragments included, so hash routes survive),
+// script srcs/bodies, localStorage and the form inventory.
+const renderSnapshotJS = `() => ({
+		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
+		scripts: Array.from(document.scripts).map(s => ({url: s.src, body: s.src ? '' : s.textContent})),
+		ls: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])),
+		forms: (` + formsJS + `)()
+	})`
+
+// renderSettled arms the network-idle wait, navigates, waits for load, lets the
+// network go quiet, and only then extracts the DOM. Arming before the navigation
+// is what makes the wait cover the whole page lifecycle: bootstrap XHRs start
+// while the document is still parsing and async route rendering continues after
+// the load event, and a listener armed after WaitLoad counts neither. The wait
+// is bounded — it runs on a context clone capped at renderIdleCap and derived
+// from ctx, so it also ends when ctx is cancelled — and a still-chatty page is
+// not an error: the snapshot proceeds with whatever has rendered. A navigation
+// or load failure aborts before any snapshot is taken.
+func renderSettled(ctx context.Context, p settlingPage, navigate, waitLoad func() error) (*proto.RuntimeRemoteObject, error) {
+	idleCtx, cancel := context.WithTimeout(ctx, renderIdleCap)
+	defer cancel()
+	settled := p.armIdleWait(idleCtx, renderIdleWindow)
+	if err := navigate(); err != nil {
+		return nil, err
+	}
+	if err := waitLoad(); err != nil {
+		return nil, err
+	}
+	settled()
+	return p.evalSnapshot()
+}
+
 // Render navigates to url and extracts links, inline scripts and session state.
-// Every network request the page makes is gated by the installed interceptor;
-// allowed requests are recorded and exposed via InterceptedRequests.
+// The DOM is extracted once the page's network has been quiet for
+// renderIdleWindow (bounded by renderIdleCap and ctx), with the idle listener
+// armed before the navigation so requests issued during parsing and SPA
+// bootstrap traffic after load are both captured. Every network request the page
+// makes is gated by the installed interceptor; allowed requests are recorded and
+// exposed via InterceptedRequests.
 func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	// Defense in depth: refuse an off-scope navigation target BEFORE opening the
 	// page. The Fetch interceptor gates every request, but Chrome can open a
@@ -251,19 +330,9 @@ func (r *rodBrowser) Render(ctx context.Context, url string) (Page, error) {
 	}
 	defer page.Close()
 
-	if err := page.Navigate(url); err != nil {
-		return nil, err
-	}
-	if err := page.WaitLoad(); err != nil {
-		return nil, err
-	}
 	out := &rodPage{}
-	res, err := page.Eval(`() => ({
-		links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href),
-		scripts: Array.from(document.scripts).map(s => ({url: s.src, body: s.src ? '' : s.textContent})),
-		ls: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])),
-		forms: (` + formsJS + `)()
-	})`)
+	res, err := renderSettled(ctx, rodSettlingPage{page},
+		func() error { return page.Navigate(url) }, page.WaitLoad)
 	if err != nil {
 		return nil, err
 	}

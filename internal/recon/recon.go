@@ -308,7 +308,10 @@ func (c *collector) probeHost(ctx context.Context, eng *httpengine.Engine, host,
 }
 
 var (
-	linkRe     = regexp.MustCompile(`(?i)\b(?:href|src|action)\s*=\s*["']([^"'#>\s]+)`)
+	// linkRe keeps '#' inside the captured value so a hash-router link
+	// (href="#/orders") is visible to Discover; the fragment is split off and
+	// recorded separately (see IsHashRoute), never fetched.
+	linkRe     = regexp.MustCompile(`(?i)\b(?:href|src|action)\s*=\s*["']([^"'>\s]+)`)
 	pathLitRe  = regexp.MustCompile("[\"'`](/[A-Za-z0-9_\\-./{}:$]*[A-Za-z0-9_\\-}])[\"'`]")
 	callArgRe  = regexp.MustCompile("(?:\\bfetch|\\baxios(?:\\.[A-Za-z]+)?)\\s*\\(\\s*[\"'`]([^\"'`\\s]+)[\"'`]")
 	genericRe  = regexp.MustCompile(`(?i)(?:api[_-]?key|secret|token|passwd|password)["']?\s*[:=]\s*["']([^"'\s]{8,})["']`)
@@ -382,14 +385,31 @@ func IsStaticAsset(u *url.URL) bool {
 	return staticAssetExts[strings.ToLower(path.Ext(u.Path))]
 }
 
+// IsHashRoute reports whether a URL fragment denotes a client-side (hash-router)
+// route. Hash routers spell a route as a path ("#/orders", "#!/search") and often
+// carry the route's own query inside the fragment ("#/search?q="). An in-page
+// anchor ("#top", "#section-1") only re-selects part of the same document, and a
+// bare root fragment ("/" or "!/") IS that document, so neither is a route. Both
+// crawlers (this one and browserrecon.Harvest) use this one predicate, so
+// "fragment route" means the same thing everywhere.
+func IsHashRoute(fragment string) bool {
+	switch fragment {
+	case "", "/", "!/":
+		return false
+	}
+	return strings.ContainsAny(fragment, "/?") || strings.HasPrefix(fragment, "!")
+}
+
 type item struct {
 	url   string
 	depth int
 }
 
 // Discover crawls startURLs (BFS, depth-limited) through the engine, so scope
-// policy applies to every fetch; blocked URLs are skipped. JS assets are
-// harvested for endpoints and secrets; apiSpecPath, if set, is merged in.
+// policy applies to every fetch; blocked URLs are skipped. Hash-router links
+// (href="#/orders") are recorded as fragment endpoints without being fetched.
+// JS assets are harvested for endpoints and secrets; apiSpecPath, if set, is
+// merged in.
 func Discover(ctx context.Context, eng *httpengine.Engine, startURLs []string, apiSpecPath string) (Surface, error) {
 	c := &collector{endpoints: map[string]bool{}, secrets: map[string]bool{}}
 	seen := map[string]bool{}
@@ -438,7 +458,24 @@ crawl:
 			if abs.Scheme != "http" && abs.Scheme != "https" {
 				continue
 			}
-			abs.Fragment = ""
+			// A hash-route fragment is a distinct client-side view of the same
+			// document, so it is recorded as its own endpoint but never fetched:
+			// the crawl URL keeps the fragment stripped (re-fetching the document
+			// would only burn budget). The recorded form is path[?query]#route — a
+			// valid relative reference, so url.Parse/ResolveReference and
+			// query-param extraction downstream keep working. EscapedFragment
+			// preserves the route's own percent-encoding, so an endpoint such as
+			// "/#/off?pct=100%25" still parses and a value containing an escaped
+			// "&" stays one parameter.
+			route := ""
+			if IsHashRoute(abs.Fragment) {
+				route = abs.EscapedFragment()
+			}
+			// A bare "#..." reference points at the CURRENT document (already
+			// crawled), so only its route is new surface — re-recording the
+			// document path itself would just add noise.
+			selfDoc := strings.HasPrefix(m[1], "#")
+			abs.Fragment, abs.RawFragment = "", ""
 			// Record same-origin links as endpoints. Anchor/form/src links are
 			// otherwise crawled but never surfaced, so an endpoint reachable only
 			// via <a href>/<form action> never reaches the attack surface. Keep
@@ -450,7 +487,12 @@ crawl:
 				if abs.RawQuery != "" {
 					ep += "?" + abs.RawQuery
 				}
-				c.endpoint(ep)
+				if !selfDoc {
+					c.endpoint(ep)
+				}
+				if route != "" {
+					c.endpoint(ep + "#" + route)
+				}
 			}
 			next := abs.String()
 			if seen[next] {

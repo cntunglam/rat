@@ -13,6 +13,14 @@ import (
 // are silently dropped (no error or marker is returned). It bounds how many pages one Harvest call will render.
 const maxHarvestPages = 50
 
+// maxFragmentRoutesPerPage bounds how many distinct client-side hash routes ONE
+// page adds to the render queue. Every recognized route is still recorded as an
+// endpoint — routes are real surface in a hash-routed SPA — and the cap bounds
+// the expensive part, so an anchor/link farm cannot spend the page budget on
+// fragment variants of one document. Only routes the crawl has not already seen
+// count toward the cap.
+const maxFragmentRoutesPerPage = 10
+
 type harvestItem struct {
 	url   string
 	depth int
@@ -21,8 +29,12 @@ type harvestItem struct {
 // Harvest renders each in-scope start URL, records the page's intercepted
 // XHR/fetch requests as endpoints (path[?query], matching recon.Discover's
 // form), follows same-origin in-scope links up to maxDepth (BFS, deduped,
-// bounded), and runs every loaded script through recon.HarvestScript. Pages
-// that fail to render are skipped; only context cancellation aborts.
+// bounded), and runs every loaded script through recon.HarvestScript. A link
+// whose fragment is a client-side hash route (recon.IsHashRoute) is a DISTINCT
+// crawl item: it is rendered as scheme://host/path#route, deduped on the
+// fragment-inclusive URL and recorded as path[?query]#route, so a hash-routed
+// SPA does not collapse to a single page. Pages that fail to render are
+// skipped; only context cancellation aborts.
 func Harvest(ctx context.Context, b Browser, startURLs []string, pol *policy.Engine, maxDepth int) (recon.Surface, error) {
 	var out recon.Surface
 	epSeen := map[string]bool{}
@@ -83,20 +95,46 @@ func Harvest(ctx context.Context, b Browser, startURLs []string, pol *policy.Eng
 		if it.depth >= maxDepth {
 			continue
 		}
+		fragRoutes := 0
 		for _, l := range page.Links() {
 			abs, ok := sameOriginRef(base, l, pol)
 			if !ok {
 				continue
 			}
-			abs.Fragment = ""
-			if !recon.IsStaticAsset(abs) {
-				addEP(abs.Path + querySuffix(abs))
+			// A same-origin link whose fragment is a hash route the page is not
+			// already on is a distinct client-side view: keep the fragment for the
+			// crawl URL and the recorded endpoint. EscapedFragment preserves the
+			// route's own percent-encoding, so the endpoint still parses and its
+			// query holds the parameters the app actually reads.
+			route := ""
+			if recon.IsHashRoute(abs.Fragment) && abs.Fragment != base.Fragment {
+				route = abs.EscapedFragment()
 			}
+			abs.Fragment, abs.RawFragment = "", ""
+			// path[?query]#route is a valid relative reference, so downstream
+			// url.Parse/ResolveReference and query-param extraction keep working.
+			ep := abs.Path + querySuffix(abs)
 			next := abs.String()
+			if route != "" {
+				ep += "#" + route
+				next += "#" + route
+			}
+			if !recon.IsStaticAsset(abs) {
+				addEP(ep)
+			}
 			if seen[next] {
 				continue
 			}
 			seen[next] = true
+			// Only a route the crawl has not seen counts toward the per-page cap,
+			// so repeated links to one route cannot use up the slots this page's
+			// other routes need.
+			if route != "" {
+				if fragRoutes >= maxFragmentRoutesPerPage {
+					continue
+				}
+				fragRoutes++
+			}
 			queue = append(queue, harvestItem{next, it.depth + 1})
 		}
 	}
