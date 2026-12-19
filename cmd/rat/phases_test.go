@@ -30,6 +30,7 @@ import (
 	"github.com/cntunglam/rat/internal/llm"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/recon"
 	"github.com/cntunglam/rat/internal/verifier"
 	"github.com/cntunglam/rat/internal/workspace"
 	"github.com/stretchr/testify/assert"
@@ -1655,6 +1656,57 @@ func TestRateLimitProposals_NoneWhenNoLogin(t *testing.T) {
 
 	assert.Nil(t, rateLimitProposals(cfg, pol, true /*browserRan*/))
 	assert.Empty(t, buf.String(), "no login configured is the common case: stay silent")
+}
+
+// The DOM-XSS driver must be aimed at the hash routes the discover crawl actually
+// found: a discovered fragment route carrying a query parameter becomes the
+// proposed target, and the hardcoded well-known seed is NOT proposed alongside it
+// (probing a route the app does not have wastes execute-phase browser renders).
+func TestDOMXSSProposals_TargetsDiscoveredFragmentRoutes(t *testing.T) {
+	pol := policy.New(config.Scope{InScope: []string{"app.example.com"}}, config.PolicyConfig{})
+	cfg := &config.Engagement{Targets: []string{"http://app.example.com"}}
+	surface := recon.Surface{Endpoints: []string{
+		"/#/lookup?term=cat", // a discovered client-side route with a param
+		"/api/users?id=1",    // a server path: no fragment sink to inject into
+		"/#/orders",          // a route with no param: nothing to inject into
+	}}
+
+	items := domXSSProposals(cfg, surface, pol, true /*browserRan*/)
+	require.Len(t, items, 1, "one probe per discovered route parameter")
+	it := items[0]
+	assert.Equal(t, "dom-xss", it.Class)
+	assert.Equal(t, browserrecon.DOMXSSCheckID, it.CheckID, "routed to the deterministic DOM-XSS executor")
+	assert.Equal(t, "http://app.example.com/#/lookup?term=", it.Target,
+		"the discovered route, its probed value left empty for the marked payload")
+	assert.Equal(t, "term", it.Param)
+	assert.False(t, it.Mutating)
+	assert.Equal(t, plan.StatusProposed, it.Status)
+	assert.True(t, plan.AutoApprovable(it), "read-class: the --all-safe sweep accepts it")
+	for _, got := range items {
+		assert.NotContains(t, got.Target, "/search", "the hardcoded fallback seed must not be proposed once a route was discovered")
+	}
+}
+
+// With nothing discovered — no endpoints at all, or none a fragment probe can use
+// — the well-known sink is still proposed, so an engagement whose crawl found no
+// hash route keeps its deterministic DOM-XSS coverage.
+func TestDOMXSSProposals_FallsBackToKnownSeedWhenNothingDiscovered(t *testing.T) {
+	pol := policy.New(config.Scope{InScope: []string{"app.example.com"}}, config.PolicyConfig{})
+	cfg := &config.Engagement{Targets: []string{"http://app.example.com"}}
+
+	for _, surface := range []recon.Surface{
+		{},
+		{Endpoints: []string{"/api/users?id=1", "/#/orders"}},
+	} {
+		items := domXSSProposals(cfg, surface, pol, true /*browserRan*/)
+		require.Len(t, items, 1, "endpoints=%v", surface.Endpoints)
+		assert.Equal(t, "http://app.example.com/#/search?q=", items[0].Target)
+		assert.Equal(t, "q", items[0].Param)
+		assert.Equal(t, browserrecon.DOMXSSCheckID, items[0].CheckID)
+	}
+
+	assert.Nil(t, domXSSProposals(cfg, recon.Surface{}, pol, false /*browserRan*/),
+		"no browser pass: no DOM-XSS item (the check needs a real browser)")
 }
 
 func TestResetRateLimitProposals_ProposesWhenReady(t *testing.T) {

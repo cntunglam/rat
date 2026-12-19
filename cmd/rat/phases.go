@@ -1039,22 +1039,23 @@ func csrfProposals(forms []browserrecon.Form, cookies []*http.Cookie, cfg *confi
 }
 
 // domXSSProposals deterministically proposes a non-mutating DOM-XSS check for each
-// well-known hash-routed fragment sink (e.g. #/search?q=) on every in-scope
-// target, but only when the discover browser pass ran (browserRan) — the DOM-XSS
-// check needs a real browser to render the page and observe sink execution, and
-// the execute browser is launched under the same conditions. The payload is a
+// hash-routed fragment sink on every in-scope target, but only when the discover
+// browser pass ran (browserRan) — the DOM-XSS check needs a real browser to render
+// the page and observe sink execution, and the execute browser is launched under
+// the same conditions. The sinks probed are the client-side routes the discover
+// crawl actually found in the surface (endpoints such as `/#/lookup?term=cat`), so
+// the driver aims at the app's own fragment sinks; the well-known `#/search?q=`
+// seed is used only when nothing was discovered. The payload is a
 // uniquely-marked, non-destructive marker (it sets a window global and nothing
 // else), so each item is Mutating:false and its class "dom-xss" is a read-class:
 // `approve --all-safe` accepts it (no explicit approval needed) and plan.Merge
-// dedups it against any model-proposed dom-xss item. Seeding the fragment sink
-// lets the DOM-XSS check reach hash-routed sinks such as the Angular
-// `#/search?q=` sink.
-func domXSSProposals(cfg *config.Engagement, pol *policy.Engine, browserRan bool) []plan.Item {
+// dedups it against any model-proposed dom-xss item.
+func domXSSProposals(cfg *config.Engagement, surface recon.Surface, pol *policy.Engine, browserRan bool) []plan.Item {
 	if !browserRan {
 		return nil
 	}
 	var out []plan.Item
-	for _, t := range browserrecon.DOMXSSTargets(cfg.Targets) {
+	for _, t := range browserrecon.DOMXSSTargets(cfg.Targets, surface.Endpoints...) {
 		// Scope-check the route base (scope is host-based; the fragment carries the
 		// SPA route, not a server path), so a fragment URL can't trip URL parsing.
 		scopeURL := t.URL
@@ -1430,10 +1431,11 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// switch-gated, mutating cross-origin replay. Never auto-approved.
 	merged = plan.Merge(merged, csrfProposals(rawBrowserForms, browserSession.Cookies, cfg, pol, browserRan))
 	// A03 DOM-XSS: when the browser pass ran, propose a non-mutating DOM-XSS check
-	// for each well-known hash-routed fragment sink (#/search?q=) on every in-scope
-	// target. Non-mutating read-class, so the --all-safe sweep accepts it.
+	// for each hash-routed fragment sink discovered in the surface (falling back to
+	// the well-known #/search?q= seed when none was found) on every in-scope target.
+	// Non-mutating read-class, so the --all-safe sweep accepts it.
 	// plan.Merge dedups so a re-run never double-adds it.
-	merged = plan.Merge(merged, domXSSProposals(cfg, pol, browserRan))
+	merged = plan.Merge(merged, domXSSProposals(cfg, surface, pol, browserRan))
 	// A07: when the browser pass ran AND allow_destructive is on, propose the
 	// switch-gated missing-rate-limit-reset item targeting the configured
 	// password-reset page. Its distinct class keeps it from colliding with the login
