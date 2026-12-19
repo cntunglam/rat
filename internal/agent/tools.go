@@ -1385,6 +1385,14 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if err := json.Unmarshal(tc.Args, &f); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
+		// Scope gate: a recorded finding must point at an in-scope endpoint.
+		// The check is policy-only (no request is sent); a harness without a
+		// policy engine skips it.
+		if a.pol != nil {
+			if d := a.pol.CheckScope(f.Endpoint); !d.Allowed {
+				return "", fmt.Errorf("record_finding refused: %s", d.Reason)
+			}
+		}
 		ev, cand := a.rawEvidenceFor(f)
 		if cand != nil {
 			// Proven side of the credibility gate: a finding backed by a
@@ -1402,6 +1410,9 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			// alias/case/whitespace variants of one class collapse onto a single
 			// store dedupe key instead of piling up as duplicate findings.
 			f.Class = plan.CanonClass(f.Class)
+			if n := a.unverifiedRecordCount(); n >= maxUnverifiedRecords {
+				return "", fmt.Errorf("record_finding refused: unverified record cap reached (%d in the review tier); run the native check that proves this finding instead", maxUnverifiedRecords)
+			}
 		}
 		// The caller only ever sees redacted evidence, so the stored evidence is
 		// the raw originals captured by the tools. Caller-supplied evidence and
@@ -1825,6 +1836,23 @@ func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {
 	fc := *f
 	fc.Evidence = redactEvidenceSlice(f.Evidence)
 	return marshal(&fc)
+}
+
+// maxUnverifiedRecords caps the unverified findings record_finding keeps in
+// the store (the review tier): beyond it, unverified records are refused, so
+// a caller cannot grow the report without bound with unproven claims.
+// Native-proven records are not capped.
+const maxUnverifiedRecords = 200
+
+// unverifiedRecordCount counts the unverified findings currently stored.
+func (a *Agent) unverifiedRecordCount() int {
+	n := 0
+	for _, f := range a.store.List() {
+		if f.Unverified {
+			n++
+		}
+	}
+	return n
 }
 
 // rawEvidenceFor returns the raw evidence to attach to f and the native

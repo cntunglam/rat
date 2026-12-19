@@ -357,3 +357,18 @@ func TestRecordFinding_ClassVariantsCollapseToOneProvenFinding(t *testing.T) {
 	assert.Contains(t, rep, "## Reported findings (1)")
 	assert.Contains(t, rep, "## Unresolved (manual review) (1)")
 }
+
+// m4 over the MCP surface (reviewer repro): record_finding refuses endpoints
+// that fail the policy scope check, so a client cannot fill the review tier
+// with off-scope records.
+func TestRecordFinding_OffScopeEndpointRejected(t *testing.T) {
+	srv := vulnerableIDOR(t)
+	e, err := NewEngagement(context.Background(), idorCfg(t, srv.URL))
+	require.NoError(t, err)
+	cs, _ := connectEngagement(t, e, "decline")
+
+	r := callTool(t, cs, "record_finding", recordArgs("https://not-in-scope.invalid/x/1"))
+	assert.True(t, r.IsError, "an off-scope endpoint must be refused")
+	assert.Contains(t, text(t, r), "out of scope")
+	assert.Empty(t, e.Store.List(), "a refused record must not be stored")
+}
