@@ -60,7 +60,20 @@ func redactedPartition(eng *Engagement) (reported, unresolved []finding.Finding)
 		all = eng.Store.List()
 	}
 	rep, unres := report.Partition(all)
-	return redactAll(rep), redactAll(unres)
+	// MCP mode runs no verify phase and never calls MarkActiveExcept, so a
+	// record_finding finding arrives Active=false — which report.Partition
+	// routes to the reported tier even when the credibility gate flagged it
+	// Unverified (no matching native candidate). The proven tier must never
+	// contain an unproven finding, so demote every Unverified finding here.
+	proven := make([]finding.Finding, 0, len(rep))
+	for _, f := range rep {
+		if f.Unverified {
+			unres = append(unres, f)
+			continue
+		}
+		proven = append(proven, f)
+	}
+	return redactAll(proven), redactAll(unres)
 }
 
 func redactAll(in []finding.Finding) []finding.Finding {

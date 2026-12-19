@@ -13,7 +13,7 @@ Fixed, first-party guidance for the agent driving this server. It contains no ta
 1. **Recon.** Call `recon` (or read `aipentest://surface`) to get endpoints, signals, and forms.
 2. **Triage the surface.** List the signals and decide which check each one calls for. Skip nothing silently.
 3. **Run the matching check** for each signal (see the tool map). One check per signal and parameter.
-4. **Read the evidence.** Read the returned evidence (or `aipentest://findings`) before concluding anything.
+4. **Record, then read the evidence.** When a check tool returns a finding, persist it with `record_finding` — endpoint and class exactly as the check reported them — before building the report. A finding that is never recorded never appears in `aipentest://findings` or `aipentest://report`. The server attaches the captured evidence itself and decides proven vs unverified; you cannot promote a finding by argument. Read the returned evidence (or `aipentest://findings`) before concluding anything.
 5. **Two-tier report.** Read `aipentest://report`: the proven tier and the review tier stay separate.
 
 ## Proven vs concern

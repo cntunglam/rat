@@ -52,6 +52,21 @@ type targetArgs struct {
 	Target string `json:"target" jsonschema:"absolute URL of an authenticated endpoint; must be in scope"`
 }
 
+// recordFindingArgs mirrors the fields the agent's record_finding tool def
+// exposes. It is deliberately typed, not a raw pass-through: the handler
+// re-marshals only these fields, so client-supplied trust fields (evidence,
+// unverified, verification, active, id) can never reach the store. The agent's
+// credibility gate (raw evidence re-attached, Unverified forced unless a
+// native endpoint+class candidate matches) stays the only source of proof.
+type recordFindingArgs struct {
+	Title       string `json:"title" jsonschema:"short human-readable finding title"`
+	Class       string `json:"class" jsonschema:"vulnerability class exactly as the check reported it, e.g. broken-access-control, sql-injection, reflected-xss"`
+	Severity    string `json:"severity" jsonschema:"severity: low, medium, high or critical"`
+	Endpoint    string `json:"endpoint" jsonschema:"absolute endpoint URL exactly as the check reported it"`
+	Consequence string `json:"consequence" jsonschema:"what an attacker gains from this issue"`
+	Remediation string `json:"remediation" jsonschema:"how to fix the issue"`
+}
+
 // refuseElicit is the elicit for non-destructive tools: their gates never reach
 // it, and if one ever did it would refuse.
 func refuseElicit(agent.GateRequest) (bool, error) { return false, nil }
@@ -192,6 +207,7 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[paramArgs](s, d, "test_open_redirect", "Test a query parameter for open redirect (GET).")
 	add[paramArgs](s, d, "test_crlf", "Test a query parameter for CRLF/header injection (GET).")
 	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET).")
+	add[recordFindingArgs](s, d, "record_finding", "Persist a finding returned by a check tool so it appears in aipentest://findings and aipentest://report. Pass the endpoint and class exactly as the check reported them: the server attaches the raw evidence it captured and keeps the finding proven only when a successful native check on the same endpoint and class backs it; anything else is stored unverified (review tier).")
 
 	if d.eng != nil && d.eng.Promptable {
 		registerConfigTools(s, d)
