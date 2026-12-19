@@ -2,9 +2,11 @@ package browserrecon
 
 import (
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/cntunglam/rat/internal/finding"
+	"github.com/cntunglam/rat/internal/recon"
 )
 
 // DOMXSSCheckID is the CheckID carried by a deterministic DOM-XSS plan item so the
@@ -27,24 +29,39 @@ type DOMXSSTarget struct {
 	Param string
 }
 
+// domXSSSeed is one (fragment route, query parameter) pair the driver probes:
+// route is the hash route with its query string (e.g. "/search?q=") and param
+// is the parameter inside that query whose value CheckDOMXSS replaces with the
+// uniquely-marked payload.
+type domXSSSeed struct{ route, param string }
+
 // domXSSFragmentSeeds are well-known hash-routed single-page-app routes that read
 // a parameter from the URL FRAGMENT and render it into the DOM — the classic
-// client-side DOM-XSS sink (e.g. OWASP Juice Shop's #/search?q=). Seeding these is
-// what lets the deterministic driver reach a fragment sink without the model
-// having to guess the exact route and parameter. The check itself is an oracle
-// (the unique marker either executes or it does not), so a seed that points at a
-// NON-vulnerable route simply yields no hit — it can never produce a false
-// positive.
-var domXSSFragmentSeeds = []struct{ route, param string }{
-	{"/search", "q"},
+// client-side DOM-XSS sink (e.g. OWASP Juice Shop's #/search?q=). They are the
+// FALLBACK ONLY: DOMXSSTargets uses them just when the crawlers discovered no
+// fragment route of their own, so a fresh engagement still probes the classic
+// sink instead of nothing. The check itself is an oracle (the unique marker
+// either executes or it does not), so a seed that points at a NON-vulnerable
+// route simply yields no hit — it can never produce a false positive.
+var domXSSFragmentSeeds = []domXSSSeed{
+	{"/search?q=", "q"},
 }
 
 // DOMXSSTargets returns the DOM-XSS probe targets for the given in-scope base
-// URLs: each base combined with every known fragment-sink seed, as a hash-routed
-// URL (base + "/#/<route>?<param>="). The empty parameter value is a placeholder;
-// CheckDOMXSS replaces it with the uniquely-marked payload at probe time. A base
-// that does not parse as a URL is skipped, and duplicate target URLs are deduped.
-func DOMXSSTargets(bases []string) []DOMXSSTarget {
+// URLs. The routes probed are the client-side hash routes the crawlers actually
+// discovered (discovered — endpoint strings such as "/#/search?q=cat" or
+// absolute URLs, each carrying a query parameter inside the fragment); the
+// hardcoded domXSSFragmentSeeds are used ONLY when nothing was discovered. Each
+// route is combined with every base as a hash-routed URL (base + "/#" + route).
+// The probed parameter's value is a placeholder; CheckDOMXSS replaces it with
+// the uniquely-marked payload at probe time, leaving the route's other observed
+// parameters intact so the view still renders. A base that does not parse as a
+// URL is skipped, and duplicate target URLs are deduped.
+func DOMXSSTargets(bases []string, discovered ...string) []DOMXSSTarget {
+	seeds := domXSSFragmentSeeds
+	if found := discoveredFragmentSeeds(discovered); len(found) > 0 {
+		seeds = found
+	}
 	var out []DOMXSSTarget
 	seen := map[string]bool{}
 	for _, b := range bases {
@@ -55,13 +72,63 @@ func DOMXSSTargets(bases []string) []DOMXSSTarget {
 		if _, err := url.Parse(base); err != nil {
 			continue
 		}
-		for _, s := range domXSSFragmentSeeds {
-			u := base + "/#" + s.route + "?" + s.param + "="
+		for _, s := range seeds {
+			u := base + "/#" + s.route
 			if seen[u] {
 				continue
 			}
 			seen[u] = true
 			out = append(out, DOMXSSTarget{URL: u, Param: s.param})
+		}
+	}
+	return out
+}
+
+// discoveredFragmentSeeds reduces crawler output to the (route, param) pairs a
+// DOM-XSS probe can drive. Only strings carrying a fragment that is a
+// client-side hash route (recon.IsHashRoute) WITH at least one query parameter
+// qualify — a route with no parameter has no injection point, and a plain
+// server path ("/api/users?id=1") is not a fragment sink. One seed is produced
+// per parameter name, with that parameter's value emptied and the route's other
+// observed parameters kept, so a route observed with several values yields one
+// probe each for its distinct parameters. The order is deterministic (input
+// order, parameter names sorted) and duplicates are dropped.
+func discoveredFragmentSeeds(items []string) []domXSSSeed {
+	var out []domXSSSeed
+	seen := map[domXSSSeed]bool{}
+	for _, item := range items {
+		i := strings.IndexByte(item, '#')
+		if i < 0 {
+			continue
+		}
+		fragment := item[i+1:]
+		if !recon.IsHashRoute(fragment) {
+			continue
+		}
+		routePath, rawQuery, _ := strings.Cut(fragment, "?")
+		vals, err := url.ParseQuery(rawQuery)
+		if err != nil || len(vals) == 0 {
+			continue
+		}
+		params := make([]string, 0, len(vals))
+		for p := range vals {
+			if strings.TrimSpace(p) != "" {
+				params = append(params, p)
+			}
+		}
+		sort.Strings(params)
+		for _, p := range params {
+			probe := make(url.Values, len(vals))
+			for name, vv := range vals {
+				probe[name] = vv
+			}
+			probe[p] = []string{""}
+			s := domXSSSeed{route: routePath + "?" + probe.Encode(), param: p}
+			if seen[s] {
+				continue
+			}
+			seen[s] = true
+			out = append(out, s)
 		}
 	}
 	return out
