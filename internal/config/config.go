@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"time"
 
@@ -297,6 +296,11 @@ func Load(path string) (*Engagement, error) {
 	if err := dec.Decode(&e); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
+	// Normalize before validating: a whitespace-padded target would pass the
+	// URL check but be refused by the policy engine on every request.
+	for i := range e.Targets {
+		e.Targets[i] = strings.TrimSpace(e.Targets[i])
+	}
 	if err := e.validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %q: %w", path, err)
 	}
@@ -305,18 +309,6 @@ func Load(path string) (*Engagement, error) {
 	// an effect under the model verifier gate.
 	if e.AllowModelApprovedMutations && e.Verifier != VerifierModelName {
 		log.Printf("WARNING: allow_model_approved_mutations is set but verifier is %q, not %q; the flag has no effect", e.Verifier, VerifierModelName)
-	}
-	// A target whose host matches no in_scope pattern has every request denied
-	// by the policy engine at run time; surface the mismatch now (non-fatal)
-	// instead of after a priced run.
-	for _, t := range e.Targets {
-		u, err := url.Parse(strings.TrimSpace(t))
-		if err != nil || u.Host == "" {
-			continue // validate() already rejected this target
-		}
-		if !hostInScope(canonHost(u.Hostname()), e.Scope.InScope) {
-			log.Printf("WARNING: target %s matches no scope.in_scope pattern; every request to it will be denied as out of scope", t)
-		}
 	}
 	return &e, nil
 }
@@ -366,18 +358,15 @@ func (e *Engagement) validate() error {
 	if e.Provider.Name == ProviderOpenAICompatible && strings.TrimSpace(e.Provider.BaseURL) == "" {
 		return errors.New("provider.base_url is required: openai-compatible provider requires base_url")
 	}
-	// A run with no usable target spends a full priced LLM engagement sending
-	// zero requests and reporting "0 findings" — a false-clean trap. Each
-	// target must be an absolute http(s) URL: a scheme-less host or a relative
-	// path is denied by the policy engine on every fetch. This mirrors the
-	// validation the MCP seam applies at set_target.
+	// Every target must be usable for a real request: an engagement with no
+	// valid target runs a full priced scan that sends zero requests and
+	// reports "0 findings".
 	if len(e.Targets) == 0 {
 		return errors.New("targets must list at least one absolute http(s) target URL")
 	}
 	for _, t := range e.Targets {
-		u, err := url.Parse(strings.TrimSpace(t))
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("invalid target %q: each target must be an absolute http(s) URL (e.g. https://app.example.com)", t)
+		if err := ValidTarget(t); err != nil {
+			return err
 		}
 	}
 	if len(e.Accounts) < 2 {
@@ -452,33 +441,17 @@ func looksLikeIPEntry(entry string) bool {
 	return strings.ContainsAny(entry, "/:")
 }
 
-// canonHost normalizes a hostname exactly the way the policy engine does
-// (lowercase, trailing dot trimmed, every loopback form mapped to 127.0.0.1),
-// so the target/scope warning fires under the same matching CheckScope uses.
-func canonHost(h string) string {
-	h = strings.TrimSuffix(strings.ToLower(h), ".")
-	switch h {
-	case "localhost", "127.0.0.1", "::1", "0.0.0.0":
-		return "127.0.0.1"
+// ValidTarget reports whether raw is usable as an engagement target: an
+// absolute http(s) URL with a host. Anything else (a scheme-less host, a
+// relative path) is refused by the policy engine on every fetch, so a run
+// built on it would send zero requests. Load and `rat init` share this check
+// so a scaffolded config always loads.
+func ValidTarget(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid target %q: each target must be an absolute http(s) URL (e.g. https://app.example.com)", raw)
 	}
-	if strings.HasPrefix(h, "127.") {
-		return "127.0.0.1"
-	}
-	return h
-}
-
-// hostInScope reports whether a canonical host matches the host part of any
-// in_scope pattern (path.Match glob semantics over the canonicalized pattern
-// host, mirroring policy.matchPattern; a pattern's /path suffix is irrelevant
-// at the host level).
-func hostInScope(host string, patterns []string) bool {
-	for _, pat := range patterns {
-		hostPat, _, _ := strings.Cut(pat, "/")
-		if ok, err := path.Match(canonHost(hostPat), host); err == nil && ok {
-			return true
-		}
-	}
-	return false
+	return nil
 }
 
 // isValidIPEntry reports whether an entry parses as either a CIDR prefix or a

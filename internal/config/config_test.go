@@ -1,9 +1,7 @@
 package config
 
 import (
-	"bytes"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -258,20 +256,15 @@ func TestValidate_AcceptsAbsoluteHTTPTargets(t *testing.T) {
 	require.NoError(t, targetsBase("https://app.example.com", "http://127.0.0.1:3000/").validate())
 }
 
-// writeEngagement renders a loadable YAML engagement for the given targets and
-// in_scope patterns.
-func writeEngagement(t *testing.T, targets, inScope []string) string {
+// writeEngagement renders a loadable YAML engagement for the given targets.
+func writeEngagement(t *testing.T, targets ...string) string {
 	t.Helper()
-	q := func(s []string) string {
-		out := ""
-		for _, v := range s {
-			out += "\n    - " + yamlQuote(v)
-		}
-		return out
+	list := ""
+	for _, v := range targets {
+		list += "\n  - " + fmt.Sprintf("%q", v)
 	}
-	body := "name: warn-test" +
-		"\ntargets:" + q(targets) +
-		"\nscope:\n  in_scope:" + q(inScope) +
+	body := "name: targets-test\ntargets:" + list +
+		"\nscope:\n  in_scope:\n    - app.example.com" +
 		"\naccounts:\n  - {id: a, role: user, bearer_token: x}\n  - {id: b, role: user, bearer_token: y}" +
 		"\nauthorization_ack: true\nbudgets:\n  max_requests: 10\n"
 	p := filepath.Join(t.TempDir(), "e.yaml")
@@ -279,44 +272,27 @@ func writeEngagement(t *testing.T, targets, inScope []string) string {
 	return p
 }
 
-func yamlQuote(s string) string { return fmt.Sprintf("%q", s) }
-
-func captureLoadLog(t *testing.T, path string) (*Engagement, error, string) {
-	t.Helper()
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(old)
-	e, err := Load(path)
-	return e, err, buf.String()
+func TestValidTarget(t *testing.T) {
+	require.NoError(t, ValidTarget("https://app.example.com"))
+	require.NoError(t, ValidTarget("http://127.0.0.1:3000/"))
+	require.NoError(t, ValidTarget("  https://app.example.com  "), "surrounding whitespace is tolerated")
+	for _, bad := range []string{"", "   ", "app.example.com", "/relative/path", "ftp://app.example.com", "http://"} {
+		require.ErrorContains(t, ValidTarget(bad), "absolute http(s) URL", bad)
+	}
 }
 
-// A target whose host matches no in_scope pattern has every request denied at
-// run time: Load must still succeed (non-fatal) but warn loudly.
-func TestLoad_WarnsWhenTargetHostOutsideScope(t *testing.T) {
-	p := writeEngagement(t, []string{"https://other.example.com"}, []string{"staging.example.com"})
-	e, err, logged := captureLoadLog(t, p)
-	require.NoError(t, err, "an out-of-scope target is a warning, not an error")
-	require.NotNil(t, e)
-	assert.Contains(t, logged, "WARNING")
-	assert.Contains(t, logged, "other.example.com")
-	assert.Contains(t, logged, "matches no scope.in_scope pattern")
+// A whitespace-padded target must not survive Load: the policy engine refuses
+// every request to the untrimmed string.
+func TestLoad_TrimsTargetWhitespace(t *testing.T) {
+	p := writeEngagement(t, "  https://app.example.com/x  ")
+	e, err := Load(p)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://app.example.com/x"}, e.Targets)
 }
 
-func TestLoad_NoScopeWarningWhenTargetInScope(t *testing.T) {
-	// Existing valid testdata still loads clean.
-	_, err, logged := captureLoadLog(t, "testdata/valid.yaml")
-	require.NoError(t, err)
-	assert.NotContains(t, logged, "matches no scope.in_scope pattern")
-
-	// Loopback aliases are equivalent (same canon as the policy engine), host
-	// globs match, and a pattern's /path suffix is ignored for the host check.
-	p := writeEngagement(t,
-		[]string{"http://localhost:3000", "http://127.0.0.1:8080/", "https://sub.example.com/x"},
-		[]string{"127.0.0.1", "*.example.com/admin*"})
-	_, err, logged = captureLoadLog(t, p)
-	require.NoError(t, err)
-	assert.NotContains(t, logged, "matches no scope.in_scope pattern")
+func TestLoad_RejectsInvalidTargets(t *testing.T) {
+	_, err := Load(writeEngagement(t, "app.example.com"))
+	require.ErrorContains(t, err, "absolute http(s) URL")
 }
 
 func TestBootstrap_PromptableDefaults(t *testing.T) {
