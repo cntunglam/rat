@@ -39,8 +39,12 @@ type Options struct {
 	// Pol is the policy engine every intercepted request is gated against. It is
 	// required: a nil policy fails closed and NewRodBrowser returns an error.
 	Pol *policy.Engine
-	// Budget is the per-engagement request budget every allowed request is
-	// charged against. It is required: a nil budget fails closed.
+	// Budget is the per-engagement request budget every application-surface
+	// request (Document/XHR/Fetch/Script) is charged against. It is required: a
+	// nil budget fails closed. Passive subresources (image/font/stylesheet/
+	// media) are charged to a separate browser-only subresource budget sized
+	// from this budget's maximum, so rendering asset-heavy pages cannot starve
+	// the execute-phase checks.
 	Budget BudgetCounter
 	// SecretSource is the source passwordless login flows use to obtain an
 	// emailed link or OTP code. Optional.
@@ -74,6 +78,10 @@ type rodBrowser struct {
 
 	pol    *policy.Engine
 	budget BudgetCounter
+	// subresources bounds the passive subresources (image/font/stylesheet/media)
+	// this browser may fetch; charged instead of the engagement budget so a
+	// decoration-heavy page cannot starve the execute-phase deterministic checks.
+	subresources *subresourceBudget
 
 	// secretSource, when set, is the source passwordless login flows use to
 	// obtain an emailed link or OTP code.
@@ -150,7 +158,7 @@ func NewRodBrowser(opts Options) (Browser, error) {
 		l.Cleanup()
 		return nil, fmt.Errorf("browserrecon: connect: %w", err)
 	}
-	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget, secretSource: opts.SecretSource}
+	r := &rodBrowser{browser: b, launcher: l, pol: opts.Pol, budget: opts.Budget, secretSource: opts.SecretSource, subresources: newSubresourceBudgetFor(opts.Budget)}
 	// Fail closed: if the interceptor cannot be installed, nothing renders
 	// ungated.
 	if err := r.installHijack(); err != nil {
