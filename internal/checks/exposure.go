@@ -62,20 +62,40 @@ func IsSensitiveExposurePath(rawURL string) bool {
 
 // ExposureTargets returns the deduped, sorted set of absolute URLs to probe for
 // unauthenticated exposure: every discovered endpoint whose path is sensitive,
-// plus the seed paths resolved against each base target. A base with no host is
-// retried with an http:// scheme so a schemeless "host:port" target still seeds.
+// plus the seed paths resolved against each base target. Discovered endpoints
+// are recorded by recon as hostless relative paths ("/admin/config"); each is
+// resolved against every base with ResolveReference — the same join the seeds
+// use — because the scope/policy gate denies hostless URLs, so passing a
+// relative endpoint through verbatim would silently drop every discovered
+// privileged endpoint from the sweep. Endpoints that are already absolute
+// (scheme and host) are kept verbatim. A base with no host is retried with an
+// http:// scheme so a schemeless "host:port" target still resolves.
 func ExposureTargets(endpoints, bases []string) []string {
-	set := map[string]bool{}
-	for _, e := range endpoints {
-		if IsSensitiveExposurePath(e) {
-			set[strings.TrimSpace(e)] = true
+	parsed := make([]*url.URL, 0, len(bases))
+	for _, b := range bases {
+		if base := parseBase(b); base != nil {
+			parsed = append(parsed, base)
 		}
 	}
-	for _, b := range bases {
-		base := parseBase(b)
-		if base == nil {
+	set := map[string]bool{}
+	for _, e := range endpoints {
+		e = strings.TrimSpace(e)
+		if !IsSensitiveExposurePath(e) {
 			continue
 		}
+		ref, err := url.Parse(e)
+		if err != nil {
+			continue
+		}
+		if ref.Scheme != "" && ref.Host != "" {
+			set[e] = true // already absolute: kept verbatim
+			continue
+		}
+		for _, base := range parsed {
+			set[base.ResolveReference(ref).String()] = true
+		}
+	}
+	for _, base := range parsed {
 		for _, p := range sensitiveSeedPaths {
 			ref, err := url.Parse(p)
 			if err != nil {

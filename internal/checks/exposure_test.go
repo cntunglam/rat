@@ -89,6 +89,51 @@ func TestExposureTargets_SchemelessBase(t *testing.T) {
 	}
 }
 
+// TestExposureTargets_RelativeEndpointsResolvedAgainstBases: recon records
+// endpoints as hostless relative paths; every sensitive one must be resolved
+// against each base (the policy gate denies hostless URLs, so passing them
+// through verbatim silently drops every discovered privileged endpoint from
+// the sweep), with absolute results deduped.
+func TestExposureTargets_RelativeEndpointsResolvedAgainstBases(t *testing.T) {
+	endpoints := []string{
+		"/admin/config",              // recon-shaped relative sensitive endpoint
+		"/admin/config",              // duplicate: deduped
+		"/rest/products/search",      // public relative: dropped
+		"https://other.test/metrics", // absolute: kept verbatim
+	}
+	bases := []string{"https://app.test", "https://app.test"} // duplicate base: deduped
+	got := ExposureTargets(endpoints, bases)
+
+	n := 0
+	for _, u := range got {
+		if u == "/admin/config" {
+			t.Errorf("hostless relative endpoint leaked through verbatim: %v", got)
+		}
+		if u == "https://app.test/admin/config" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("resolved relative endpoint appears %d times, want exactly 1; got %v", n, got)
+	}
+	if !contains(got, "https://other.test/metrics") {
+		t.Errorf("absolute endpoint must be kept verbatim; got %v", got)
+	}
+	if contains(got, "https://app.test/rest/products/search") {
+		t.Errorf("public relative endpoint must not enter the sweep; got %v", got)
+	}
+}
+
+// TestExposureTargets_RelativeWithoutBaseDropped: with no resolvable base a
+// relative endpoint cannot become an absolute URL; it must be dropped rather
+// than emitted hostless (the policy gate denies hostless URLs anyway).
+func TestExposureTargets_RelativeWithoutBaseDropped(t *testing.T) {
+	got := ExposureTargets([]string{"/admin/config"}, nil)
+	if len(got) != 0 {
+		t.Errorf("expected no targets without a base, got %v", got)
+	}
+}
+
 func contains(xs []string, v string) bool {
 	for _, x := range xs {
 		if x == v {

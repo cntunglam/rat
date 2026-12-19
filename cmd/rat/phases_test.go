@@ -2148,6 +2148,33 @@ func TestRunPostureChecks_PerCheckChildSpan(t *testing.T) {
 	require.Positive(t, findings, "the probe is missing security headers, so findings must be recorded")
 }
 
+// TestExposureProposals_RelativeEndpointYieldsAbsoluteItem: a recon-shaped
+// RELATIVE sensitive endpoint must yield exactly one proposed
+// missing-authentication plan item with an absolute Target. Pre-fix the hostless
+// URL was denied by the policy gate and silently dropped, so discovered
+// privileged endpoints never reached the deterministic exposure sweep.
+func TestExposureProposals_RelativeEndpointYieldsAbsoluteItem(t *testing.T) {
+	pol := policy.New(config.Scope{InScope: []string{"app.test"}}, config.PolicyConfig{})
+	surface := recon.Surface{Endpoints: []string{"/admin/config", "/admin/config"}}
+
+	items := exposureProposals(surface, []string{"https://app.test"}, pol)
+
+	var resolved []plan.Item
+	for _, it := range items {
+		u, err := url.Parse(it.Target)
+		require.NoError(t, err)
+		assert.NotEmpty(t, u.Host, "every proposed exposure target must be absolute: %q", it.Target)
+		if it.Target == "https://app.test/admin/config" {
+			resolved = append(resolved, it)
+		}
+	}
+	require.Len(t, resolved, 1, "exactly one item for the resolved relative endpoint")
+	assert.Equal(t, "missing-authentication", resolved[0].Class)
+	assert.Equal(t, checks.UnauthExposureCheckID, resolved[0].CheckID)
+	assert.False(t, resolved[0].Mutating)
+	assert.Equal(t, plan.StatusProposed, resolved[0].Status)
+}
+
 // TestExposureProposals_SkipsSoft404Hosts: endpoints on a host recon flagged
 // Soft404 must not be proposed at all — the host answers 200 for everything, so
 // the sweep would only produce false leads. Pre-fix every seed path on such a
