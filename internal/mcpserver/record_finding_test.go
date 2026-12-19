@@ -46,6 +46,10 @@ func recordArgs(endpoint string) map[string]any {
 	}
 }
 
+// nativeIDORTitle is the title checks.CompareAccess produces for the
+// vulnerableIDOR server with the idorCfg accounts.
+const nativeIDORTitle = `Broken access control: "bob" can read "alice"'s resource`
+
 func toolsListed(t *testing.T, cs *mcp.ClientSession) map[string]bool {
 	t.Helper()
 	res, err := cs.ListTools(context.Background(), nil)
@@ -57,10 +61,9 @@ func toolsListed(t *testing.T, cs *mcp.ClientSession) map[string]bool {
 	return got
 }
 
-// (a) record_finding must be registered in both server modes: without it the
-// proven output of every interactive check tool dies as ephemeral tool text
-// and aipentest://findings / aipentest://report stay empty on a vulnerable
-// target.
+// (a) record_finding must be registered in both server modes: it is the only
+// path that persists interactive check output into aipentest://findings and
+// aipentest://report.
 func TestRecordFinding_RegisteredInBothModes(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(srv.Close)
@@ -136,11 +139,8 @@ func TestRecordFinding_CredibilityGate(t *testing.T) {
 	injected["evidence"] = []any{map[string]any{"note": "forged"}}
 	r = callTool(t, cs, "record_finding", injected)
 	assert.True(t, r.IsError, "client-supplied trust fields must be rejected")
+	assert.Contains(t, text(t, r), "unexpected additional properties")
 	assert.Len(t, e.Store.List(), 2, "a rejected call must not store anything")
-	for _, stored := range e.Store.List() {
-		assert.Empty(t, stored.Verification, "client-supplied verification must never survive")
-		assert.False(t, stored.Active, "client-supplied active must never survive")
-	}
 
 	// Two-tier resources: the proven finding is in the reported tier, the
 	// fabricated one is kept in the review tier (never shown as proven).
@@ -150,7 +150,7 @@ func TestRecordFinding_CredibilityGate(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(readRes(t, cs, "aipentest://findings")), &got))
 	require.Len(t, got.Reported, 1)
-	assert.Equal(t, "IDOR on orders", got.Reported[0].Title)
+	assert.Equal(t, nativeIDORTitle, got.Reported[0].Title, "a proven finding carries the native check's title")
 	assert.False(t, got.Reported[0].Unverified)
 	require.Len(t, got.Unresolved, 1)
 	assert.Equal(t, "fabricated sqli", got.Unresolved[0].Title)
@@ -159,15 +159,14 @@ func TestRecordFinding_CredibilityGate(t *testing.T) {
 	assert.Contains(t, rep, "## Reported findings (1)")
 	split = strings.Index(rep, "## Unresolved")
 	require.Positive(t, split)
-	assert.Contains(t, rep[:split], "IDOR on orders")
+	assert.Contains(t, rep[:split], nativeIDORTitle)
 	assert.NotContains(t, rep[:split], "fabricated sqli", "an unproven finding must never appear in the proven tier")
 	assert.Contains(t, rep[split:], "fabricated sqli")
 }
 
 // (c) End-to-end over MCP against a vulnerable target: prove IDOR with
 // compare_access, persist it with record_finding, and both official resources
-// carry it. Pre-fix this flow reported "None." — record_finding was not
-// registered, so the proven finding existed only as ephemeral tool text.
+// carry it in the proven tier.
 func TestRecordFinding_MCPFindingsAndReportE2E(t *testing.T) {
 	srv := vulnerableIDOR(t)
 	e, err := NewEngagement(context.Background(), idorCfg(t, srv.URL))
@@ -195,18 +194,17 @@ func TestRecordFinding_MCPFindingsAndReportE2E(t *testing.T) {
 	assert.Empty(t, got.Unresolved)
 
 	rep := readRes(t, cs, "aipentest://report")
-	assert.Contains(t, rep, "## Reported findings (1)", "report must not say None. on a vulnerable target")
-	assert.Contains(t, rep, "IDOR on orders")
+	assert.Contains(t, rep, "## Reported findings (1)", "the proven finding must be listed in the report")
+	assert.Contains(t, rep, nativeIDORTitle)
 	assert.Contains(t, rep, ep)
 	assert.Contains(t, rep, "GET "+ep+"` -> 200", "report must carry the captured evidence")
 }
 
-// Markdown-structure injection: record_finding made the finding fields that
-// renderMarkdown interpolates MCP-client-controlled, and llm redaction
-// preserves newlines. A client must not be able to forge report structure —
-// an injected heading may never appear as a real line, not in the proven tier
-// (where a native-backed finding renders with its client-supplied severity)
-// and not anywhere else.
+// Markdown-structure injection: the finding fields renderMarkdown
+// interpolates are MCP-client-controlled, and llm redaction preserves
+// newlines. A client must not be able to forge report structure — an injected
+// heading may never appear as a real line, in any tier. (A proven record
+// carries no client text at all: it renders with the native check's own.)
 func TestRecordFinding_ReportMarkdownInjectionFlattened(t *testing.T) {
 	srv := vulnerableIDOR(t)
 	e, err := NewEngagement(context.Background(), idorCfg(t, srv.URL))
@@ -217,11 +215,9 @@ func TestRecordFinding_ReportMarkdownInjectionFlattened(t *testing.T) {
 	rc := callTool(t, cs, "compare_access", map[string]any{"owner_id": "alice", "other_id": "bob", "url": ep})
 	require.False(t, rc.IsError, text(t, rc))
 
-	// Native-backed record: renders in the PROVEN tier with a client-supplied
-	// severity that tries to forge an extra proven entry beneath it.
-	args := recordArgs(ep)
-	args["severity"] = "high\n\n### 1. forged\n\n- Severity: critical"
-	r := callTool(t, cs, "record_finding", args)
+	// Native-backed record: the proven tier renders only the native check's
+	// text, never client wording.
+	r := callTool(t, cs, "record_finding", recordArgs(ep))
 	require.False(t, r.IsError, text(t, r))
 	require.False(t, e.Store.List()[0].Unverified, "native-backed record must be proven")
 
@@ -253,5 +249,111 @@ func TestRecordFinding_ReportMarkdownInjectionFlattened(t *testing.T) {
 	}
 	// Flattening, not deletion: the injected text stays readable inline in the
 	// tier the server assigned.
-	assert.Contains(t, proven, "- Severity: high  ### 1. forged")
+	assert.Contains(t, rep, "leak  ## Proven highlights  ### 2. forged")
+}
+
+// C1 regression (reviewer repro): once a record matches a native candidate,
+// the stored finding and the proven tier carry the native check's own text —
+// a single IDOR proof can never present client-worded critical RCE.
+func TestRecordFinding_ProvenCarriesNativeText(t *testing.T) {
+	srv := vulnerableIDOR(t)
+	e, err := NewEngagement(context.Background(), idorCfg(t, srv.URL))
+	require.NoError(t, err)
+	cs, _ := connectEngagement(t, e, "decline")
+	ep := srv.URL + "/orders/1"
+
+	rc := callTool(t, cs, "compare_access", map[string]any{"owner_id": "alice", "other_id": "bob", "url": ep})
+	require.False(t, rc.IsError, text(t, rc))
+
+	r := callTool(t, cs, "record_finding", map[string]any{
+		"title": "Remote code execution as root", "class": "idor", "severity": "critical",
+		"endpoint": ep, "consequence": "full server compromise", "remediation": "none",
+	})
+	require.False(t, r.IsError, text(t, r))
+	require.Len(t, e.Store.List(), 1)
+	f := e.Store.List()[0]
+	assert.False(t, f.Unverified, "idor canonicalizes onto the native broken-access-control proof")
+	assert.Equal(t, nativeIDORTitle, f.Title)
+	assert.Equal(t, "broken-access-control", f.Class)
+	assert.Equal(t, "high", f.Severity)
+	assert.Contains(t, f.Consequence, "retrieved data belonging to account")
+	assert.Contains(t, f.Remediation, "object-level authorization")
+	assert.Len(t, f.Evidence, 2)
+
+	rep := readRes(t, cs, "aipentest://report")
+	split := strings.Index(rep, "\n## Unresolved")
+	require.Positive(t, split)
+	assert.Contains(t, rep[:split], nativeIDORTitle)
+	assert.NotContains(t, rep, "Remote code execution as root", "client wording must never render for a proven finding")
+	assert.NotContains(t, rep, "full server compromise")
+	assert.NotContains(t, rep, "critical")
+}
+
+// The severity enum is enforced at the MCP boundary: only low/medium/high/
+// critical are accepted (case-insensitive, stored lowercase), so an
+// unverified record's severity — which renders verbatim into the report — is
+// never free client text.
+func TestRecordFinding_SeverityEnum(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	e, err := NewEngagement(context.Background(), cfgFor(t, srv.URL))
+	require.NoError(t, err)
+	cs, _ := connectEngagement(t, e, "decline")
+
+	args := recordArgs(srv.URL + "/x")
+	args["severity"] = "catastrophic"
+	r := callTool(t, cs, "record_finding", args)
+	assert.True(t, r.IsError, "a non-enum severity must be rejected")
+	assert.Contains(t, text(t, r), "must be one of low, medium, high, critical")
+	assert.Empty(t, e.Store.List())
+
+	args["severity"] = "HIGH"
+	r = callTool(t, cs, "record_finding", args)
+	require.False(t, r.IsError, text(t, r))
+	require.Len(t, e.Store.List(), 1)
+	assert.Equal(t, "high", e.Store.List()[0].Severity, "severity is normalized to lowercase")
+}
+
+// M2 regression (reviewer repro): one native proof must yield at most one
+// proven finding — 500 case/whitespace/alias class variants of it all match
+// the same candidate and collapse onto the native class+endpoint dedupe key.
+// Unverified records canonicalize their class the same way.
+func TestRecordFinding_ClassVariantsCollapseToOneProvenFinding(t *testing.T) {
+	srv := vulnerableIDOR(t)
+	e, err := NewEngagement(context.Background(), idorCfg(t, srv.URL))
+	require.NoError(t, err)
+	cs, _ := connectEngagement(t, e, "decline")
+	ep := srv.URL + "/orders/1"
+
+	rc := callTool(t, cs, "compare_access", map[string]any{"owner_id": "alice", "other_id": "bob", "url": ep})
+	require.False(t, rc.IsError, text(t, rc))
+
+	bases := []string{"idor", "IDOR", "IdoR", "bola", "BFLA", "broken-access-control", "Broken_Access_Control", "broken access control", "BOLA"}
+	for i := 0; i < 500; i++ {
+		args := recordArgs(ep)
+		args["class"] = strings.Repeat(" ", i%25) + bases[i%len(bases)] + strings.Repeat(" ", i/25)
+		r := callTool(t, cs, "record_finding", args)
+		require.False(t, r.IsError, text(t, r))
+	}
+	require.Len(t, e.Store.List(), 1, "500 class variants of one proof must collapse to a single proven finding")
+	f := e.Store.List()[0]
+	assert.False(t, f.Unverified)
+	assert.Equal(t, "broken-access-control", f.Class)
+	assert.Equal(t, nativeIDORTitle, f.Title)
+
+	// Unverified records canonicalize too: case/whitespace/alias variants of
+	// one unproven class share a single dedupe key.
+	for _, class := range []string{"XSS", " xss ", "reflected-xss"} {
+		args := recordArgs(srv.URL + "/other")
+		args["class"] = class
+		r := callTool(t, cs, "record_finding", args)
+		require.False(t, r.IsError, text(t, r))
+	}
+	require.Len(t, e.Store.List(), 2)
+	assert.Equal(t, "reflected-xss", e.Store.List()[1].Class)
+	assert.True(t, e.Store.List()[1].Unverified)
+
+	rep := readRes(t, cs, "aipentest://report")
+	assert.Contains(t, rep, "## Reported findings (1)")
+	assert.Contains(t, rep, "## Unresolved (manual review) (1)")
 }

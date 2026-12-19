@@ -87,9 +87,11 @@ func TestRun_ScriptedCompareThenRecordProducesFinding(t *testing.T) {
 	)
 	require.NoError(t, e.agent(p, config.Budgets{}).Run(context.Background()))
 	require.Len(t, e.store.List(), 1)
-	assert.Equal(t, "IDOR", e.store.List()[0].Title)
+	// Backed by a successful native check (compare_access) => verified, and the
+	// stored finding carries the NATIVE check's text, never the model's.
+	assert.Equal(t, `Broken access control: "bob" can read "alice"'s resource`, e.store.List()[0].Title)
+	assert.Equal(t, "high", e.store.List()[0].Severity)
 	assert.NotEmpty(t, e.store.List()[0].Evidence)
-	// Backed by a successful native check (compare_access) => verified.
 	assert.False(t, e.store.List()[0].Unverified)
 }
 

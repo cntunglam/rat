@@ -191,8 +191,10 @@ func TestE2E_IDORProducesReportWithVerifiedEvidenceAndNegativeControl(t *testing
 
 	md, err := os.ReadFile(filepath.Join(out, "report.md"))
 	require.NoError(t, err)
-	assert.Contains(t, string(md), "IDOR on invoices")
-	assert.Contains(t, string(md), "read other customers' invoices")
+	// A proven finding carries the native check's own title and text, never the
+	// model's wording.
+	assert.Contains(t, string(md), `Broken access control: "bob" can read "alice"'s resource`)
+	assert.Contains(t, string(md), "retrieved data belonging to account")
 
 	fs := readFindings(t, out)
 

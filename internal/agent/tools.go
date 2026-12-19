@@ -1385,15 +1385,29 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if err := json.Unmarshal(tc.Args, &f); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
-		// The model only ever sees redacted evidence, so the stored evidence is
-		// the raw originals captured by the tools. Model-supplied evidence and
-		// the model-supplied Unverified flag are never accepted.
-		ev, native := a.rawEvidenceFor(f)
+		ev, cand := a.rawEvidenceFor(f)
+		if cand != nil {
+			// Proven side of the credibility gate: a finding backed by a
+			// successful endpoint- and class-matched native check carries the
+			// native check's own text — title, class, severity, consequence,
+			// remediation and endpoint. Caller-supplied wording is discarded, so
+			// an IDOR proof can never be dressed up as (say) a critical RCE in
+			// the reported tier.
+			f.Title, f.Class, f.Severity = cand.Title, cand.Class, cand.Severity
+			f.Consequence, f.Remediation = cand.Consequence, cand.Remediation
+			f.Endpoint = cand.Endpoint
+		} else {
+			// Unverified side: the caller's text survives, flagged Unverified so
+			// it is never presented as proven. The class is canonicalized so
+			// alias/case/whitespace variants of one class collapse onto a single
+			// store dedupe key instead of piling up as duplicate findings.
+			f.Class = plan.CanonClass(f.Class)
+		}
+		// The caller only ever sees redacted evidence, so the stored evidence is
+		// the raw originals captured by the tools. Caller-supplied evidence and
+		// the caller-supplied Unverified flag are never accepted.
 		f.Evidence = ev
-		// Credibility gate: a finding is verified only when a successful
-		// endpoint- and class-matched native check backs it. Otherwise it is
-		// kept but flagged unverified so it is never presented as proven.
-		f.Unverified = !native
+		f.Unverified = cand == nil
 		id := a.store.Add(ctx, f)
 		return marshal(map[string]string{"recorded": id})
 	case "propose_action":
@@ -1813,30 +1827,31 @@ func (a *Agent) checkResult(f *finding.Finding, err error) (string, error) {
 	return marshal(&fc)
 }
 
-// rawEvidenceFor returns the raw evidence to attach to f and whether it came
-// from a successful native check. A native candidate verifies f only when it
-// matches on BOTH endpoint and class, so a same-endpoint probe of a different
-// class never vouches for an unrelated finding. A plain http_request capture
-// may be attached as support but never verifies, so the finding is flagged
-// unverified in that case.
-func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, native bool) {
+// rawEvidenceFor returns the raw evidence to attach to f and the native
+// candidate that proves it (nil when no successful native check backs f). A
+// native candidate proves f only when it matches on BOTH endpoint and class,
+// so a same-endpoint probe of a different class never vouches for an
+// unrelated finding. A plain http_request capture may be attached as support
+// but never proves, so the finding stays unverified in that case.
+func (a *Agent) rawEvidenceFor(f finding.Finding) (ev []finding.Evidence, cand *finding.Finding) {
 	for i := len(a.candidates) - 1; i >= 0; i-- {
-		// A candidate verifies f only when both endpoint AND class match. A
+		// A candidate proves f only when both endpoint AND class match. A
 		// same-endpoint candidate of a different class (e.g. a sql-injection
 		// probe) must never vouch for an unrelated finding (e.g. reflected-xss).
 		// Classes are canonicalized so a model synonym (idor, sqli, xss) still
 		// matches the canonical class the native check emits.
 		if a.candidates[i].Endpoint == f.Endpoint && plan.CanonClass(a.candidates[i].Class) == plan.CanonClass(f.Class) {
-			return a.candidates[i].Evidence, true
+			c := a.candidates[i] // copy: the stored finding must not alias the candidates slice
+			return c.Evidence, &c
 		}
 	}
 	// Only reuse the last http_request evidence if it is for this endpoint;
 	// no evidence is better than unrelated evidence. http_request is not a
 	// verification, so a finding backed only by it stays unverified.
 	if len(a.lastEvidence) > 0 && a.lastEvidence[0].Request.URL == f.Endpoint {
-		return a.lastEvidence, false
+		return a.lastEvidence, nil
 	}
-	return nil, false
+	return nil, nil
 }
 
 // redactEvidence returns a deep copy of ev with secret-bearing string fields

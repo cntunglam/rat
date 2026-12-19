@@ -52,19 +52,40 @@ type targetArgs struct {
 	Target string `json:"target" jsonschema:"absolute URL of an authenticated endpoint; must be in scope"`
 }
 
-// recordFindingArgs mirrors the fields the agent's record_finding tool def
-// exposes. It is deliberately typed, not a raw pass-through: the handler
-// re-marshals only these fields, so client-supplied trust fields (evidence,
-// unverified, verification, active, id) can never reach the store. The agent's
-// credibility gate (raw evidence re-attached, Unverified forced unless a
-// native endpoint+class candidate matches) stays the only source of proof.
+// recordFindingArgs is the whole record_finding input surface: evidence,
+// unverified, verification, active and id are not accepted (the tool schema
+// rejects them) and the handler re-marshals only these fields. Proof comes
+// exclusively from the agent's credibility gate: raw evidence is re-attached
+// from the native capture and Unverified is forced unless a native
+// endpoint+class candidate matches.
 type recordFindingArgs struct {
 	Title       string `json:"title" jsonschema:"short human-readable finding title"`
 	Class       string `json:"class" jsonschema:"vulnerability class exactly as the check reported it, e.g. broken-access-control, sql-injection, reflected-xss"`
-	Severity    string `json:"severity" jsonschema:"severity: low, medium, high or critical"`
+	Severity    string `json:"severity" jsonschema:"severity: one of low, medium, high, critical (enforced)"`
 	Endpoint    string `json:"endpoint" jsonschema:"absolute endpoint URL exactly as the check reported it"`
 	Consequence string `json:"consequence" jsonschema:"what an attacker gains from this issue"`
 	Remediation string `json:"remediation" jsonschema:"how to fix the issue"`
+}
+
+// validSeverities is the severity enum record_finding accepts.
+var validSeverities = map[string]bool{"low": true, "medium": true, "high": true, "critical": true}
+
+// addRecordFinding registers record_finding with severity-enum validation: an
+// unverified record's severity renders verbatim into the report, so the value
+// is constrained to the enum (case-insensitive, stored lowercase) instead of
+// free client text.
+func addRecordFinding(s *mcp.Server, d *dispatcher) {
+	mcp.AddTool(s, &mcp.Tool{Name: "record_finding", Description: "Persist a finding returned by a check tool so it appears in aipentest://findings and aipentest://report. Pass the endpoint and class exactly as the check reported them: the server attaches the raw evidence it captured, and when a successful native check on the same endpoint and class backs the record, the stored finding carries the native check's own text and severity; anything else is stored unverified (review tier)."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in recordFindingArgs) (*mcp.CallToolResult, any, error) {
+			sev := strings.ToLower(strings.TrimSpace(in.Severity))
+			if !validSeverities[sev] {
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{
+					Text: "invalid severity: must be one of low, medium, high, critical",
+				}}}, nil, nil
+			}
+			in.Severity = sev
+			return handler[recordFindingArgs](d, "record_finding")(ctx, req, in)
+		})
 }
 
 // refuseElicit is the elicit for non-destructive tools: their gates never reach
@@ -207,7 +228,7 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[paramArgs](s, d, "test_open_redirect", "Test a query parameter for open redirect (GET).")
 	add[paramArgs](s, d, "test_crlf", "Test a query parameter for CRLF/header injection (GET).")
 	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET).")
-	add[recordFindingArgs](s, d, "record_finding", "Persist a finding returned by a check tool so it appears in aipentest://findings and aipentest://report. Pass the endpoint and class exactly as the check reported them: the server attaches the raw evidence it captured and keeps the finding proven only when a successful native check on the same endpoint and class backs it; anything else is stored unverified (review tier).")
+	addRecordFinding(s, d)
 
 	if d.eng != nil && d.eng.Promptable {
 		registerConfigTools(s, d)
