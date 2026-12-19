@@ -259,10 +259,11 @@ func PortScan(ctx context.Context, r toolexec.Runner, pol *policy.Engine, ips []
 
 // buildRuns assembles the per-invocation argument lists. The base is
 // deliberately non-aggressive and rate-limited: a TCP connect scan with light
-// service/version detection, no host discovery, no scripts, no OS/aggressive
-// probing.
+// service/version detection, no host discovery (-Pn: every target is scanned
+// even when it ignores ping probes, so a ping-filtered host cannot be silently
+// skipped and reported as clean), no scripts, no OS/aggressive probing.
 func buildRuns(ips []string, opts ScanOpts) [][]string {
-	base := []string{"-sT", "-sV", "-n", "-oX", "-", "--max-rate", "100", "-T3", "--version-intensity", "2"}
+	base := []string{"-sT", "-sV", "-Pn", "-n", "-oX", "-", "--max-rate", "100", "-T3", "--version-intensity", "2"}
 	mk := func(portFlags ...string) []string {
 		args := append([]string{}, base...)
 		args = append(args, portFlags...)
@@ -280,7 +281,7 @@ func buildRuns(ips []string, opts ScanOpts) [][]string {
 	}
 
 	if opts.UDP && isPrivileged() {
-		udp := []string{"-sU", "-sV", "-n", "-oX", "-", "--max-rate", "100", "-T3", "--version-intensity", "2", "-p", portCSV(udpScanPorts)}
+		udp := []string{"-sU", "-sV", "-Pn", "-n", "-oX", "-", "--max-rate", "100", "-T3", "--version-intensity", "2", "-p", portCSV(udpScanPorts)}
 		runs = append(runs, append(udp, ips...))
 	}
 	return runs

@@ -252,6 +252,43 @@ func TestPortScan_UDPFlagWhenPrivilegedRequested(t *testing.T) {
 	require.NotContains(t, strings.Join(flatten(fr2.Calls), " "), "-sU")
 }
 
+// A host that ignores ping probes must still be port-scanned: without -Pn nmap
+// runs host discovery, marks such a host "down" and skips it entirely, which
+// reads downstream as "scanned clean" — a false negative on a ping-filtered
+// target. Every invocation (top-ports TCP, sensitive-ports TCP, full TCP, UDP)
+// must therefore disable host discovery.
+func TestBuildRuns_DisablesHostDiscovery(t *testing.T) {
+	orig := isPrivileged
+	t.Cleanup(func() { isPrivileged = orig })
+	isPrivileged = func() bool { return true }
+
+	cases := []struct {
+		name string
+		opts ScanOpts
+	}{
+		{"default", ScanOpts{}},
+		{"full-tcp", ScanOpts{FullTCP: true}},
+		{"udp", ScanOpts{UDP: true}},
+	}
+	for _, tc := range cases {
+		runs := buildRuns([]string{"10.0.0.5"}, tc.opts)
+		require.NotEmpty(t, runs, tc.name)
+		for _, args := range runs {
+			require.Contains(t, args, "-Pn", "%s: nmap must skip host discovery so a ping-filtered host is not silently skipped", tc.name)
+			require.NotContains(t, args, "-sn", "%s: a ping-only scan proves nothing about open ports", tc.name)
+		}
+	}
+
+	// The argv actually handed to the runner carries it too.
+	fr := fakeNmap(nmapXML("10.0.0.5", ""))
+	_, _, err := PortScan(context.Background(), fr, openScope(), []string{"10.0.0.5"}, ScanOpts{UDP: true})
+	require.NoError(t, err)
+	require.NotEmpty(t, fr.Calls)
+	for _, call := range fr.Calls {
+		require.Contains(t, call, "-Pn")
+	}
+}
+
 // --- small helpers ---
 
 func flatten(calls [][]string) []string {
