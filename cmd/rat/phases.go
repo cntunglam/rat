@@ -1936,18 +1936,25 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 	if err != nil {
 		return err
 	}
-	// An explicit --item/--reject must match a real plan item: a typo'd ID
-	// (they are 16 hex chars) silently no-oping would leave the operator
-	// believing a switch-gated check was armed — a false-clean belief. The
-	// IDs are validated BEFORE any mutation so a bad ID never half-applies a
-	// combined --all-safe sweep either.
+	// An explicit --item/--reject must match a real plan item and be
+	// applicable: a silently ignored ID would leave the operator believing a
+	// switch-gated check was armed. Validation runs BEFORE any mutation, so an
+	// invalid approve never half-applies a combined --all-safe sweep. Re-arming
+	// an already-approved item is an idempotent no-op, so a scripted re-run of
+	// the same approve (optionally with --done) succeeds.
+	itemAlreadyApproved := false
 	if itemID != "" {
 		idx := findPlanItem(items, itemID)
 		if idx < 0 {
 			return fmt.Errorf("approve: --item %q matches no plan item (IDs are in %s)", itemID, filepath.Join(w.Dir, "plan.json"))
 		}
-		if items[idx].Status != plan.StatusProposed {
-			return fmt.Errorf("approve: --item %q cannot be approved: the item is already %s (only %s items can be approved)",
+		switch items[idx].Status {
+		case plan.StatusProposed:
+			// applied by the decision loop below
+		case plan.StatusApproved:
+			itemAlreadyApproved = true
+		default:
+			return fmt.Errorf("approve: --item %q cannot be approved: the item is %s (only %s items can be approved)",
 				itemID, items[idx].Status, plan.StatusProposed)
 		}
 	}
@@ -1988,8 +1995,10 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 		emitGate(ctx, d.id, d.class, d.decision)
 	}
 	// Operator feedback: one line per applied decision, then a summary of the
-	// resulting plan state. Approve used to print nothing at all, so operators
-	// had no confirmation of what their decisions actually changed.
+	// resulting plan state, so every approve confirms what changed.
+	if itemAlreadyApproved {
+		fmt.Printf("approve: %s already approved (no change)\n", itemID)
+	}
 	for _, d := range decisions {
 		fmt.Printf("approve: %s %s (%s)\n", d.decision, d.id, d.class)
 	}

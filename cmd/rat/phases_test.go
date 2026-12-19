@@ -505,9 +505,9 @@ func approvePlanSetup(t *testing.T, items ...plan.Item) (*workspace.Workspace, s
 	return w, dir
 }
 
-// A typo'd --item ID (16-hex IDs are easy to mistype and no command lists
-// them) must fail loudly: silently exiting 0 left operators believing a
-// switch-gated check was armed.
+// An unknown --item ID must fail loudly and leave the plan untouched: a
+// silently ignored ID would let the operator believe a switch-gated check was
+// armed.
 func TestApprove_UnknownItemIDErrors(t *testing.T) {
 	w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
 
@@ -528,18 +528,43 @@ func TestApprove_UnknownRejectIDErrors(t *testing.T) {
 	assert.Contains(t, err.Error(), "matches no plan item")
 }
 
-// --item on an item that is not in proposed status must say why instead of
-// silently doing nothing.
+// --item on an item that can never take the approval (rejected, executed)
+// must say why instead of silently doing nothing.
 func TestApprove_NonProposedItemErrorsWithReason(t *testing.T) {
 	for status, want := range map[plan.Status]string{
-		plan.StatusApproved: "already approved",
-		plan.StatusRejected: "already rejected",
+		plan.StatusRejected: "is rejected",
+		plan.StatusExecuted: "is executed",
 	} {
 		w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: status})
 		err := runApprove(w, false, "abc123", "", false)
 		require.Error(t, err, status)
 		assert.Contains(t, err.Error(), want, status)
 	}
+}
+
+// Re-running an already-applied --item is an idempotent no-op success, and a
+// --done passed with it still takes effect.
+func TestApprove_AlreadyApprovedItemIsNoopSuccess(t *testing.T) {
+	w, dir := approvePlanSetup(t, plan.Item{ID: "safe1", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
+
+	var err error
+	out := captureStdout(t, func() { err = runApprove(w, false, "safe1", "", false) })
+	require.NoError(t, err)
+	require.Contains(t, out, "approved safe1")
+
+	out2 := captureStdout(t, func() { err = runApprove(w, false, "safe1", "", true /*done*/) })
+	require.NoError(t, err, "re-approving an approved item must succeed")
+	assert.Contains(t, out2, "safe1 already approved", "the no-op must be confirmed")
+	assert.NotContains(t, out2, "approved safe1 (", "the no-op must not print an applied-decision line")
+	assert.Equal(t, workspace.PhasePlanApproved, w.State.Phase, "--done must still apply")
+
+	items, lerr := w.LoadPlan()
+	require.NoError(t, lerr)
+	assert.Equal(t, plan.StatusApproved, items[0].Status)
+
+	code := -1
+	captureStdout(t, func() { code = approveHandler([]string{"-workspace", dir, "--item", "safe1"}) })
+	assert.Equal(t, 0, code, "the handler exits 0 on the idempotent re-run")
 }
 
 // A valid proposed ID applies the decision, prints one line for it plus a
