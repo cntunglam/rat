@@ -110,3 +110,18 @@ func TestRedact_BareBasicToken(t *testing.T) {
 	// so the following header name is not swallowed
 	require.Equal(t, "X: Basic\nContent-Type: text/html", Redact("X: Basic\nContent-Type: text/html"))
 }
+
+// An Authorization value is masked whole (only the scheme word survives): a
+// token whose characters fall outside the bearer value regex's class — e.g. a
+// Laravel Sanctum "1|plaintext" pipe token — must not leak its tail.
+func TestRedactHeaderValue_AuthorizationMaskedWhole(t *testing.T) {
+	require.Equal(t, "Bearer [REDACTED]", RedactHeaderValue("Authorization", "Bearer 1|PlaintextSecret"))
+	require.Equal(t, "Bearer [REDACTED]", RedactHeaderValue("authorization", "Bearer 1|PlaintextSecret"))
+	require.Equal(t, "Basic [REDACTED]", RedactHeaderValue("Proxy-Authorization", "Basic dXNlcjpw|ss"))
+	// A value with no scheme word is masked whole.
+	require.Equal(t, "[REDACTED]", RedactHeaderValue("Authorization", "1|PlaintextSecret"))
+	// Ordinary tokens keep the same shape as before.
+	require.Equal(t, "Bearer [REDACTED]", RedactHeaderValue("Authorization", "Bearer sekrit.jwt.value"))
+	// Idempotent: re-masking an already-masked value is stable.
+	require.Equal(t, "Bearer [REDACTED]", RedactHeaderValue("Authorization", "Bearer [REDACTED]"))
+}
