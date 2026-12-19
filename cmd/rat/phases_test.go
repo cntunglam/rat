@@ -2150,9 +2150,9 @@ func TestRunPostureChecks_PerCheckChildSpan(t *testing.T) {
 
 // TestExposureProposals_RelativeEndpointYieldsAbsoluteItem: a recon-shaped
 // RELATIVE sensitive endpoint must yield exactly one proposed
-// missing-authentication plan item with an absolute Target. Pre-fix the hostless
-// URL was denied by the policy gate and silently dropped, so discovered
-// privileged endpoints never reached the deterministic exposure sweep.
+// missing-authentication plan item with an absolute Target — the policy gate
+// denies hostless URLs, so the resolved absolute form is what reaches the
+// deterministic exposure sweep.
 func TestExposureProposals_RelativeEndpointYieldsAbsoluteItem(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"app.test"}}, config.PolicyConfig{})
 	surface := recon.Surface{Endpoints: []string{"/admin/config", "/admin/config"}}
@@ -2175,20 +2175,25 @@ func TestExposureProposals_RelativeEndpointYieldsAbsoluteItem(t *testing.T) {
 	assert.Equal(t, plan.StatusProposed, resolved[0].Status)
 }
 
-// TestExposureProposals_SkipsSoft404Hosts: endpoints on a host recon flagged
-// Soft404 must not be proposed at all — the host answers 200 for everything, so
-// the sweep would only produce false leads. Pre-fix every seed path on such a
-// host was proposed (and reported as a false High by the pre-canary check).
-func TestExposureProposals_SkipsSoft404Hosts(t *testing.T) {
+// TestExposureProposals_Soft404SignalStillProposes: a recon Soft404 signal
+// (set on any 200 canary, without body comparison) must NOT remove the
+// exposure floor for a host — SPA-fallback hosts set the signal while still
+// gating privileged JSON endpoints, so skipping them at proposal time would
+// drop true positives. The per-target sibling canary in the check itself
+// distinguishes a catch-all body from real data.
+func TestExposureProposals_Soft404SignalStillProposes(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"app.test"}}, config.PolicyConfig{})
 	surface := recon.Surface{
 		Endpoints: []string{"/admin/config"},
 		Signals:   map[string]recon.HostSignals{"app.test": {Soft404: true}},
 	}
-	assert.Empty(t, exposureProposals(surface, []string{"https://app.test"}, pol),
-		"no exposure proposals on a soft-404 host")
-
-	// Control: the same surface without the signal does propose.
-	surface.Signals = nil
-	assert.NotEmpty(t, exposureProposals(surface, []string{"https://app.test"}, pol))
+	items := exposureProposals(surface, []string{"https://app.test"}, pol)
+	assert.NotEmpty(t, items, "a Soft404 signal must not drop the exposure floor")
+	var resolved int
+	for _, it := range items {
+		if it.Target == "https://app.test/admin/config" {
+			resolved++
+		}
+	}
+	assert.Equal(t, 1, resolved, "the discovered endpoint must still be proposed")
 }
