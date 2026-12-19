@@ -39,12 +39,12 @@ type Options struct {
 	// Pol is the policy engine every intercepted request is gated against. It is
 	// required: a nil policy fails closed and NewRodBrowser returns an error.
 	Pol *policy.Engine
-	// Budget is the per-engagement request budget every application-surface
-	// request (Document/XHR/Fetch/Script) is charged against. It is required: a
-	// nil budget fails closed. Passive subresources (image/font/stylesheet/
-	// media) are charged to a separate browser-only subresource budget sized
-	// from this budget's maximum, so rendering asset-heavy pages cannot starve
-	// the execute-phase checks.
+	// Budget is the per-engagement request budget every allowed browser request
+	// is charged against, whatever its resource type or method. It is required: a
+	// nil budget fails closed. Passive decoration GETs
+	// (image/font/stylesheet/media/texttrack) are additionally bounded by a
+	// per-browser ceiling sized from this budget's maximum, so one asset-heavy
+	// page cannot spend the whole budget on decorations.
 	Budget BudgetCounter
 	// SecretSource is the source passwordless login flows use to obtain an
 	// emailed link or OTP code. Optional.
@@ -78,9 +78,8 @@ type rodBrowser struct {
 
 	pol    *policy.Engine
 	budget BudgetCounter
-	// subresources bounds the passive subresources (image/font/stylesheet/media)
-	// this browser may fetch; charged instead of the engagement budget so a
-	// decoration-heavy page cannot starve the execute-phase deterministic checks.
+	// subresources is this browser's ceiling on passive decoration GETs (see
+	// isPassiveSubresource); the engagement budget still charges every request.
 	subresources *subresourceBudget
 
 	// secretSource, when set, is the source passwordless login flows use to

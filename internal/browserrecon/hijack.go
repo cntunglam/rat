@@ -34,58 +34,63 @@ const (
 	reasonNoBudget        = "no request budget configured (fail closed)"
 	reasonNoPolicy        = "no policy engine configured (fail closed)"
 	reasonUnparsableURL   = "unparsable request URL (fail closed)"
-	// reasonSubresourceBudgetExhausted is the deny reason for a PASSIVE
-	// subresource (image/font/stylesheet/media) once the browser-only
-	// subresource budget is spent. It is a distinct constant so the tally can
-	// tell "the engagement budget is gone" (every later check starves) from
-	// "this page stopped loading its decorations" (harmless).
+	// reasonSubresourceBudgetExhausted is the deny reason for a passive
+	// decoration request once this browser's decoration ceiling is spent. It is a
+	// distinct constant so the tally can tell "the engagement budget is gone"
+	// (every later check starves) from "this page stopped loading decorations"
+	// (harmless).
 	reasonSubresourceBudgetExhausted = "passive subresource budget exhausted"
 )
 
-// BudgetCounter is the per-engagement request budget the interceptor charges
-// for application-surface requests (Document/XHR/Fetch/Script; see
-// isActiveRequest). TakeRequest atomically claims one unit and returns false
-// once the budget is exhausted. httpengine.Engine satisfies it, so those
-// browser-initiated requests count against the SAME budget as HTTP requests;
-// passive subresources are charged to the browser-only subresourceBudget
-// instead, so rendering pages cannot starve the execute-phase checks.
+// BudgetCounter is the per-engagement request budget every allowed browser
+// request is charged against, whatever its resource type or method.
+// TakeRequest atomically claims one unit and returns false once the budget is
+// exhausted. httpengine.Engine satisfies it, so browser-initiated requests count
+// against the SAME budget as HTTP requests and the engagement's max_requests cap
+// holds across browser instances and phases.
 type BudgetCounter interface {
 	TakeRequest() bool
 }
 
-// activeResourceTypes are the browser requests that reach the target's own
-// application surface — the document, its XHR/fetch calls and its scripts. Only
-// these are charged to the shared engagement budget, exactly like an httpengine
-// request, because only these are surface the checks attack. Keys are lowercase
-// (Request.ResourceType comes from CDP as "Document"/"XHR"/...).
-var activeResourceTypes = map[string]bool{
-	strings.ToLower(string(proto.NetworkResourceTypeDocument)): true,
-	strings.ToLower(string(proto.NetworkResourceTypeXHR)):      true,
-	strings.ToLower(string(proto.NetworkResourceTypeFetch)):    true,
-	strings.ToLower(string(proto.NetworkResourceTypeScript)):   true,
+// passiveResourceTypes are the decoration resources a page fetches in order to
+// render itself. They carry no application surface, so they are additionally
+// bounded by a per-browser ceiling (see subresourceBudget). Everything outside
+// this allowlist — documents, XHR/fetch, scripts, pings (navigator.sendBeacon
+// and <a ping> POSTs), preflights, prefetches, manifests, CSP violation reports,
+// WebSockets, event sources, and any type this Chrome build does not name — is
+// application traffic. Keys are lowercase (Request.ResourceType comes from CDP
+// as "Image"/"Font"/...).
+var passiveResourceTypes = map[string]bool{
+	strings.ToLower(string(proto.NetworkResourceTypeImage)):      true,
+	strings.ToLower(string(proto.NetworkResourceTypeFont)):       true,
+	strings.ToLower(string(proto.NetworkResourceTypeStylesheet)): true,
+	strings.ToLower(string(proto.NetworkResourceTypeMedia)):      true,
+	strings.ToLower(string(proto.NetworkResourceTypeTextTrack)):  true,
 }
 
-// isActiveRequest reports whether req is charged to the engagement budget
-// rather than to the browser's passive-subresource budget. Anything else
-// (image, font, stylesheet, media, and any type CDP does not name) is passive.
-func isActiveRequest(req Request) bool {
-	return activeResourceTypes[strings.ToLower(strings.TrimSpace(req.ResourceType))]
+// isPassiveSubresource reports whether req is a decoration subresource: an
+// allowlisted resource type requested with GET. The method check matters — a
+// state-changing request is never a decoration, whatever type Chrome labels it
+// with — and the allowlist is explicit, so an unrecognised type is application
+// traffic.
+func isPassiveSubresource(req Request) bool {
+	if !strings.EqualFold(strings.TrimSpace(req.Method), "GET") {
+		return false
+	}
+	return passiveResourceTypes[strings.ToLower(strings.TrimSpace(req.ResourceType))]
 }
 
-// Passive-subresource budget sizing: the subresource budget is the smaller of
-// maxSubresourceRequests and max_requests/subresourceBudgetDivisor (25%), so a
-// decoration-heavy SPA page can never spend the engagement budget the
-// execute-phase deterministic checks need. It mirrors the reserve-half policy
-// the static prober applies in recon.
+// Decoration-ceiling sizing: the smaller of maxSubresourceRequests and
+// max_requests/subresourceBudgetDivisor (25%), so decorations can never take more
+// than a quarter of the engagement budget away from the checks that need it.
 const (
 	maxSubresourceRequests   = 500
 	subresourceBudgetDivisor = 4
 )
 
-// subresourceBudgetSize returns the passive-subresource budget for an
-// engagement budget of maxRequests units. An unreported maximum (0) gets the
-// cap, which is safe: the subresource budget is charged INSTEAD of the
-// engagement budget, never in addition to it.
+// subresourceBudgetSize returns the decoration ceiling for an engagement budget
+// of maxRequests units. A counter that does not report its maximum gets the cap:
+// the ceiling only ever narrows what the engagement budget already allows.
 func subresourceBudgetSize(maxRequests int) int {
 	if maxRequests <= 0 {
 		return maxSubresourceRequests
@@ -96,28 +101,30 @@ func subresourceBudgetSize(maxRequests int) int {
 	return maxSubresourceRequests
 }
 
-// subresourceBudget bounds the PASSIVE subresources (image/font/stylesheet/
-// media and any other non-application type) one browser instance may fetch.
-// They are real requests, but they never touch the application surface, so they
-// are charged here instead of to the shared cross-phase engagement budget —
-// which otherwise lets a handful of asset-heavy pages starve every
-// execute-phase deterministic check. Charging is deduped per unique URL, so the
-// same font or sprite re-fetched on every rendered page costs one unit. A nil
+// subresourceBudget is one browser's ceiling on passive decoration requests (see
+// isPassiveSubresource). Decorations are charged to the engagement budget like
+// every other request, so the global cap holds across browser instances and
+// phases; the ceiling exists because a single asset-heavy page can issue hundreds
+// of decorations and they are worth less to the engagement than a document or an
+// XHR. Every request is charged: a repeat of an already-seen URL costs a unit
+// like any other, so a page cannot loop a decoration fetch for free. A nil
 // *subresourceBudget denies (fail closed), as a nil BudgetCounter does.
 type subresourceBudget struct {
 	mu        sync.Mutex
 	remaining int
-	charged   map[string]bool
+	// uniqueURLs holds the distinct decoration URLs seen. It is an accounting
+	// statistic only (uniqueSubresourceURLs); it never makes a repeat free.
+	uniqueURLs map[string]bool
 }
 
 func newSubresourceBudget(size int) *subresourceBudget {
 	if size < 0 {
 		size = 0
 	}
-	return &subresourceBudget{remaining: size, charged: map[string]bool{}}
+	return &subresourceBudget{remaining: size, uniqueURLs: map[string]bool{}}
 }
 
-// newSubresourceBudgetFor sizes a browser's subresource budget from the
+// newSubresourceBudgetFor sizes a browser's decoration ceiling from the
 // engagement budget's maximum when it reports one (httpengine.Engine does).
 func newSubresourceBudgetFor(budget BudgetCounter) *subresourceBudget {
 	maxReqs := 0
@@ -127,38 +134,46 @@ func newSubresourceBudgetFor(budget BudgetCounter) *subresourceBudget {
 	return newSubresourceBudget(subresourceBudgetSize(maxReqs))
 }
 
-// take claims one unit for rawURL, or reports the URL as already charged. It
-// returns false once the subresource budget is exhausted.
+// take claims one decoration unit for rawURL and returns false once the ceiling
+// is spent. Repeats are charged; only the distinct-URL count is deduped.
 func (s *subresourceBudget) take(rawURL string) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.charged[rawURL] {
-		return true
-	}
+	s.uniqueURLs[rawURL] = true
 	if s.remaining <= 0 {
 		return false
 	}
 	s.remaining--
-	s.charged[rawURL] = true
 	return true
+}
+
+// uniqueSubresourceURLs reports how many distinct decoration URLs this browser
+// was asked for.
+func (s *subresourceBudget) uniqueSubresourceURLs() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.uniqueURLs)
 }
 
 // gateDecision is the pure, unit-testable interception decision for one
 // browser-initiated request. It denies — and never charges any budget — when the
-// request is out of scope or hits a blocked path. An allowed Document/XHR/Fetch/
-// Script request charges one unit of the shared engagement budget and is denied
-// once that is exhausted; a passive subresource (image/font/stylesheet/media)
-// charges the browser-only subresource budget instead, deduped per unique URL,
-// and is denied once THAT is exhausted — so a decoration-heavy page can never
-// spend the budget the execute-phase checks need. reason is recorded for the
-// abort tally.
+// request is out of scope or hits a blocked path. Every allowed request charges
+// one unit of the shared engagement budget, whatever its type or method, so the
+// engagement's max_requests cap bounds browser traffic too; a passive decoration
+// GET must additionally fit under this browser's decoration ceiling (see
+// subresourceBudget). reason is recorded for the abort tally.
 //
 // SAFETY — ordering: scope/blocked_paths are checked FIRST so an aborted (never
-// sent) request does not consume budget; a budget is taken only on an
-// otherwise-allowed request.
+// sent) request does not consume engagement budget. The decoration ceiling is
+// claimed before the engagement budget so a request the ceiling denies does not
+// spend a scarce shared unit; a ceiling unit spent on a request the exhausted
+// engagement budget then denies is harmless.
 //
 // SCOPE, not full policy.Check: the gate uses policy.CheckScope (host-in-scope +
 // blocked_paths), NOT the read-only/method rule. Page-initiated requests —
@@ -174,11 +189,8 @@ func gateDecision(pol *policy.Engine, budget BudgetCounter, sub *subresourceBudg
 	if budget == nil {
 		return false, reasonNoBudget
 	}
-	if !isActiveRequest(req) {
-		if !sub.take(req.URL) {
-			return false, reasonSubresourceBudgetExhausted
-		}
-		return true, "allowed: in scope and within subresource budget"
+	if isPassiveSubresource(req) && !sub.take(req.URL) {
+		return false, reasonSubresourceBudgetExhausted
 	}
 	if !budget.TakeRequest() {
 		return false, reasonBudgetExhausted
@@ -335,11 +347,11 @@ func (r *rodBrowser) continueWithAuth(h *rod.Hijack) *proto.FetchContinueRequest
 
 // tallyAbort classifies an abort by reason. Budget/misconfig reasons are matched
 // by exact constant (they carry no target text), the engagement budget and the
-// browser's passive-subresource budget both counting as budget aborts. Scope and
-// blocked-path reasons come from policy and embed the request URL, so an
-// out-of-scope URL whose path contains the word "budget" is NOT miscounted as a
-// budget abort. "out of scope" is checked before "blocked path" (an out-of-scope
-// host always wins in policy).
+// decoration ceiling both counting as budget aborts. Scope and blocked-path
+// reasons come from policy and embed the request URL, so an out-of-scope URL whose
+// path contains the word "budget" is NOT miscounted as a budget abort. "out of
+// scope" is checked before "blocked path" (an out-of-scope host always wins in
+// policy).
 func (r *rodBrowser) tallyAbort(reason string) {
 	switch {
 	case reason == reasonBudgetExhausted || reason == reasonNoBudget || reason == reasonSubresourceBudgetExhausted:
@@ -374,6 +386,6 @@ func (r *rodBrowser) AbortedOutOfScope() int { return int(r.abortedScope.Load())
 func (r *rodBrowser) AbortedBlockedPath() int { return int(r.abortedBlocked.Load()) }
 
 // AbortedBudget reports requests aborted because a budget was exhausted: the
-// shared engagement budget (documents/XHR/fetch/scripts) or the browser-only
-// passive-subresource budget (images/fonts/stylesheets/media).
+// shared engagement budget, or this browser's ceiling on passive decorations
+// (image/font/stylesheet/media/texttrack GETs).
 func (r *rodBrowser) AbortedBudget() int { return int(r.abortedBudget.Load()) }
