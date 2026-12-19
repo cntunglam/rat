@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -120,4 +121,157 @@ func TestNoSQLi_PropagatesEngineError(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Equal(t, "", f.Class)
+}
+
+// TestNoSQLi_BracketedKeysIgnoredNoFinding: a healthy backend that does NOT
+// parse bracketed keys sees every bracketed probe — $eq control and $ne alike —
+// as "parameter absent". A listing endpoint legitimately answers a missing
+// filter param with a different, stable body, so the oracle must attribute a
+// differential to operator parsing: the inconclusive control suppresses the
+// family instead of reporting a param-removal differential.
+func TestNoSQLi_BracketedKeysIgnoredNoFinding(t *testing.T) {
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		if v := r.URL.Query().Get("id"); v != "" {
+			_, _ = w.Write([]byte("<ul><li>alice</li></ul>")) // filtered results
+			return
+		}
+		// Every bracketed key (id[$eq], id[$ne]) is unknown to this backend: the
+		// parameter is effectively absent and the full list is shown.
+		_, _ = w.Write([]byte("<p>showing all 3 results</p>"))
+	})
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	require.NoError(t, err)
+	assert.Equal(t, "", f.Class, "a param-removal differential must not be a finding")
+	assert.Empty(t, f.Evidence)
+}
+
+// TestNoSQLi_QsMongoOperatorSemanticsStillFinds models a real Express (qs) +
+// Mongo stack: qs decodes every bracketed key id[<op>]=v into the operator
+// object {id: {<op>: v}}; Mongo honors $eq/$ne as operators and treats an
+// unknown key (id[foo]) as an exact subdocument match, which matches no
+// string-valued record. The baseline id=1 matches a record, so $eq=1 returns
+// the baseline body, $ne=1 returns the other records, and an inert bracketed
+// key returns the empty list — the shape on which a non-operator control key
+// would abort a genuine bypass. The $ne injection must still be reported.
+func TestNoSQLi_QsMongoOperatorSemanticsStillFinds(t *testing.T) {
+	users := []struct{ id, name string }{{"1", "alice"}, {"2", "bob"}, {"3", "carol"}}
+	render := func(names ...string) []byte {
+		var b strings.Builder
+		b.WriteString("<ul>")
+		for _, n := range names {
+			b.WriteString("<li>" + n + "</li>")
+		}
+		b.WriteString("</ul>")
+		return []byte(b.String())
+	}
+	var sawEq bool
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if v := q.Get("id"); v != "" {
+			for _, u := range users {
+				if u.id == v {
+					_, _ = w.Write(render(u.name))
+					return
+				}
+			}
+			_, _ = w.Write(render())
+			return
+		}
+		for k, vs := range q {
+			op, bracketed := strings.CutPrefix(k, "id[")
+			if !bracketed {
+				continue
+			}
+			v := vs[0]
+			switch strings.TrimSuffix(op, "]") {
+			case "$eq": // operator Mongo honors: the baseline record set
+				sawEq = true
+				for _, u := range users {
+					if u.id == v {
+						_, _ = w.Write(render(u.name))
+						return
+					}
+				}
+				_, _ = w.Write(render())
+				return
+			case "$ne": // operator Mongo honors: every other record
+				var names []string
+				for _, u := range users {
+					if u.id != v {
+						names = append(names, u.name)
+					}
+				}
+				_, _ = w.Write(render(names...))
+				return
+			default: // unknown key: exact subdocument match, matches nothing
+				_, _ = w.Write(render())
+				return
+			}
+		}
+		_, _ = w.Write(render()) // no id at all
+	})
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	require.NoError(t, err)
+	assert.Equal(t, "nosql-injection", f.Class,
+		"a genuine $ne bypass under qs+Mongo semantics must be reported when the baseline id matches a record")
+	assert.False(t, f.Unverified)
+	assert.True(t, sawEq, "the $eq operator control must be sent")
+}
+
+// TestNoSQLi_ControlProbeRequestBudget: the detector sends exactly six requests
+// on the hit path — baseline ×2, the $eq control, the $ne probe ×2 and the
+// baseline re-fetch — and aborts after exactly three (baseline ×2, control)
+// when the control is inconclusive.
+func TestNoSQLi_ControlProbeRequestBudget(t *testing.T) {
+	t.Run("hit path costs exactly six", func(t *testing.T) {
+		var mu sync.Mutex
+		n := 0
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			q := r.URL.Query()
+			if v := q.Get("id"); v == "1" {
+				_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
+				return
+			}
+			if _, ok := q["id[$eq]"]; ok { // Mongo honors $eq: the baseline record
+				_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
+				return
+			}
+			if _, ok := q["id[$ne]"]; ok { // Mongo honors $ne: every other record
+				_, _ = w.Write([]byte("<ul><li>bob</li><li>carol</li></ul>"))
+				return
+			}
+			_, _ = w.Write([]byte("<ul></ul>")) // unknown bracketed key: subdocument match, empty
+		})
+		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+		require.NoError(t, err)
+		require.Equal(t, "nosql-injection", f.Class)
+		mu.Lock()
+		got := n
+		mu.Unlock()
+		assert.Equalf(t, 6, got, "baseline x2, $eq control, $ne probe x2, baseline re-fetch; got %d", got)
+	})
+	t.Run("inconclusive control aborts after three", func(t *testing.T) {
+		var mu sync.Mutex
+		n := 0
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			if r.URL.Query().Get("id") != "" {
+				_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
+				return
+			}
+			_, _ = w.Write([]byte("<p>showing all results</p>"))
+		})
+		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+		require.NoError(t, err)
+		assert.Equal(t, "", f.Class)
+		mu.Lock()
+		got := n
+		mu.Unlock()
+		assert.Equalf(t, 3, got, "baseline x2 then the inconclusive control; got %d", got)
+	})
 }

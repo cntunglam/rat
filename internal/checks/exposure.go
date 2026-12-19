@@ -58,26 +58,55 @@ func IsSensitiveExposurePath(rawURL string) bool {
 
 // ExposureTargets returns the deduped, sorted set of absolute URLs to probe for
 // unauthenticated exposure: every discovered endpoint whose path is sensitive,
-// plus the seed paths resolved against each base target. A base with no host is
-// retried with an http:// scheme so a schemeless "host:port" target still seeds.
+// plus the seed paths resolved against each base target. Discovered endpoints
+// are recorded by recon as hostless relative paths ("/admin/config"); each is
+// resolved against every base with ResolveReference — the same join the seeds
+// use — because the scope/policy gate denies hostless URLs. Sensitivity is
+// judged on the RESOLVED URL, so dot segments cannot smuggle a public path
+// into the sweep ("admin/../public" resolves to /public), and scheme+host are
+// lowercased before the dedupe set so entries differing only in case collapse.
+// A base with no host is retried with an http:// scheme so a schemeless
+// "host:port" target still resolves.
 func ExposureTargets(endpoints, bases []string) []string {
-	set := map[string]bool{}
-	for _, e := range endpoints {
-		if IsSensitiveExposurePath(e) {
-			set[strings.TrimSpace(e)] = true
+	parsed := make([]*url.URL, 0, len(bases))
+	for _, b := range bases {
+		if base := parseBase(b); base != nil {
+			parsed = append(parsed, base)
 		}
 	}
-	for _, b := range bases {
-		base := parseBase(b)
-		if base == nil {
+	set := map[string]bool{}
+	// normalize inserts u with scheme+host lowercased (paths keep their case) so
+	// entries differing only in case collapse in the dedupe set.
+	normalize := func(u *url.URL) {
+		n := *u
+		n.Scheme = strings.ToLower(n.Scheme)
+		n.Host = strings.ToLower(n.Host)
+		set[n.String()] = true
+	}
+	for _, e := range endpoints {
+		ref, err := url.Parse(strings.TrimSpace(e))
+		if err != nil {
 			continue
 		}
+		if ref.Scheme != "" && ref.Host != "" {
+			if IsSensitiveExposurePath(ref.String()) {
+				normalize(ref) // already absolute
+			}
+			continue
+		}
+		for _, base := range parsed {
+			if abs := base.ResolveReference(ref); IsSensitiveExposurePath(abs.String()) {
+				normalize(abs)
+			}
+		}
+	}
+	for _, base := range parsed {
 		for _, p := range sensitiveSeedPaths {
 			ref, err := url.Parse(p)
 			if err != nil {
 				continue
 			}
-			set[base.ResolveReference(ref).String()] = true
+			normalize(base.ResolveReference(ref)) // seeds are privileged by definition
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -106,10 +135,12 @@ func parseBase(raw string) *url.URL {
 }
 
 // RunUnauthExposure is the deterministic driver behind an unauth-exposure plan
-// item: it probes target anonymously and returns a missing-authentication
-// finding when a privileged endpoint serves data without credentials (401/403/
-// login-redirect or non-2xx yields nil). It is a thin wrapper over
-// CheckUnauthenticatedAccess so the detection logic lives in exactly one place.
+// item: a thin wrapper over CheckUnauthenticatedAccess, which reports a
+// missing-authentication finding only when a privileged endpoint serves data
+// without credentials on a host that is not answering everything with the same
+// body (401/403, non-2xx, login/error/soft-404 bodies and the catch-all
+// sibling canary all yield nil). Detection and its guards live in exactly one
+// place so the agent/MCP tool path carries the same oracle as this floor.
 func RunUnauthExposure(ctx context.Context, eng *httpengine.Engine, target string) (*finding.Finding, error) {
 	return CheckUnauthenticatedAccess(ctx, eng, target)
 }

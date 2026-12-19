@@ -2,6 +2,7 @@ package checks
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -86,6 +87,80 @@ func TestExposureTargets_SchemelessBase(t *testing.T) {
 	got := ExposureTargets(nil, []string{"localhost:3000"})
 	if !contains(got, "http://localhost:3000/rest/admin/application-configuration") {
 		t.Errorf("schemeless base: seed not resolved; got %v", got)
+	}
+}
+
+// TestExposureTargets_RelativeEndpointsResolvedAgainstBases: recon records
+// endpoints as hostless relative paths; every sensitive one is resolved
+// against each base — the policy gate denies hostless URLs, so only absolute
+// URLs can reach the sweep — with results deduped.
+func TestExposureTargets_RelativeEndpointsResolvedAgainstBases(t *testing.T) {
+	endpoints := []string{
+		"/admin/config",              // recon-shaped relative sensitive endpoint
+		"/admin/config",              // duplicate: deduped
+		"/rest/products/search",      // public relative: dropped
+		"https://other.test/metrics", // absolute: kept verbatim
+	}
+	bases := []string{"https://app.test", "https://app.test"} // duplicate base: deduped
+	got := ExposureTargets(endpoints, bases)
+
+	n := 0
+	for _, u := range got {
+		if u == "/admin/config" {
+			t.Errorf("hostless relative endpoint leaked through verbatim: %v", got)
+		}
+		if u == "https://app.test/admin/config" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("resolved relative endpoint appears %d times, want exactly 1; got %v", n, got)
+	}
+	if !contains(got, "https://other.test/metrics") {
+		t.Errorf("absolute endpoint must be kept verbatim; got %v", got)
+	}
+	if contains(got, "https://app.test/rest/products/search") {
+		t.Errorf("public relative endpoint must not enter the sweep; got %v", got)
+	}
+}
+
+// TestExposureTargets_RelativeWithoutBaseDropped: with no resolvable base a
+// relative endpoint cannot become an absolute URL; it is dropped rather than
+// emitted hostless (the policy gate denies hostless URLs anyway).
+func TestExposureTargets_RelativeWithoutBaseDropped(t *testing.T) {
+	got := ExposureTargets([]string{"/admin/config"}, nil)
+	if len(got) != 0 {
+		t.Errorf("expected no targets without a base, got %v", got)
+	}
+}
+
+// TestExposureTargets_SensitivityCheckedAfterResolutionAndCaseNormalized:
+// sensitivity is judged on the RESOLVED URL — dot segments cannot smuggle a
+// public path into the sweep — and scheme+host are normalized to lowercase
+// before the dedupe set, so "https://APP.test/admin/config" and the
+// base-resolved "/admin/config" collapse to one entry.
+func TestExposureTargets_SensitivityCheckedAfterResolutionAndCaseNormalized(t *testing.T) {
+	endpoints := []string{
+		"admin/../public",               // resolves to /public: not sensitive
+		"https://APP.test/admin/config", // collapses with the relative entry below
+		"/admin/config",
+	}
+	got := ExposureTargets(endpoints, []string{"https://app.test"})
+
+	n := 0
+	for _, u := range got {
+		if u == "https://app.test/admin/config" {
+			n++
+		}
+		if strings.Contains(u, "/public") {
+			t.Errorf("dot-segment endpoint must be judged after resolution: %v", got)
+		}
+		if strings.Contains(u, "APP.test") {
+			t.Errorf("scheme+host must be lowercased before the dedupe set: %v", got)
+		}
+	}
+	if n != 1 {
+		t.Errorf("resolved endpoint appears %d times, want exactly 1; got %v", n, got)
 	}
 }
 

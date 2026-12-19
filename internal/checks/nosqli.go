@@ -25,9 +25,17 @@ import (
 // machinery (sqli.go): the baseline (param=orig) must be a stable 2xx (two
 // fetches equal), and the operator probe must yield a response whose BODY
 // differs from the baseline and is itself stable (two fetches equal). Bodies are
-// compared after (a) un-reflecting the injected operator key (any raw/HTML/URL/
-// JSON-escaped copy of "param[$ne]" is rewritten back to "param", so an echo of
-// the operator key in the page never registers) and (b) whitespace collapsing.
+// compared after (a) un-reflecting the injected keys (any raw/HTML/URL/
+// JSON-escaped copy of "param[$ne]" or of the control key "param[$eq]" is
+// rewritten back to "param", so an echo of an injected key in the page never
+// registers) and (b) whitespace collapsing.
+//
+// A positive $eq operator control brackets the differential: param[$eq]=<orig>
+// must be body-equivalent to the baseline, and the $ne probe must differ
+// materially from both. A bracketed-key-parsing backend answers {$eq: orig}
+// with the baseline's own record set; a bracketed-key-ignoring backend answers
+// every probe as "parameter absent", and that family is inconclusive rather
+// than a hit. The control costs one extra request.
 // Conservative by design:
 //   - The probe response must itself be 2xx: a non-2xx body (throttling like
 //     429/5xx, or a framework rejecting the operator shape with a stable 400/500
@@ -35,6 +43,9 @@ import (
 //     framework error page is never scored as a bypassed filter.
 //   - A STATUS-ONLY change (e.g. 200 -> 204 with an unchanged body) is NOT a hit:
 //     the normalized bodies must differ.
+//   - The probe body must differ from BOTH the baseline and the $eq control
+//     body: a response equal to the control is the param-absent shape, not
+//     operator parsing.
 //   - A noisy endpoint (baseline unequal across repeats, or the probe response
 //     not reproducible) yields no finding.
 //   - The baseline is re-fetched after the probes: if it no longer equals the
@@ -76,6 +87,12 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 	}
 	orig := u.Query().Get(param)
 	opKey := param + "[$ne]"
+	// eqKey is the positive operator control: qs-style parsers decode it into
+	// {param: {$eq: orig}}, an operator query that matches exactly the baseline's
+	// record set, so a backend that parses bracketed keys answers it like the
+	// baseline. A backend that ignores bracketed keys answers it — and the $ne
+	// probe — as "parameter absent", which the oracle rejects as inconclusive.
+	eqKey := param + "[$eq]"
 
 	// send issues one probe with the given values at the configured location
 	// (query string or urlencoded body). ok=false signals an auth failure (no
@@ -113,12 +130,24 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		q.Set(opKey, orig)
 		return q
 	}
+	// eqQuery replaces the plain param with the $eq operator form of the same
+	// value: original parameter deleted, only the operator differs from opQuery.
+	eqQuery := func() url.Values {
+		if !isGETLocation(method) {
+			return url.Values{eqKey: {orig}}
+		}
+		q := u.Query()
+		q.Del(param)
+		q.Set(eqKey, orig)
+		return q
+	}
 
-	// norm un-reflects the injected operator key (replacing every encoded copy of
-	// "param[$ne]" with "param") then whitespace-collapses, applied identically to
-	// baseline and probe so an echo of the key does not register as a change.
+	// norm un-reflects the injected keys (replacing every encoded copy of
+	// "param[$ne]" or "param[$eq]" with "param") then whitespace-collapses,
+	// applied identically to baseline, control and probe so an echo of an injected
+	// key does not register as a change.
 	norm := func(ev finding.Evidence) string {
-		return normalizeProbeBody(ev.Response.Body, opKey, param)
+		return normalizeProbeBody(normalizeProbeBody(ev.Response.Body, opKey, param), eqKey, param)
 	}
 	same := func(a, b finding.Evidence) bool {
 		return a.Response.Status == b.Response.Status && norm(a) == norm(b)
@@ -150,6 +179,21 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		return finding.Finding{}, nil // unstable baseline: noisy endpoint
 	}
 
+	// Control: the $eq operator must be body-equivalent to the baseline — a
+	// backend that parses bracketed keys answers {$eq: orig} with the baseline's
+	// own record set. When the control differs, bracketed keys are not reaching
+	// the query as operators (or the endpoint is unstable), so any $ne
+	// differential could be pure param removal and the family is inconclusive
+	// (no finding). An auth failure on the control is no signal, like everywhere
+	// else in this detector.
+	ctl, ok, err := send(eqQuery())
+	if err != nil {
+		return finding.Finding{}, err
+	}
+	if !ok || !same(ctl, base) {
+		return finding.Finding{}, nil // bracketed-key family inconclusive
+	}
+
 	probe, ok, err := send(opQuery())
 	if err != nil {
 		return finding.Finding{}, err
@@ -164,8 +208,10 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 	if probe.Response.Status < 200 || probe.Response.Status >= 300 {
 		return finding.Finding{}, nil
 	}
-	// The differential must be a BODY change: a status-only change is not a hit.
-	if norm(probe) == norm(base) {
+	// The differential must be a BODY change vs BOTH the baseline and the $eq
+	// control: a status-only change is not a hit, and a body equal to the control
+	// is the param-absent shape, not operator parsing.
+	if norm(probe) == norm(base) || norm(probe) == norm(ctl) {
 		return finding.Finding{}, nil
 	}
 	probe2, ok, err := send(opQuery())
@@ -186,8 +232,8 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 
 	base.Note = appendNote(base.Note, "baseline request with the original parameter value")
 	probe.Note = appendNote(probe.Note, fmt.Sprintf(
-		"sending %s as a $ne operator object bypassed the filter: the response body differs materially from the baseline (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)",
-		param))
+		"sending %s as a $ne operator object bypassed the filter: the response body differs materially from the baseline AND from the $eq operator control %s[$eq] with the same value (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)",
+		param, param))
 	return nosqliFinding(rawURL, param, base, probe), nil
 }
 
