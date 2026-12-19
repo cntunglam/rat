@@ -1929,6 +1929,24 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 	if err != nil {
 		return err
 	}
+	// An explicit --item/--reject must match a real plan item: a typo'd ID
+	// (they are 16 hex chars) silently no-oping would leave the operator
+	// believing a switch-gated check was armed — a false-clean belief. The
+	// IDs are validated BEFORE any mutation so a bad ID never half-applies a
+	// combined --all-safe sweep either.
+	if itemID != "" {
+		idx := findPlanItem(items, itemID)
+		if idx < 0 {
+			return fmt.Errorf("approve: --item %q matches no plan item (IDs are in %s)", itemID, filepath.Join(w.Dir, "plan.json"))
+		}
+		if items[idx].Status != plan.StatusProposed {
+			return fmt.Errorf("approve: --item %q cannot be approved: the item is already %s (only %s items can be approved)",
+				itemID, items[idx].Status, plan.StatusProposed)
+		}
+	}
+	if rejectID != "" && findPlanItem(items, rejectID) < 0 {
+		return fmt.Errorf("approve: --reject %q matches no plan item (IDs are in %s)", rejectID, filepath.Join(w.Dir, "plan.json"))
+	}
 	// Collect the gate decisions as the plan is mutated, but emit them only AFTER
 	// the plan is persisted: a SavePlan failure must never log a decision that did
 	// not survive. An item already in the target state is neither re-transitioned
@@ -1962,6 +1980,24 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 	for _, d := range decisions {
 		emitGate(ctx, d.id, d.class, d.decision)
 	}
+	// Operator feedback: one line per applied decision, then a summary of the
+	// resulting plan state. Approve used to print nothing at all, so operators
+	// had no confirmation of what their decisions actually changed.
+	for _, d := range decisions {
+		fmt.Printf("approve: %s %s (%s)\n", d.decision, d.id, d.class)
+	}
+	var nApproved, nRejected, nProposed int
+	for _, it := range items {
+		switch it.Status {
+		case plan.StatusApproved:
+			nApproved++
+		case plan.StatusRejected:
+			nRejected++
+		case plan.StatusProposed:
+			nProposed++
+		}
+	}
+	fmt.Printf("approve: summary: %d approved, %d rejected, %d still proposed\n", nApproved, nRejected, nProposed)
 	if done {
 		w.State.Phase = workspace.PhasePlanApproved
 		if err := w.Save(); err != nil {
@@ -1969,6 +2005,17 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 		}
 	}
 	return nil
+}
+
+// findPlanItem returns the index of the plan item with the given ID, or -1
+// when no item matches.
+func findPlanItem(items []plan.Item, id string) int {
+	for i := range items {
+		if items[i].ID == id {
+			return i
+		}
+	}
+	return -1
 }
 
 // runVerify records the operator's results-gate verdict and moves the

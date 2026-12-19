@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -471,6 +472,98 @@ func TestApprove_AlreadyRejectedNotReLogged(t *testing.T) {
 	gates, err := audit.Query(filepath.Join(dir, "audit.db"), audit.Filter{Kind: "gate"})
 	require.NoError(t, err)
 	assert.Empty(t, gates, "re-rejecting an already-rejected item must emit no gate event")
+}
+
+// captureStdout runs fn and returns everything it wrote to os.Stdout.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	fn()
+	require.NoError(t, w.Close())
+	os.Stdout = orig
+	return <-done
+}
+
+// approvePlanSetup creates a discovered-phase workspace holding the given plan.
+func approvePlanSetup(t *testing.T, items ...plan.Item) (*workspace.Workspace, string) {
+	t.Helper()
+	dir := t.TempDir()
+	w, err := workspace.Create(dir, "d")
+	require.NoError(t, err)
+	w.State.Phase = workspace.PhaseDiscovered
+	require.NoError(t, w.Save())
+	require.NoError(t, w.SavePlan(items))
+	return w, dir
+}
+
+// A typo'd --item ID (16-hex IDs are easy to mistype and no command lists
+// them) must fail loudly: silently exiting 0 left operators believing a
+// switch-gated check was armed.
+func TestApprove_UnknownItemIDErrors(t *testing.T) {
+	w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
+
+	err := runApprove(w, false, "deadbeefdeadbeef", "", false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "matches no plan item")
+
+	items, lerr := w.LoadPlan()
+	require.NoError(t, lerr)
+	assert.Equal(t, plan.StatusProposed, items[0].Status, "a failed approve must not mutate the plan")
+}
+
+func TestApprove_UnknownRejectIDErrors(t *testing.T) {
+	w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
+
+	err := runApprove(w, false, "", "deadbeefdeadbeef", false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "matches no plan item")
+}
+
+// --item on an item that is not in proposed status must say why instead of
+// silently doing nothing.
+func TestApprove_NonProposedItemErrorsWithReason(t *testing.T) {
+	for status, want := range map[plan.Status]string{
+		plan.StatusApproved: "already approved",
+		plan.StatusRejected: "already rejected",
+	} {
+		w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: status})
+		err := runApprove(w, false, "abc123", "", false)
+		require.Error(t, err, status)
+		assert.Contains(t, err.Error(), want, status)
+	}
+}
+
+// A valid proposed ID applies the decision, prints one line for it plus a
+// summary, and the handler exits 0; an unknown ID exits 1.
+func TestApprove_ValidItemPrintsDecisionAndHandlerExits0(t *testing.T) {
+	w, dir := approvePlanSetup(t,
+		plan.Item{ID: "safe1", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed},
+		plan.Item{ID: "mut1", Class: "account-takeover", Target: "http://h/b", Mutating: true, Status: plan.StatusProposed})
+
+	var err error
+	out := captureStdout(t, func() { err = runApprove(w, false, "safe1", "", false) })
+	require.NoError(t, err)
+	assert.Contains(t, out, "approved safe1 (sql-injection)", "one line per applied decision")
+	assert.Contains(t, out, "1 approved, 0 rejected, 1 still proposed", "summary counts")
+
+	// Handler level: an unknown ID exits 1, a valid one exits 0 with its line.
+	code := -1
+	captureStdout(t, func() { code = approveHandler([]string{"-workspace", dir, "--item", "nope123"}) })
+	assert.Equal(t, 1, code, "an unknown --item ID must exit non-zero")
+
+	out2 := captureStdout(t, func() { code = approveHandler([]string{"-workspace", dir, "--item", "mut1", "--done"}) })
+	assert.Equal(t, 0, code)
+	assert.Contains(t, out2, "approved mut1 (account-takeover)")
+	assert.Contains(t, out2, "2 approved, 0 rejected, 0 still proposed")
 }
 
 // phaseCompleteOutcome returns the Outcome recorded on the "<phase> complete"
