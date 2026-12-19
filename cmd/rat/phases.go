@@ -2162,6 +2162,7 @@ func discoverHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
+	warnUnscopedTargets(cfg)
 	w, err := openOrCreate(*wsDir, cfg)
 	if err != nil {
 		printErr(err)
@@ -2242,6 +2243,7 @@ func executeHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
+	warnUnscopedTargets(cfg)
 	if workspace.ConfigDigest(cfg) != w.State.ConfigDigest {
 		fmt.Fprintln(os.Stderr, "error: config does not match this workspace (digest mismatch)")
 		return 1

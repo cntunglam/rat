@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -178,6 +180,38 @@ func TestRunPipeline_ResultsGateGarbageFailsClosed(t *testing.T) {
 	assert.Equal(t, workspace.PhaseExecuted, w.State.Phase, "phase stays executed; the gate is retryable")
 	_, statErr := os.Stat(filepath.Join(out, "report.md"))
 	assert.True(t, os.IsNotExist(statErr), "no report on a failed-closed results gate")
+}
+
+// A target the policy engine would refuse at run time must be surfaced as a
+// warning before the run: the check goes through the same engine, so it also
+// catches the cases a host-glob approximation misses (path-scoped in_scope,
+// out_of_scope winning over in_scope, a trailing-dot pattern).
+func TestWarnUnscopedTargets_MatchesPolicyEngine(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	cfg := &config.Engagement{
+		Targets: []string{
+			"https://app.example.com/api/x", // in scope
+			"https://app.example.com/admin", // path-scoped in_scope misses it
+			"https://both.example.com",      // out_of_scope wins over in_scope
+			"https://dot.example.com",       // trailing-dot pattern does not match
+		},
+		Scope: config.Scope{
+			InScope:    []string{"app.example.com/api/*", "both.example.com", "dot.example.com."},
+			OutOfScope: []string{"both.example.com"},
+		},
+	}
+	warnUnscopedTargets(cfg)
+	logged := buf.String()
+
+	assert.NotContains(t, logged, "https://app.example.com/api/x", "an in-scope target must not warn")
+	for _, want := range []string{"https://app.example.com/admin", "https://both.example.com", "https://dot.example.com"} {
+		assert.Contains(t, logged, want)
+	}
+	assert.Equal(t, 3, strings.Count(logged, "WARNING"))
 }
 
 // output_dir is optional: a verified run renders its report into the

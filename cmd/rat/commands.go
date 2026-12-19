@@ -6,12 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/signal"
 	"strings"
 
 	"github.com/cntunglam/rat/internal/config"
 	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/policy"
 	"github.com/cntunglam/rat/internal/verifier"
 	"github.com/cntunglam/rat/internal/workspace"
 )
@@ -143,6 +145,20 @@ func finalReport(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	return runReportFor(ctx, w, cfg.OutputDir, cfg)
 }
 
+// warnUnscopedTargets logs a non-fatal warning for every configured target the
+// policy engine would refuse, so a scope mismatch surfaces before a priced run
+// instead of as silently denied requests during it. The check goes through the
+// same policy.Engine the HTTP gateway uses, so the warning always matches
+// runtime behavior (out_of_scope wins, path-scoped in_scope, blocked_paths).
+func warnUnscopedTargets(cfg *config.Engagement) {
+	pol := policy.New(cfg.Scope, cfg.Policy)
+	for _, t := range cfg.Targets {
+		if d := pol.CheckScope(t); !d.Allowed {
+			log.Printf("WARNING: target %s would be refused by the scope policy (%s); every request to it will be denied", t, d.Reason)
+		}
+	}
+}
+
 // buildVerifier selects the gate for a run. --auto (or verifier: "model") builds
 // the ModelVerifier from VerifierModel; everything else keeps a human in the
 // loop. It refuses an autonomous run whose verifier_model is unset, so no run
@@ -187,6 +203,7 @@ func runHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
+	warnUnscopedTargets(cfg)
 	w, err := openOrCreate(*wsDir, cfg)
 	if err != nil {
 		printErr(err)
