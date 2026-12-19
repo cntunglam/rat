@@ -25,9 +25,23 @@ import (
 // machinery (sqli.go): the baseline (param=orig) must be a stable 2xx (two
 // fetches equal), and the operator probe must yield a response whose BODY
 // differs from the baseline and is itself stable (two fetches equal). Bodies are
-// compared after (a) un-reflecting the injected operator key (any raw/HTML/URL/
-// JSON-escaped copy of "param[$ne]" is rewritten back to "param", so an echo of
-// the operator key in the page never registers) and (b) whitespace collapsing.
+// compared after (a) un-reflecting the injected keys (any raw/HTML/URL/
+// JSON-escaped copy of "param[$ne]" or of the control key "param[__rat_ctl]"
+// is rewritten back to "param", so an echo of an injected key in the page never
+// registers) and (b) whitespace collapsing.
+//
+// An inert CONTROL probe brackets the differential: the query is rewritten
+// exactly as for the operator probe — original parameter deleted — but with the
+// non-operator key param[__rat_ctl]=<orig>, which no query engine gives operator
+// semantics. The control must be body-equivalent to the baseline; otherwise the
+// whole family is inconclusive and yields no finding. This is what separates
+// "$ne interpreted" from "parameter renamed/absent": a backend that does not
+// parse bracketed keys (Django/Flask/Go/Java/Spring — most of the web) sees the
+// control AND the $ne probe as the parameter being missing, and a search or
+// listing endpoint legitimately returns a different stable body for a missing
+// filter param. Without the control, that param-removal differential reads as a
+// verified operator bypass — a false High on a healthy app. The control costs
+// one extra request per probe point.
 // Conservative by design:
 //   - The probe response must itself be 2xx: a non-2xx body (throttling like
 //     429/5xx, or a framework rejecting the operator shape with a stable 400/500
@@ -35,6 +49,9 @@ import (
 //     framework error page is never scored as a bypassed filter.
 //   - A STATUS-ONLY change (e.g. 200 -> 204 with an unchanged body) is NOT a hit:
 //     the normalized bodies must differ.
+//   - The probe body must differ from BOTH the baseline and the inert control
+//     body: a response equal to the control is the param-absent shape, not
+//     operator parsing.
 //   - A noisy endpoint (baseline unequal across repeats, or the probe response
 //     not reproducible) yields no finding.
 //   - The baseline is re-fetched after the probes: if it no longer equals the
@@ -76,6 +93,12 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 	}
 	orig := u.Query().Get(param)
 	opKey := param + "[$ne]"
+	// ctlKey is the inert control key: the same bracketed shape as opKey, and the
+	// original parameter is deleted for it exactly as for the operator probe, but
+	// __rat_ctl is not a query operator on any engine. Comparing the control
+	// against the baseline attributes a $ne differential to operator parsing
+	// instead of to the parameter being renamed/absent (see CheckNoSQLi's doc).
+	ctlKey := param + "[__rat_ctl]"
 
 	// send issues one probe with the given values at the configured location
 	// (query string or urlencoded body). ok=false signals an auth failure (no
@@ -113,12 +136,24 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		q.Set(opKey, orig)
 		return q
 	}
+	// ctlQuery mirrors opQuery with the inert control key: identical shape,
+	// original parameter deleted, same value — only the key differs.
+	ctlQuery := func() url.Values {
+		if !isGETLocation(method) {
+			return url.Values{ctlKey: {orig}}
+		}
+		q := u.Query()
+		q.Del(param)
+		q.Set(ctlKey, orig)
+		return q
+	}
 
-	// norm un-reflects the injected operator key (replacing every encoded copy of
-	// "param[$ne]" with "param") then whitespace-collapses, applied identically to
-	// baseline and probe so an echo of the key does not register as a change.
+	// norm un-reflects the injected keys (replacing every encoded copy of
+	// "param[$ne]" or "param[__rat_ctl]" with "param") then whitespace-collapses,
+	// applied identically to baseline, control and probe so an echo of an injected
+	// key does not register as a change.
 	norm := func(ev finding.Evidence) string {
-		return normalizeProbeBody(ev.Response.Body, opKey, param)
+		return normalizeProbeBody(normalizeProbeBody(ev.Response.Body, opKey, param), ctlKey, param)
 	}
 	same := func(a, b finding.Evidence) bool {
 		return a.Response.Status == b.Response.Status && norm(a) == norm(b)
@@ -150,6 +185,20 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 		return finding.Finding{}, nil // unstable baseline: noisy endpoint
 	}
 
+	// Control: the inert bracketed key must be body-equivalent to the baseline. A
+	// backend that ignores bracketed keys sees the control exactly as it sees the
+	// $ne probe — the parameter renamed/absent — so when the control differs from
+	// the baseline, any $ne differential could be pure param removal and the whole
+	// family is inconclusive (no finding). An auth failure on the control is no
+	// signal, like everywhere else in this detector.
+	ctl, ok, err := send(ctlQuery())
+	if err != nil {
+		return finding.Finding{}, err
+	}
+	if !ok || !same(ctl, base) {
+		return finding.Finding{}, nil // bracketed-key family inconclusive
+	}
+
 	probe, ok, err := send(opQuery())
 	if err != nil {
 		return finding.Finding{}, err
@@ -164,8 +213,10 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 	if probe.Response.Status < 200 || probe.Response.Status >= 300 {
 		return finding.Finding{}, nil
 	}
-	// The differential must be a BODY change: a status-only change is not a hit.
-	if norm(probe) == norm(base) {
+	// The differential must be a BODY change vs BOTH the baseline and the inert
+	// control: a status-only change is not a hit, and a body equal to the control
+	// is the param-absent shape, not operator parsing.
+	if norm(probe) == norm(base) || norm(probe) == norm(ctl) {
 		return finding.Finding{}, nil
 	}
 	probe2, ok, err := send(opQuery())
@@ -186,8 +237,8 @@ func checkNoSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 
 	base.Note = appendNote(base.Note, "baseline request with the original parameter value")
 	probe.Note = appendNote(probe.Note, fmt.Sprintf(
-		"sending %s as a $ne operator object bypassed the filter: the response body differs materially from the baseline (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)",
-		param))
+		"sending %s as a $ne operator object bypassed the filter: the response body differs materially from the baseline AND from the inert control-key probe %s[__rat_ctl] with the same value (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)",
+		param, param))
 	return nosqliFinding(rawURL, param, base, probe), nil
 }
 

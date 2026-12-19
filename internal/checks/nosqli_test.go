@@ -121,3 +121,101 @@ func TestNoSQLi_PropagatesEngineError(t *testing.T) {
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Equal(t, "", f.Class)
 }
+
+// TestNoSQLi_BracketedKeysIgnoredNoFinding: a healthy backend that does NOT
+// parse bracketed keys sees both the $ne probe (id[$ne]=1, original param
+// deleted) and any other bracketed key as "parameter absent". A listing
+// endpoint legitimately answers a missing filter param with a different, stable
+// body — pre-control, the oracle read that param-removal differential as a
+// verified operator bypass (a false High, auto-approvable). The inert control
+// probe must make the family inconclusive instead.
+func TestNoSQLi_BracketedKeysIgnoredNoFinding(t *testing.T) {
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		if v := r.URL.Query().Get("id"); v != "" {
+			_, _ = w.Write([]byte("<ul><li>alice</li></ul>")) // filtered results
+			return
+		}
+		// Every bracketed key (id[$ne], id[__rat_ctl]) is unknown to this backend:
+		// the parameter is effectively absent and the full list is shown.
+		_, _ = w.Write([]byte("<p>showing all 3 results</p>"))
+	})
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	require.NoError(t, err)
+	assert.Equal(t, "", f.Class, "a param-removal differential must not be a finding")
+	assert.Empty(t, f.Evidence)
+}
+
+// TestNoSQLi_VulnerableBackendControlIgnoredStillFinds: a Mongo-style backend
+// that interprets id[$ne] (filter bypassed, other users' records leak) and
+// ignores the inert control key (falls back to the baseline result) must still
+// be flagged — the control probe must not suppress a genuine operator bypass.
+func TestNoSQLi_VulnerableBackendControlIgnoredStillFinds(t *testing.T) {
+	var sawControl bool
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if _, bypassed := q["id[$ne]"]; bypassed {
+			// {id: {$ne: 1}} matched "everything not equal to 1": a leaked list.
+			_, _ = w.Write([]byte("<ul><li>alice</li><li>bob</li><li>carol</li></ul>"))
+			return
+		}
+		if _, ctl := q["id[__rat_ctl]"]; ctl {
+			sawControl = true // decoded, but not an operator: filter unchanged
+		}
+		_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
+	})
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	require.NoError(t, err)
+	assert.Equal(t, "nosql-injection", f.Class)
+	assert.False(t, f.Unverified)
+	assert.True(t, sawControl, "the inert control probe must be sent")
+}
+
+// TestNoSQLi_ControlProbeRequestBudget: the control adds at most 2 requests per
+// probe point over the pre-control oracle (baseline x2, probe x2, baseline
+// re-fetch = 5 on the hit path), and an inconclusive control aborts the family
+// early instead of spending the full probe sequence (pre-fix: 5 requests and a
+// false finding).
+func TestNoSQLi_ControlProbeRequestBudget(t *testing.T) {
+	t.Run("hit path stays within +2", func(t *testing.T) {
+		var mu sync.Mutex
+		n := 0
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			if _, bypassed := r.URL.Query()["id[$ne]"]; bypassed {
+				_, _ = w.Write([]byte("<ul><li>alice</li><li>bob</li></ul>"))
+				return
+			}
+			_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
+		})
+		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+		require.NoError(t, err)
+		require.Equal(t, "nosql-injection", f.Class)
+		mu.Lock()
+		got := n
+		mu.Unlock()
+		assert.LessOrEqualf(t, got, 7, "at most 2 extra requests over the 5-request pre-control hit path, got %d", got)
+	})
+	t.Run("inconclusive control aborts early", func(t *testing.T) {
+		var mu sync.Mutex
+		n := 0
+		eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			if r.URL.Query().Get("id") != "" {
+				_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
+				return
+			}
+			_, _ = w.Write([]byte("<p>showing all results</p>"))
+		})
+		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+		require.NoError(t, err)
+		assert.Equal(t, "", f.Class)
+		mu.Lock()
+		got := n
+		mu.Unlock()
+		assert.LessOrEqualf(t, got, 4, "an inconclusive control must abort before the operator probe family (pre-fix spent the full 5-request sequence), got %d", got)
+	})
+}
