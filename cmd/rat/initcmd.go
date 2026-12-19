@@ -47,6 +47,9 @@ func initHandler(args []string) int {
 
 // renderInitConfig builds the scaffold. Values are quoted with strconv.Quote
 // (valid YAML double-quoted scalars) so user input cannot break the document.
+// The scaffold must satisfy the command init itself prints (`run --auto`): a
+// model verifier with its verifier_model block, and an output_dir so the final
+// report step has somewhere to render.
 func renderInitConfig(target, scope, provider, model string) string {
 	q := strconv.Quote
 	return "name: " + q("engagement-"+scope) + "\n" +
@@ -58,5 +61,9 @@ func renderInitConfig(target, scope, provider, model string) string {
 		"  - id: user-b\n    role: user\n    bearer_token: \"<REPLACE-TOKEN-B>\"\n" +
 		"policy:\n  read_only: true\n  allow_mutations: false\n" +
 		"budgets:\n  max_requests: 400\n  max_duration: 20m\n  max_tokens: 600000\n" +
-		"provider:\n  name: " + q(provider) + "\n  model: " + q(model) + "\n"
+		"provider:\n  name: " + q(provider) + "\n  model: " + q(model) + "\n" +
+		"verifier: model  # gates approve/verify; \"model\" is required for `run --auto` (\"human\" gates by hand)\n" +
+		"verifier_model:  # the gate model; mirrors provider unless you want a different one\n" +
+		"  name: " + q(provider) + "\n  model: " + q(model) + "\n" +
+		"output_dir: \"./out\"  # where report.md / report.html / findings.json are written\n"
 }
