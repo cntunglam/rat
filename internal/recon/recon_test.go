@@ -76,6 +76,50 @@ func TestDiscover_SurfacesAnchorOnlyEndpoints(t *testing.T) {
 	}
 }
 
+// A hash-routed SPA lists its views as href="#/route": the static crawler cannot
+// render them, but they must still appear in the surface (pre-fix linkRe stopped
+// at '#', so every route was invisible and the app collapsed to one page). The
+// fragment is recorded, never fetched — re-fetching the same document per route
+// would only burn budget — and an in-page anchor is not a route.
+func TestDiscover_SurfacesHashRoutes(t *testing.T) {
+	var rootHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			rootHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body>
+<a href="#/route">route</a>
+<a href="#/search?q=cat">search</a>
+<a href="/app#/orders/1">orders</a>
+<a href="#top">in-page anchor</a>
+</body></html>`))
+	}))
+	t.Cleanup(srv.Close)
+
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
+	require.NoError(t, err)
+	assert.Contains(t, s.Endpoints, "/#/route")
+	assert.Contains(t, s.Endpoints, "/#/search?q=cat")
+	assert.Contains(t, s.Endpoints, "/app#/orders/1", "a route on a sub-path keeps its path and query")
+	assert.Contains(t, s.Endpoints, "/app", "the document behind a route is still surfaced")
+	for _, e := range s.Endpoints {
+		assert.NotContains(t, e, "top", "an in-page anchor is not a route and must not enter the surface")
+	}
+	assert.Equal(t, int32(1), rootHits.Load(), "fragment links must not re-fetch the document")
+}
+
+// IsHashRoute is the one predicate both crawlers use to tell a client-side route
+// from an in-page anchor, so "fragment route" means the same thing everywhere.
+func TestIsHashRoute(t *testing.T) {
+	for _, route := range []string{"/orders", "/search?q=cat", "!/legacy", "orders/1", "search?q="} {
+		assert.True(t, IsHashRoute(route), "hash-router route %q", route)
+	}
+	for _, anchor := range []string{"", "top", "section-1", "install", "v1.2.3"} {
+		assert.False(t, IsHashRoute(anchor), "in-page anchor %q", anchor)
+	}
+}
+
 func TestDiscover_ExtractsFrontendSecretCandidate(t *testing.T) {
 	srv := site(t, `<script src="app.js"></script>`, `var cfg = {api_key:"AKIAABCDEFGHIJKLMNOP"};`)
 	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, "")
