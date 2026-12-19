@@ -163,6 +163,58 @@ func TestSaveLoadResults_RoundTrips(t *testing.T) {
 	assert.Equal(t, s.List(), got.List())
 }
 
+// results.json is persisted evidence next to the shareable report artifacts:
+// live Authorization/Cookie header values captured by the httpengine must
+// never reach it, while the reproduction metadata (method/URL/status/body)
+// is retained.
+func TestSaveResults_RedactsEvidenceCredentials(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Create(dir, "dig")
+	require.NoError(t, err)
+	s := finding.NewStore()
+	s.Add(context.Background(), finding.Finding{
+		Title: "IDOR", Class: "broken-access-control", Severity: "high", Endpoint: "http://t/x",
+		Consequence: "c", Remediation: "r", Active: true, Verification: "verified",
+		Evidence: []finding.Evidence{{
+			Request: finding.CapturedRequest{
+				Method: "GET", URL: "http://t/x",
+				Headers: map[string]string{"Authorization": "Bearer SECRET-TOKEN", "Cookie": "session=SECRET"},
+				Body:    "req-body",
+			},
+			Response: finding.CapturedResponse{
+				Status:  200,
+				Headers: map[string]string{"Set-Cookie": "session=SECRET; HttpOnly"},
+				Body:    "resp-body",
+			},
+		}},
+	})
+	require.NoError(t, w.SaveResults(s))
+
+	raw, err := os.ReadFile(filepath.Join(dir, "results.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "SECRET", "no credential value may reach results.json")
+	assert.Contains(t, string(raw), "[REDACTED]", "the redaction marker must be present")
+	assert.Contains(t, string(raw), `"method": "GET"`)
+	assert.Contains(t, string(raw), `"url": "http://t/x"`)
+	assert.Contains(t, string(raw), `"status": 200`)
+	assert.Contains(t, string(raw), "req-body")
+	assert.Contains(t, string(raw), "resp-body")
+
+	fi, err := os.Stat(filepath.Join(dir, "results.json"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+
+	// The reload path yields the redacted copy; re-saving is idempotent.
+	got, err := w.LoadResults()
+	require.NoError(t, err)
+	require.Len(t, got.List(), 1)
+	assert.Equal(t, "Bearer [REDACTED]", got.List()[0].Evidence[0].Request.Headers["Authorization"])
+	require.NoError(t, w.SaveResults(got))
+	raw2, err := os.ReadFile(filepath.Join(dir, "results.json"))
+	require.NoError(t, err)
+	assert.Equal(t, string(raw), string(raw2))
+}
+
 func TestSaveLoadPlan_RoundTrips(t *testing.T) {
 	w, err := Create(t.TempDir(), "dig")
 	require.NoError(t, err)

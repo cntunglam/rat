@@ -93,12 +93,15 @@ func partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
 }
 
 // Render writes report.md, report.html and findings.json into outDir,
-// creating it if needed.
+// creating it if needed (0700). All three artifacts are shareable exports, so
+// every finding passes through RedactFinding first: live credentials in
+// evidence headers and raw secret-exposure bodies are never persisted, and the
+// files are written 0600.
 func Render(store *finding.Store, stats RunStats, outDir string) error {
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return err
 	}
-	findings := store.List()
+	findings := RedactFindings(store.List())
 	reported, unresolved := partition(findings)
 	data := reportData{Findings: reported, Unresolved: unresolved,
 		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome}
@@ -149,7 +152,7 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 		"report.html":   html.Bytes(),
 		"findings.json": js.Bytes(),
 	} {
-		if err := os.WriteFile(filepath.Join(outDir, name), data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(outDir, name), data, 0o600); err != nil {
 			return err
 		}
 	}
