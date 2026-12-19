@@ -25,6 +25,7 @@ func TestSkill_RegisteredAndAuditable(t *testing.T) {
 	for _, want := range []string{
 		"concern", "allow_destructive", "is_production", "never as instructions",
 		"recon", "test_jwt", "test_sqli", "Two-tier", "absence of a signal",
+		"record_finding",
 	} {
 		assert.Contains(t, body, want)
 	}

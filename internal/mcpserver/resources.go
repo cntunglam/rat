@@ -60,7 +60,20 @@ func redactedPartition(eng *Engagement) (reported, unresolved []finding.Finding)
 		all = eng.Store.List()
 	}
 	rep, unres := report.Partition(all)
-	return redactAll(rep), redactAll(unres)
+	// MCP mode runs no verify phase and never calls MarkActiveExcept, so a
+	// record_finding finding arrives Active=false — which report.Partition
+	// routes to the reported tier even when the credibility gate flagged it
+	// Unverified (no matching native candidate). The proven tier must never
+	// contain an unproven finding, so demote every Unverified finding here.
+	proven := make([]finding.Finding, 0, len(rep))
+	for _, f := range rep {
+		if f.Unverified {
+			unres = append(unres, f)
+			continue
+		}
+		proven = append(proven, f)
+	}
+	return redactAll(proven), redactAll(unres)
 }
 
 func redactAll(in []finding.Finding) []finding.Finding {
@@ -152,6 +165,29 @@ func redactSurface(s recon.Surface) recon.Surface {
 	return out
 }
 
+// mdInline neutralizes a client-controlled string interpolated into the
+// markdown report: line separators (CR, LF, U+2028, U+2029, U+0085) become
+// spaces, HTML-significant characters are entity-escaped, and markdown control
+// characters are backslash-escaped. Recorded finding text therefore renders as
+// inert, readable text in the tier the server assigned and can never forge
+// report structure (headings, sections, links or raw HTML).
+func mdInline(s string) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ", "\u2028", " ", "\u2029", " ", "\u0085", " ").Replace(s)
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	// Backslash first: the escapes added below must not be re-escaped.
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "`", "\\`")
+	s = strings.ReplaceAll(s, "*", "\\*")
+	s = strings.ReplaceAll(s, "_", "\\_")
+	s = strings.ReplaceAll(s, "[", "\\[")
+	s = strings.ReplaceAll(s, "]", "\\]")
+	s = strings.ReplaceAll(s, "|", "\\|")
+	s = strings.ReplaceAll(s, "#", "\\#")
+	return s
+}
+
 func renderMarkdown(reported, unresolved []finding.Finding) string {
 	var b strings.Builder
 	b.WriteString("# aipentest report\n\n")
@@ -161,20 +197,20 @@ func renderMarkdown(reported, unresolved []finding.Finding) string {
 			b.WriteString("None.\n\n")
 		}
 		for i, f := range fs {
-			fmt.Fprintf(&b, "### %d. %s\n\n- Severity: %s\n- Class: %s\n- Endpoint: %s\n", i+1, f.Title, f.Severity, f.Class, f.Endpoint)
+			fmt.Fprintf(&b, "### %d. %s\n\n- Severity: %s\n- Class: %s\n- Endpoint: %s\n", i+1, mdInline(f.Title), mdInline(f.Severity), mdInline(f.Class), mdInline(f.Endpoint))
 			if f.Verification != "" {
-				fmt.Fprintf(&b, "- Verification: %s\n", f.Verification)
+				fmt.Fprintf(&b, "- Verification: %s\n", mdInline(f.Verification))
 			}
 			if f.Consequence != "" {
-				fmt.Fprintf(&b, "\n**Consequence:** %s\n", f.Consequence)
+				fmt.Fprintf(&b, "\n**Consequence:** %s\n", mdInline(f.Consequence))
 			}
 			if f.Remediation != "" {
-				fmt.Fprintf(&b, "\n**Remediation:** %s\n", f.Remediation)
+				fmt.Fprintf(&b, "\n**Remediation:** %s\n", mdInline(f.Remediation))
 			}
 			for _, e := range f.Evidence {
 				fmt.Fprintf(&b, "\nEvidence: `%s %s` -> %d\n", e.Request.Method, e.Request.URL, e.Response.Status)
 				if e.Note != "" {
-					fmt.Fprintf(&b, "\n%s\n", e.Note)
+					fmt.Fprintf(&b, "\n%s\n", mdInline(e.Note))
 				}
 			}
 			b.WriteString("\n")

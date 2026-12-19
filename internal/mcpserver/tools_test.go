@@ -51,10 +51,11 @@ func TestServer_ListsNonDestructiveTools(t *testing.T) {
 	}
 	for _, n := range []string{"recon", "http_request", "scan_ports", "enumerate_dns", "run_nuclei", "run_stack_check",
 		"scan_frontend_secrets", "scan_source_secrets", "compare_access", "test_unauthenticated_access",
-		"test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli"} {
+		"test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli",
+		"record_finding"} {
 		assert.True(t, got[n], "missing %s", n)
 	}
-	for _, n := range []string{"propose_action", "record_finding", "execute",
+	for _, n := range []string{"propose_action", "execute",
 		"run_dom_xss", "test_session", "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit"} {
 		assert.False(t, got[n], "must not expose %s", n)
 	}

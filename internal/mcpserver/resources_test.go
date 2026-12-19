@@ -188,3 +188,14 @@ func TestResources_SurfaceServesLiveDiscoveredSurface(t *testing.T) {
 	assert.Contains(t, body, "api/search")
 	assert.NotContains(t, body, "live.acct.jwtvalue")
 }
+
+// mdInline must flatten every line separator and escape HTML and markdown
+// control characters, so interpolated client text can never forge report
+// structure or inject raw HTML.
+func TestMdInline(t *testing.T) {
+	assert.Equal(t, "a  b c d e", mdInline("a\r\nb\u2028c\u2029d\u0085e"))
+	assert.Equal(t, "&lt;img src=x onerror=alert(1)&gt;", mdInline("<img src=x onerror=alert(1)>"))
+	assert.Equal(t, "tom &amp; jerry", mdInline("tom & jerry"))
+	assert.Equal(t, `\[click\](javascript:alert(1))`, mdInline("[click](javascript:alert(1))"))
+	assert.Equal(t, "\\`code\\` \\*em\\* \\_u\\_ a\\|b \\#h c\\\\d", mdInline("`code` *em* _u_ a|b #h c\\d"))
+}
