@@ -2,6 +2,7 @@ package browserrecon
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -64,47 +65,88 @@ func TestDOMXSSFinding_Shape(t *testing.T) {
 	assert.Contains(t, f.Evidence[0].Note, "marker fired")
 }
 
-// The probe targets come from the fragment routes the crawlers actually
-// discovered: a route observed with a query parameter becomes a target with that
-// parameter's value emptied (CheckDOMXSS injects the marked payload), keeping the
-// route's other observed parameters so the view still renders. Routes without a
-// parameter have no injection point, and a plain server path is not a fragment
-// sink, so neither is probed.
+// The probe targets are the fragment routes the crawlers discovered, alongside
+// the well-known seed. A discovered route yields one target per query parameter
+// with the observed values dropped, so a route seen with many value combinations
+// is probed once per (document, route, parameter); a route discovered under a
+// sub-path is probed on that document. A route with no parameter has no injection
+// point and a plain server path is not a fragment sink, so neither is probed.
 func TestDOMXSSTargets_SeedsFromDiscoveredRoutes(t *testing.T) {
 	got := DOMXSSTargets([]string{"http://app.test"},
-		"/#/orders",          // hash route, no query param: nothing to inject into
-		"/api/users?id=1",    // a server path, not a fragment sink
-		"/#/lookup?term=cat", // a discovered route with a param
-		"https://app.test/#/product?id=7&review=1",
+		"/#/orders",                // hash route, no query param: nothing to inject into
+		"/api/users?id=1",          // a server path, not a fragment sink
+		"/#/lookup?term=cat",       // a discovered route with a param
+		"/app#/lookup?term=dog",    // the same route under a sub-path: its own document
+		"/#/product?id=7&review=1", // two params on one route
+		"/#/product?id=8&review=2", // other values for the same route: no new targets
 	)
-	require.Len(t, got, 3)
-	assert.Equal(t, DOMXSSTarget{URL: "http://app.test/#/lookup?term=", Param: "term"}, got[0])
-	// Both params of a two-param route are probed, one target each, in sorted
-	// param order; the non-probed param keeps its observed value.
-	assert.Equal(t, DOMXSSTarget{URL: "http://app.test/#/product?id=&review=1", Param: "id"}, got[1])
-	assert.Equal(t, DOMXSSTarget{URL: "http://app.test/#/product?id=7&review=", Param: "review"}, got[2])
+	assert.Equal(t, []DOMXSSTarget{
+		{URL: "http://app.test/#/search?q=", Param: "q"},
+		{URL: "http://app.test/#/lookup?term=", Param: "term"},
+		{URL: "http://app.test/app#/lookup?term=", Param: "term"},
+		{URL: "http://app.test/#/product?id=&review=", Param: "id"},
+		{URL: "http://app.test/#/product?id=&review=", Param: "review"},
+	}, got)
 }
 
-// Discovered routes REPLACE the hardcoded seed list rather than adding to it:
-// probing a route the app does not have is wasted browser time, and the seed
-// list exists only for an engagement where nothing was discovered.
-func TestDOMXSSTargets_DiscoveredRoutesReplaceTheHardcodedSeed(t *testing.T) {
-	got := DOMXSSTargets([]string{"http://app.test", "http://app.test/"}, "/#/lookup?term=cat", "/#/lookup?term=dog")
-	require.Len(t, got, 1, "the same route+param discovered twice is one target; a repeated base dedups")
-	assert.Equal(t, "http://app.test/#/lookup?term=", got[0].URL)
-	for _, tg := range got {
-		assert.NotContains(t, tg.URL, "/search", "the hardcoded fallback seed must not be probed once a route was discovered")
+// A route discovered under a sub-path lives on that document: probing it on the
+// site root would render a page that has no such sink, so the probe could never
+// fire. The document part of the endpoint is resolved against the base.
+func TestDOMXSSTargets_ProbesTheDocumentTheRouteWasFoundOn(t *testing.T) {
+	got := DOMXSSTargets([]string{"http://app.test"}, "/app#/lookup?term=cat", "/docs/v2#/x?q=1")
+	assert.Equal(t, []DOMXSSTarget{
+		{URL: "http://app.test/#/search?q=", Param: "q"},
+		{URL: "http://app.test/app#/lookup?term=", Param: "term"},
+		{URL: "http://app.test/docs/v2#/x?q=", Param: "q"},
+	}, got)
+
+	// An absolute discovered endpoint resolves to itself, so a route found on one
+	// in-scope host is not probed against a different base.
+	abs := DOMXSSTargets([]string{"http://app.test"}, "https://app.test/app#/lookup?term=cat")
+	require.Len(t, abs, 2)
+	assert.Equal(t, DOMXSSTarget{URL: "https://app.test/app#/lookup?term=", Param: "term"}, abs[1])
+}
+
+// Each target is auto-approvable and costs one execute-phase browser render, so
+// the total is capped: a surface with hundreds of parameterised routes cannot
+// turn the DOM-XSS sweep into an unbounded render loop. The build order is
+// deterministic, so the cap keeps the same targets from run to run and never
+// drops the known seed.
+func TestDOMXSSTargets_CapsTotalTargets(t *testing.T) {
+	endpoints := make([]string, 0, 200)
+	for i := 0; i < 200; i++ {
+		endpoints = append(endpoints, fmt.Sprintf("/#/product%d?id=%d&ref=r%d", i, i, i))
 	}
+	got := DOMXSSTargets([]string{"http://app.test", "http://app2.test"}, endpoints...)
+	require.Len(t, got, maxDOMXSSTargets)
+	assert.Equal(t, "http://app.test/#/search?q=", got[0].URL, "the known seed is first, so the cap never drops it")
+	assert.Equal(t, got, DOMXSSTargets([]string{"http://app.test", "http://app2.test"}, endpoints...),
+		"the same input yields the same capped set")
 }
 
-// With nothing discovered — no routes at all, or only routes a probe cannot use
-// — the well-known fragment sink is still seeded, so a fresh engagement keeps
-// its deterministic DOM-XSS coverage.
+// The known seed is probed alongside the discovered routes — it is
+// false-positive-safe and covers the classic sink an app may not link to — and
+// only once: a discovered route that IS the seed dedupes against it.
+func TestDOMXSSTargets_AlwaysIncludesKnownSeedDeduped(t *testing.T) {
+	got := DOMXSSTargets([]string{"http://app.test", "http://app.test/"}, "/#/track-result?id=5", "/#/track-result?id=6")
+	assert.Equal(t, []DOMXSSTarget{
+		{URL: "http://app.test/#/search?q=", Param: "q"},
+		{URL: "http://app.test/#/track-result?id=", Param: "id"},
+	}, got, "the known seed is kept alongside the discovered route; a repeated base and a repeated route+param dedupe")
+
+	dup := DOMXSSTargets([]string{"http://app.test"}, "/#/search?q=cat")
+	assert.Equal(t, []DOMXSSTarget{{URL: "http://app.test/#/search?q=", Param: "q"}}, dup,
+		"a discovered route identical to the seed yields one target")
+}
+
+// With nothing discovered — no routes at all, or none a probe can use — the
+// well-known fragment sink is still probed, so an engagement whose crawl found no
+// hash route keeps its deterministic DOM-XSS coverage.
 func TestDOMXSSTargets_FallsBackToKnownSeedWhenNothingDiscovered(t *testing.T) {
 	for _, discovered := range [][]string{
 		nil,
 		{},
-		{"/#/orders", "/api/users?id=1", "/plain", "#top"},
+		{"/#/orders", "/api/users?id=1", "/plain", "#top", "#/"},
 	} {
 		got := DOMXSSTargets([]string{"http://localhost:3000"}, discovered...)
 		require.Len(t, got, 1, "discovered=%v", discovered)
@@ -114,9 +156,15 @@ func TestDOMXSSTargets_FallsBackToKnownSeedWhenNothingDiscovered(t *testing.T) {
 }
 
 // A discovered route must actually drive the browser against the FRAGMENT query
-// parameter, exactly like the fallback seed does.
+// parameter, exactly like the known seed does.
 func TestDOMXSS_DiscoveredRouteDrivesFragmentInjection(t *testing.T) {
-	tgt := DOMXSSTargets([]string{"http://localhost:3000"}, "/#/lookup?term=cat")[0]
+	var tgt DOMXSSTarget
+	for _, tg := range DOMXSSTargets([]string{"http://localhost:3000"}, "/#/lookup?term=cat") {
+		if tg.Param == "term" {
+			tgt = tg
+		}
+	}
+	require.Equal(t, "http://localhost:3000/#/lookup?term=", tgt.URL)
 
 	b := NewFakeBrowser(nil)
 	b.DOMXSSSinks = map[string]bool{"term": true}

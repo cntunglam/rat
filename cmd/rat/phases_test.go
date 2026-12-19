@@ -1658,32 +1658,38 @@ func TestRateLimitProposals_NoneWhenNoLogin(t *testing.T) {
 	assert.Empty(t, buf.String(), "no login configured is the common case: stay silent")
 }
 
-// The DOM-XSS driver must be aimed at the hash routes the discover crawl actually
-// found: a discovered fragment route carrying a query parameter becomes the
-// proposed target, and the hardcoded well-known seed is NOT proposed alongside it
-// (probing a route the app does not have wastes execute-phase browser renders).
+// The DOM-XSS driver is aimed at the hash routes the discover crawl found: a
+// discovered fragment route carrying a query parameter becomes a proposed target,
+// probed on the document it was found on, alongside the well-known seed (which is
+// false-positive-safe and covers the classic sink an app may not link to). A
+// server path has no fragment sink and a route without a parameter has no
+// injection point, so neither is proposed.
 func TestDOMXSSProposals_TargetsDiscoveredFragmentRoutes(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"app.example.com"}}, config.PolicyConfig{})
 	cfg := &config.Engagement{Targets: []string{"http://app.example.com"}}
 	surface := recon.Surface{Endpoints: []string{
-		"/#/lookup?term=cat", // a discovered client-side route with a param
-		"/api/users?id=1",    // a server path: no fragment sink to inject into
-		"/#/orders",          // a route with no param: nothing to inject into
+		"/#/lookup?term=cat",    // a discovered client-side route with a param
+		"/app#/lookup?term=dog", // the same route under a sub-path: its own document
+		"/api/users?id=1",       // a server path: no fragment sink to inject into
+		"/#/orders",             // a route with no param: nothing to inject into
 	}}
 
 	items := domXSSProposals(cfg, surface, pol, true /*browserRan*/)
-	require.Len(t, items, 1, "one probe per discovered route parameter")
-	it := items[0]
-	assert.Equal(t, "dom-xss", it.Class)
-	assert.Equal(t, browserrecon.DOMXSSCheckID, it.CheckID, "routed to the deterministic DOM-XSS executor")
-	assert.Equal(t, "http://app.example.com/#/lookup?term=", it.Target,
+	require.Len(t, items, 3, "the known seed plus one probe per discovered (document, route, parameter)")
+	assert.Equal(t, "http://app.example.com/#/search?q=", items[0].Target)
+	assert.Equal(t, "q", items[0].Param)
+	assert.Equal(t, "http://app.example.com/#/lookup?term=", items[1].Target,
 		"the discovered route, its probed value left empty for the marked payload")
-	assert.Equal(t, "term", it.Param)
-	assert.False(t, it.Mutating)
-	assert.Equal(t, plan.StatusProposed, it.Status)
-	assert.True(t, plan.AutoApprovable(it), "read-class: the --all-safe sweep accepts it")
-	for _, got := range items {
-		assert.NotContains(t, got.Target, "/search", "the hardcoded fallback seed must not be proposed once a route was discovered")
+	assert.Equal(t, "term", items[1].Param)
+	assert.Equal(t, "http://app.example.com/app#/lookup?term=", items[2].Target,
+		"a route discovered under a sub-path is probed on that document, not the site root")
+
+	for _, it := range items {
+		assert.Equal(t, "dom-xss", it.Class)
+		assert.Equal(t, browserrecon.DOMXSSCheckID, it.CheckID, "routed to the deterministic DOM-XSS executor")
+		assert.False(t, it.Mutating)
+		assert.Equal(t, plan.StatusProposed, it.Status)
+		assert.True(t, plan.AutoApprovable(it), "read-class: the --all-safe sweep accepts it")
 	}
 }
 
