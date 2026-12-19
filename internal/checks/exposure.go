@@ -2,6 +2,10 @@ package checks
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
@@ -108,8 +112,70 @@ func parseBase(raw string) *url.URL {
 // RunUnauthExposure is the deterministic driver behind an unauth-exposure plan
 // item: it probes target anonymously and returns a missing-authentication
 // finding when a privileged endpoint serves data without credentials (401/403/
-// login-redirect or non-2xx yields nil). It is a thin wrapper over
-// CheckUnauthenticatedAccess so the detection logic lives in exactly one place.
+// login-redirect or non-2xx yields nil). The detection logic lives in
+// CheckUnauthenticatedAccess; this driver adds the soft-404 canary guard the
+// deterministic floor needs, mirroring the probeMarker pattern in
+// stackcheck.go.
+//
+// A catch-all host answers EVERY path 2xx, so a 2xx-with-data answer on a
+// sensitive path proves nothing on its own — pre-canary, every seeded path on
+// such a host produced a false High. When a candidate finding is about to be
+// reported, a random unlikely path on the same host is fetched: if it answers
+// 2xx with a body materially similar to the candidate's seed response, the host
+// is a catch-all and the candidate is suppressed. The canary only runs when a
+// finding is imminent, so properly-gated hosts pay no extra request.
+// ErrAuthFailed on the canary means the host gates unknown paths (not a
+// catch-all) and the finding stands; any other canary error is propagated,
+// exactly like probeMarker propagates its canary errors.
 func RunUnauthExposure(ctx context.Context, eng *httpengine.Engine, target string) (*finding.Finding, error) {
-	return CheckUnauthenticatedAccess(ctx, eng, target)
+	f, err := CheckUnauthenticatedAccess(ctx, eng, target)
+	if err != nil || f == nil || len(f.Evidence) == 0 {
+		return f, err
+	}
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	canaryPath := "/" + hex.EncodeToString(rnd[:])
+	canary, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: rootURL(target) + canaryPath})
+	if err != nil {
+		if errors.Is(err, httpengine.ErrAuthFailed) {
+			return f, nil // host requires auth for unknown paths: not a catch-all
+		}
+		return nil, fmt.Errorf("soft-404 canary for %s: %w", target, err)
+	}
+	if canary.Response.Status >= 200 && canary.Response.Status < 300 &&
+		catchAllBody(canary.Response, f.Evidence[0].Response, canaryPath, targetPath(target)) {
+		return nil, nil // catch-all host: the seed answer is the catch-all body, not data
+	}
+	return f, nil
+}
+
+// catchAllPathPlaceholder stands in for each request's own path when a canary
+// body is compared against a seed body, so a custom soft-404 page that echoes
+// the requested path still compares equal across the two requests.
+const catchAllPathPlaceholder = "__rat_path__"
+
+// catchAllBody reports whether the canary response body is materially similar
+// to the seed response body: equal under the shared body-shape comparison
+// (jwtforgery.go) after replacing each request's own path with a common
+// placeholder. Paths of one character or less are not substituted — a lone "/"
+// occurs in ordinary bodies and would mangle the comparison.
+func catchAllBody(canary, seed finding.CapturedResponse, canaryPath, seedPath string) bool {
+	c, s := canary, seed
+	if len(canaryPath) > 1 {
+		c.Body = strings.ReplaceAll(canary.Body, canaryPath, catchAllPathPlaceholder)
+	}
+	if len(seedPath) > 1 {
+		s.Body = strings.ReplaceAll(seed.Body, seedPath, catchAllPathPlaceholder)
+	}
+	return bodyShapeEquivalent(c, s)
+}
+
+// targetPath returns target's URL path ("" when unparseable): the path a custom
+// soft-404 page would echo back in the seed response body.
+func targetPath(target string) string {
+	u, err := url.Parse(strings.TrimSpace(target))
+	if err != nil {
+		return ""
+	}
+	return u.Path
 }

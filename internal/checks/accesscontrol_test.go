@@ -186,6 +186,13 @@ func TestUnauthenticatedAccess_NoFindingOnNonDataResponses(t *testing.T) {
 		"spa shell":      `<!doctype html><html><body><div id="root"></div><script src="/app.js"></script></body></html>`,
 		"angular shell":  `<!doctype html><html><body><app-root></app-root><script src="/main.js"></script></body></html>`,
 		"sso login":      `<html><body><a href="/sso">Sign in with SSO</a></body></html>`,
+		// Soft-404 shapes: a catch-all host answers 2xx with an envelope or custom
+		// HTML page saying the resource does not exist. Pre-fix these passed as
+		// "data" and fired a false High on every seeded sensitive path.
+		"msg envelope not found":  `{"msg":"Not found"}`,
+		"code envelope not found": `{"code":"NOT_FOUND","data":null}`,
+		"html 404 page":           `<!doctype html><html><body><div id="site-main"><h1>404</h1><p>we could not locate that page</p></div></body></html>`,
+		"html not-found wording":  `<html><body><div id="custom">Sorry, the page you requested was not found.</div></body></html>`,
 	}
 	for name, body := range bodies {
 		body := body

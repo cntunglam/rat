@@ -183,19 +183,28 @@ var (
 	// like <my-app-root>). A soft-404 SPA serves this same shell for unknown
 	// paths, so treating it as data would flag every probed path as exposed.
 	spaRe = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt)["']|<[a-z][a-z0-9]*-root[\s/>]`)
+	// soft-404 wording: a catch-all host answers 2xx with a custom HTML page or
+	// a JSON envelope (msg/code keys, not just error/message) whose text says the
+	// resource does not exist. Only ever applied to HTML bodies and to JSON
+	// envelope message/code VALUES — never to a whole raw body — so genuine data
+	// that mentions 404s (e.g. a /metrics counter of 404 responses) still counts
+	// as data.
+	notFoundRe = regexp.MustCompile(`(?i)\b404\b|not[ _-]?found`)
 )
 
 // notData reports whether a 2xx body is clearly not application data: a login
-// page (password field, or HTML mentioning sign in/login/SSO), a SPA shell, or
-// a JSON error/denial envelope. Intentionally conservative: when unsure it
-// says "not data" so no finding is raised.
+// page (password field, or HTML mentioning sign in/login/SSO), a SPA shell, an
+// HTML page carrying 404/not-found wording (a custom soft-404 page), or a JSON
+// error/denial envelope — including soft-404 envelopes that use msg/code keys or
+// say "not found". Intentionally conservative: when unsure it says "not data"
+// so no finding is raised.
 func notData(body string) bool {
 	if looksLikeLoginPage(body) {
 		return true
 	}
 	lb := strings.ToLower(body)
 	if strings.Contains(lb, "<html") || strings.Contains(lb, "<!doctype html") || strings.Contains(lb, "<form") {
-		return loginRe.MatchString(body) || spaRe.MatchString(body)
+		return loginRe.MatchString(body) || spaRe.MatchString(body) || notFoundRe.MatchString(body)
 	}
 	var m map[string]any
 	if json.Unmarshal([]byte(body), &m) == nil {
@@ -208,8 +217,8 @@ func notData(body string) bool {
 		if m["success"] == false {
 			return true
 		}
-		for _, k := range []string{"message", "detail", "status", "error_description"} {
-			if sv, ok := m[k].(string); ok && denialRe.MatchString(sv) {
+		for _, k := range []string{"message", "detail", "status", "error_description", "msg", "code"} {
+			if sv, ok := m[k].(string); ok && (denialRe.MatchString(sv) || notFoundRe.MatchString(sv)) {
 				return true
 			}
 		}

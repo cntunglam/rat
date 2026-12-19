@@ -701,12 +701,18 @@ func postureCheckProposals(targets []string, pol *policy.Engine) []plan.Item {
 // the recon surface whose path denotes an admin/actuator/metrics/debug surface,
 // plus a small seed of well-known privileged paths resolved against each target.
 // Restricting to privileged paths (not the whole surface) is what keeps this
-// deterministic sweep from flagging public-by-design endpoints. GET-only and
-// non-mutating, so `approve --all-safe` accepts the items; plan.Merge dedups.
+// deterministic sweep from flagging public-by-design endpoints. A host recon
+// flagged as soft-404 (answers 200 for everything) is skipped entirely: on such
+// a host every seed path "answers 200 with data", so the sweep would only
+// produce false leads. GET-only and non-mutating, so `approve --all-safe`
+// accepts the items; plan.Merge dedups.
 func exposureProposals(surface recon.Surface, targets []string, pol *policy.Engine) []plan.Item {
 	var out []plan.Item
 	for _, u := range checks.ExposureTargets(surface.Endpoints, targets) {
 		if pol != nil && !pol.Check("GET", u).Allowed {
+			continue
+		}
+		if surface.Signals[signalsHostKey(u)].Soft404 {
 			continue
 		}
 		out = append(out, plan.Item{

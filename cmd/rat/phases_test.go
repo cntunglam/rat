@@ -30,6 +30,7 @@ import (
 	"github.com/cntunglam/rat/internal/llm"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/policy"
+	"github.com/cntunglam/rat/internal/recon"
 	"github.com/cntunglam/rat/internal/verifier"
 	"github.com/cntunglam/rat/internal/workspace"
 	"github.com/stretchr/testify/assert"
@@ -2145,4 +2146,22 @@ func TestRunPostureChecks_PerCheckChildSpan(t *testing.T) {
 		assert.Equal(t, "PHASE", e.ParentID, "the per-check span's parent is the phase span")
 	}
 	require.Positive(t, findings, "the probe is missing security headers, so findings must be recorded")
+}
+
+// TestExposureProposals_SkipsSoft404Hosts: endpoints on a host recon flagged
+// Soft404 must not be proposed at all — the host answers 200 for everything, so
+// the sweep would only produce false leads. Pre-fix every seed path on such a
+// host was proposed (and reported as a false High by the pre-canary check).
+func TestExposureProposals_SkipsSoft404Hosts(t *testing.T) {
+	pol := policy.New(config.Scope{InScope: []string{"app.test"}}, config.PolicyConfig{})
+	surface := recon.Surface{
+		Endpoints: []string{"/admin/config"},
+		Signals:   map[string]recon.HostSignals{"app.test": {Soft404: true}},
+	}
+	assert.Empty(t, exposureProposals(surface, []string{"https://app.test"}, pol),
+		"no exposure proposals on a soft-404 host")
+
+	// Control: the same surface without the signal does propose.
+	surface.Signals = nil
+	assert.NotEmpty(t, exposureProposals(surface, []string{"https://app.test"}, pol))
 }
