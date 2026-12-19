@@ -3,9 +3,11 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
@@ -126,6 +128,7 @@ func TestValidate_ModelVerifierRequiresModel(t *testing.T) {
 	base := func() *Engagement {
 		return &Engagement{
 			Provider:         ProviderConfig{Name: ProviderAnthropic},
+			Targets:          []string{"https://host"},
 			Accounts:         []Account{{ID: "a"}, {ID: "b"}},
 			Scope:            Scope{InScope: []string{"host"}},
 			AuthorizationAck: true,
@@ -222,6 +225,76 @@ func TestValidate_RejectsWhitespaceOnlyBaseURL(t *testing.T) {
 	require.ErrorContains(t, err, "base_url")
 }
 
+// targetsBase is a minimal otherwise-valid engagement for the targets rules.
+func targetsBase(targets ...string) *Engagement {
+	return &Engagement{
+		Provider:         ProviderConfig{Name: ProviderAnthropic},
+		Targets:          targets,
+		Accounts:         []Account{{ID: "a"}, {ID: "b"}},
+		Scope:            Scope{InScope: []string{"app.example.com"}},
+		AuthorizationAck: true,
+		Budgets:          Budgets{MaxRequests: 1},
+	}
+}
+
+// An engagement with no targets runs a full priced LLM scan that sends zero
+// requests and reports "0 findings" — a false-clean trap that must be refused
+// at Load.
+func TestValidate_RequiresAtLeastOneTarget(t *testing.T) {
+	require.ErrorContains(t, targetsBase().validate(), "at least one")
+}
+
+// A scheme-less host (denied by the policy engine on every fetch) or any
+// non-absolute http(s) URL is a config error, not a silent no-op run.
+func TestValidate_RejectsNonAbsoluteTargets(t *testing.T) {
+	for _, bad := range []string{"app.example.com", "/relative/path", "ftp://app.example.com", "http://", "   "} {
+		require.ErrorContains(t, targetsBase(bad).validate(), "absolute http(s) URL", bad)
+	}
+}
+
+func TestValidate_AcceptsAbsoluteHTTPTargets(t *testing.T) {
+	require.NoError(t, targetsBase("https://app.example.com", "http://127.0.0.1:3000/").validate())
+}
+
+// writeEngagement renders a loadable YAML engagement for the given targets.
+func writeEngagement(t *testing.T, targets ...string) string {
+	t.Helper()
+	list := ""
+	for _, v := range targets {
+		list += "\n  - " + fmt.Sprintf("%q", v)
+	}
+	body := "name: targets-test\ntargets:" + list +
+		"\nscope:\n  in_scope:\n    - app.example.com" +
+		"\naccounts:\n  - {id: a, role: user, bearer_token: x}\n  - {id: b, role: user, bearer_token: y}" +
+		"\nauthorization_ack: true\nbudgets:\n  max_requests: 10\n"
+	p := filepath.Join(t.TempDir(), "e.yaml")
+	require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+	return p
+}
+
+func TestValidTarget(t *testing.T) {
+	require.NoError(t, ValidTarget("https://app.example.com"))
+	require.NoError(t, ValidTarget("http://127.0.0.1:3000/"))
+	require.NoError(t, ValidTarget("  https://app.example.com  "), "surrounding whitespace is tolerated")
+	for _, bad := range []string{"", "   ", "app.example.com", "/relative/path", "ftp://app.example.com", "http://"} {
+		require.ErrorContains(t, ValidTarget(bad), "absolute http(s) URL", bad)
+	}
+}
+
+// A whitespace-padded target must not survive Load: the policy engine refuses
+// every request to the untrimmed string.
+func TestLoad_TrimsTargetWhitespace(t *testing.T) {
+	p := writeEngagement(t, "  https://app.example.com/x  ")
+	e, err := Load(p)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://app.example.com/x"}, e.Targets)
+}
+
+func TestLoad_RejectsInvalidTargets(t *testing.T) {
+	_, err := Load(writeEngagement(t, "app.example.com"))
+	require.ErrorContains(t, err, "absolute http(s) URL")
+}
+
 func TestBootstrap_PromptableDefaults(t *testing.T) {
 	e := Bootstrap()
 	require.True(t, e.Promptable)
@@ -262,6 +335,7 @@ func TestLoginSpec_PasswordlessFields_YAML(t *testing.T) {
 func browserLoginBase(login LoginSpec) *Engagement {
 	return &Engagement{
 		Provider:         ProviderConfig{Name: ProviderAnthropic},
+		Targets:          []string{"https://x.test"},
 		Accounts:         []Account{{ID: "a"}, {ID: "b"}},
 		Scope:            Scope{InScope: []string{"host"}},
 		AuthorizationAck: true,

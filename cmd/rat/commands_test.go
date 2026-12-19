@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -180,6 +182,66 @@ func TestRunPipeline_ResultsGateGarbageFailsClosed(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "no report on a failed-closed results gate")
 }
 
+// A target the policy engine would refuse at run time must be surfaced as a
+// warning before the run: the check goes through the same engine, so it also
+// catches the cases a host-glob approximation misses (path-scoped in_scope,
+// out_of_scope winning over in_scope, a trailing-dot pattern).
+func TestWarnUnscopedTargets_MatchesPolicyEngine(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	cfg := &config.Engagement{
+		Targets: []string{
+			"https://app.example.com/api/x", // in scope
+			"https://app.example.com/admin", // path-scoped in_scope misses it
+			"https://both.example.com",      // out_of_scope wins over in_scope
+			"https://dot.example.com",       // trailing-dot pattern does not match
+		},
+		Scope: config.Scope{
+			InScope:    []string{"app.example.com/api/*", "both.example.com", "dot.example.com."},
+			OutOfScope: []string{"both.example.com"},
+		},
+	}
+	warnUnscopedTargets(cfg)
+	logged := buf.String()
+
+	assert.NotContains(t, logged, "https://app.example.com/api/x", "an in-scope target must not warn")
+	for _, want := range []string{"https://app.example.com/admin", "https://both.example.com", "https://dot.example.com"} {
+		assert.Contains(t, logged, want)
+	}
+	assert.Equal(t, 3, strings.Count(logged, "WARNING"))
+}
+
+// output_dir is optional: a verified run renders its report into the
+// workspace's report/ subdir and exits 0.
+func TestRunPipeline_EmptyOutputDirRendersIntoWorkspace(t *testing.T) {
+	pr := newPathRecorder(t)
+	cfg := testCfg(pr.srv.URL, "")
+	require.Empty(t, cfg.OutputDir)
+
+	wsDir := t.TempDir()
+	w, err := workspace.Create(wsDir, workspace.ConfigDigest(cfg))
+	require.NoError(t, err)
+	store := finding.NewStore()
+	store.Add(context.Background(), finding.Finding{Title: "verified thing", Class: "sqli", Severity: "high",
+		Endpoint: pr.srv.URL + "/x", Consequence: "c", Remediation: "r", Active: true, Verification: "verified"})
+	require.NoError(t, w.SaveResults(store))
+	w.State.Phase = workspace.PhaseVerified
+	require.NoError(t, w.Save())
+
+	// From PhaseVerified the pipeline short-circuits to finalReport: no model call.
+	require.NoError(t, runPipeline(context.Background(), w, cfg, llm.NewFake(), verifier.HumanVerifier{}, 3, &bytes.Buffer{}),
+		"the run must complete (exit 0) with output_dir unset")
+
+	assert.Equal(t, workspace.PhaseReported, w.State.Phase)
+	for _, f := range []string{"report.md", "findings.json"} {
+		_, serr := os.Stat(filepath.Join(wsDir, "report", f))
+		assert.NoError(t, serr, f+" must exist in the workspace report dir")
+	}
+}
+
 func TestBuildVerifier_AutoRequiresVerifierModel(t *testing.T) {
 	// --auto with no verifier_model must fail closed, not fall back to a cloud
 	// default provider.
@@ -234,7 +296,7 @@ func TestReportCmd_RendersFromWorkspace(t *testing.T) {
 
 	require.Equal(t, 0, dispatch([]string{"report", "-workspace", dir}))
 
-	md, err := os.ReadFile(filepath.Join(dir, "report.md"))
+	md, err := os.ReadFile(filepath.Join(dir, "report", "report.md"))
 	require.NoError(t, err)
 	assert.Contains(t, string(md), "Verified thing")
 	assert.NotContains(t, string(md), "Rejected thing")

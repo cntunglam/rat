@@ -100,15 +100,22 @@ func RedactHeaders(h map[string]string) map[string]string {
 // RedactHeaderValue masks a single header value by its NAME: Cookie/Set-Cookie
 // and token/secret/apikey/password-named headers are replaced wholesale (their
 // values are session credentials or secrets that the value regexes do not
-// recognise), an Authorization value keeps its Bearer/Basic/Token masking via
-// Redact, and any other value is passed through Redact unchanged otherwise.
+// recognise), an Authorization/Proxy-Authorization value keeps only its scheme
+// word, and any other value is passed through Redact unchanged otherwise.
 func RedactHeaderValue(name, value string) string {
 	n := strings.ToLower(name)
 	switch {
 	case n == "cookie" || n == "set-cookie":
 		return redacted
 	case n == "authorization" || n == "proxy-authorization":
-		return Redact(value) // preserves Bearer/Basic/Token masking
+		// Masked whole, keeping only the scheme word: a value regex leaks
+		// whatever a real token carries outside its character class (e.g. a
+		// Laravel Sanctum "1|plaintext" pipe token).
+		scheme, _, hasSpace := strings.Cut(strings.TrimSpace(value), " ")
+		if hasSpace && scheme != "" {
+			return scheme + " " + redacted
+		}
+		return redacted
 	case strings.Contains(n, "token") || strings.Contains(n, "secret") ||
 		strings.Contains(n, "api-key") || strings.Contains(n, "apikey") ||
 		strings.Contains(n, "api_key") || strings.Contains(n, "password"):

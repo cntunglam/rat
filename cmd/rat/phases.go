@@ -265,6 +265,12 @@ func runReportInner(w *workspace.Workspace, outDir string, cfg *config.Engagemen
 		return fmt.Errorf("report: engagement is in phase %q; run `verify --advance` first (report needs %q or %q)",
 			w.State.Phase, workspace.PhaseVerified, workspace.PhaseStopped)
 	}
+	// output_dir is optional; when unset the report renders into a report/
+	// subdir of the workspace, keeping the shareable artifacts separate from
+	// the raw workspace state (Render creates the dir 0700).
+	if strings.TrimSpace(outDir) == "" {
+		outDir = filepath.Join(w.Dir, "report")
+	}
 	store, err := loadOrNewResults(w)
 	if err != nil {
 		return err
@@ -1929,6 +1935,31 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 	if err != nil {
 		return err
 	}
+	// An explicit --item/--reject must match a real plan item and be
+	// applicable: a silently ignored ID would leave the operator believing a
+	// switch-gated check was armed. Validation runs BEFORE any mutation, so an
+	// invalid approve never half-applies a combined --all-safe sweep. Re-arming
+	// an already-approved item is an idempotent no-op, so a scripted re-run of
+	// the same approve (optionally with --done) succeeds.
+	itemAlreadyApproved := false
+	if itemID != "" {
+		idx := findPlanItem(items, itemID)
+		if idx < 0 {
+			return fmt.Errorf("approve: --item %q matches no plan item (IDs are in %s)", itemID, filepath.Join(w.Dir, "plan.json"))
+		}
+		switch items[idx].Status {
+		case plan.StatusProposed:
+			// applied by the decision loop below
+		case plan.StatusApproved:
+			itemAlreadyApproved = true
+		default:
+			return fmt.Errorf("approve: --item %q cannot be approved: the item is %s (only %s items can be approved)",
+				itemID, items[idx].Status, plan.StatusProposed)
+		}
+	}
+	if rejectID != "" && findPlanItem(items, rejectID) < 0 {
+		return fmt.Errorf("approve: --reject %q matches no plan item (IDs are in %s)", rejectID, filepath.Join(w.Dir, "plan.json"))
+	}
 	// Collect the gate decisions as the plan is mutated, but emit them only AFTER
 	// the plan is persisted: a SavePlan failure must never log a decision that did
 	// not survive. An item already in the target state is neither re-transitioned
@@ -1962,6 +1993,26 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 	for _, d := range decisions {
 		emitGate(ctx, d.id, d.class, d.decision)
 	}
+	// Operator feedback: one line per applied decision, then a summary of the
+	// resulting plan state, so every approve confirms what changed.
+	if itemAlreadyApproved {
+		fmt.Printf("approve: %s already approved (no change)\n", itemID)
+	}
+	for _, d := range decisions {
+		fmt.Printf("approve: %s %s (%s)\n", d.decision, d.id, d.class)
+	}
+	var nApproved, nRejected, nProposed int
+	for _, it := range items {
+		switch it.Status {
+		case plan.StatusApproved:
+			nApproved++
+		case plan.StatusRejected:
+			nRejected++
+		case plan.StatusProposed:
+			nProposed++
+		}
+	}
+	fmt.Printf("approve: summary: %d approved, %d rejected, %d still proposed\n", nApproved, nRejected, nProposed)
 	if done {
 		w.State.Phase = workspace.PhasePlanApproved
 		if err := w.Save(); err != nil {
@@ -1969,6 +2020,17 @@ func runApprove(w *workspace.Workspace, allSafe bool, itemID, rejectID string, d
 		}
 	}
 	return nil
+}
+
+// findPlanItem returns the index of the plan item with the given ID, or -1
+// when no item matches.
+func findPlanItem(items []plan.Item, id string) int {
+	for i := range items {
+		if items[i].ID == id {
+			return i
+		}
+	}
+	return -1
 }
 
 // runVerify records the operator's results-gate verdict and moves the
@@ -2100,6 +2162,7 @@ func discoverHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
+	warnUnscopedTargets(cfg)
 	w, err := openOrCreate(*wsDir, cfg)
 	if err != nil {
 		printErr(err)
@@ -2180,6 +2243,7 @@ func executeHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
+	warnUnscopedTargets(cfg)
 	if workspace.ConfigDigest(cfg) != w.State.ConfigDigest {
 		fmt.Fprintln(os.Stderr, "error: config does not match this workspace (digest mismatch)")
 		return 1
@@ -2263,7 +2327,9 @@ func reportHandler(args []string) int {
 		printErr(err)
 		return 1
 	}
-	outDir := w.Dir
+	// Without a config-provided output_dir the artifacts render into a report/
+	// subdir of the workspace, separate from the raw workspace state.
+	outDir := filepath.Join(w.Dir, "report")
 	var repCfg *config.Engagement
 	if *cfgPath != "" {
 		cfg, err := config.Load(*cfgPath)

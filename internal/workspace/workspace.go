@@ -20,6 +20,7 @@ import (
 	"github.com/cntunglam/rat/internal/llm"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/recon"
+	"github.com/cntunglam/rat/internal/report"
 	"github.com/cntunglam/rat/internal/techfp"
 )
 
@@ -171,8 +172,13 @@ func (w *Workspace) LoadResults() (*finding.Store, error) {
 }
 
 // SaveResults persists the findings store (same JSON shape as ExportJSON).
+// Findings pass through report.RedactFinding first: results.json must never
+// carry live credentials — in evidence headers, bodies, URLs or notes. The
+// in-memory store keeps the raw captures for in-flight check logic; the
+// redaction is idempotent, so reloading and re-saving (or the report export
+// re-redacting) is safe.
 func (w *Workspace) SaveResults(s *finding.Store) error {
-	return writeJSON(filepath.Join(w.Dir, resultsFile), s.List())
+	return writeJSON(filepath.Join(w.Dir, resultsFile), report.RedactFindings(s.List()))
 }
 
 // SaveTechProfiles persists the per-host tech fingerprints produced in discover

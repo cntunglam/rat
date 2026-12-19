@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -295,6 +296,11 @@ func Load(path string) (*Engagement, error) {
 	if err := dec.Decode(&e); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
+	// Normalize before validating: a whitespace-padded target would pass the
+	// URL check but be refused by the policy engine on every request.
+	for i := range e.Targets {
+		e.Targets[i] = strings.TrimSpace(e.Targets[i])
+	}
 	if err := e.validate(); err != nil {
 		return nil, fmt.Errorf("invalid config %q: %w", path, err)
 	}
@@ -351,6 +357,17 @@ func (e *Engagement) applyDefaults() {
 func (e *Engagement) validate() error {
 	if e.Provider.Name == ProviderOpenAICompatible && strings.TrimSpace(e.Provider.BaseURL) == "" {
 		return errors.New("provider.base_url is required: openai-compatible provider requires base_url")
+	}
+	// Every target must be usable for a real request: an engagement with no
+	// valid target runs a full priced scan that sends zero requests and
+	// reports "0 findings".
+	if len(e.Targets) == 0 {
+		return errors.New("targets must list at least one absolute http(s) target URL")
+	}
+	for _, t := range e.Targets {
+		if err := ValidTarget(t); err != nil {
+			return err
+		}
 	}
 	if len(e.Accounts) < 2 {
 		return fmt.Errorf("engagement requires at least 2 accounts for cross-account authorization testing, got %d", len(e.Accounts))
@@ -422,6 +439,19 @@ func looksLikeIPEntry(entry string) bool {
 		}
 	}
 	return strings.ContainsAny(entry, "/:")
+}
+
+// ValidTarget reports whether raw is usable as an engagement target: an
+// absolute http(s) URL with a host. Anything else (a scheme-less host, a
+// relative path) is refused by the policy engine on every fetch, so a run
+// built on it would send zero requests. Load and `rat init` share this check
+// so a scaffolded config always loads.
+func ValidTarget(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid target %q: each target must be an absolute http(s) URL (e.g. https://app.example.com)", raw)
+	}
+	return nil
 }
 
 // isValidIPEntry reports whether an entry parses as either a CIDR prefix or a

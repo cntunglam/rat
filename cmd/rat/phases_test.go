@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -471,6 +472,150 @@ func TestApprove_AlreadyRejectedNotReLogged(t *testing.T) {
 	gates, err := audit.Query(filepath.Join(dir, "audit.db"), audit.Filter{Kind: "gate"})
 	require.NoError(t, err)
 	assert.Empty(t, gates, "re-rejecting an already-rejected item must emit no gate event")
+}
+
+// captureStdout runs fn and returns everything it wrote to os.Stdout.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	fn()
+	require.NoError(t, w.Close())
+	os.Stdout = orig
+	return <-done
+}
+
+// approvePlanSetup creates a discovered-phase workspace holding the given plan.
+func approvePlanSetup(t *testing.T, items ...plan.Item) (*workspace.Workspace, string) {
+	t.Helper()
+	dir := t.TempDir()
+	w, err := workspace.Create(dir, "d")
+	require.NoError(t, err)
+	w.State.Phase = workspace.PhaseDiscovered
+	require.NoError(t, w.Save())
+	require.NoError(t, w.SavePlan(items))
+	return w, dir
+}
+
+// An unknown --item ID must fail loudly and leave the plan untouched: a
+// silently ignored ID would let the operator believe a switch-gated check was
+// armed.
+func TestApprove_UnknownItemIDErrors(t *testing.T) {
+	w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
+
+	err := runApprove(w, false, "deadbeefdeadbeef", "", false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "matches no plan item")
+
+	items, lerr := w.LoadPlan()
+	require.NoError(t, lerr)
+	assert.Equal(t, plan.StatusProposed, items[0].Status, "a failed approve must not mutate the plan")
+}
+
+func TestApprove_UnknownRejectIDErrors(t *testing.T) {
+	w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
+
+	err := runApprove(w, false, "", "deadbeefdeadbeef", false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "matches no plan item")
+}
+
+// --item on an item that can never take the approval (rejected, executed)
+// must say why instead of silently doing nothing.
+func TestApprove_NonProposedItemErrorsWithReason(t *testing.T) {
+	for status, want := range map[plan.Status]string{
+		plan.StatusRejected: "is rejected",
+		plan.StatusExecuted: "is executed",
+	} {
+		w, _ := approvePlanSetup(t, plan.Item{ID: "abc123", Class: "sql-injection", Target: "http://h/a", Status: status})
+		err := runApprove(w, false, "abc123", "", false)
+		require.Error(t, err, status)
+		assert.Contains(t, err.Error(), want, status)
+	}
+}
+
+// Re-running an already-applied --item is an idempotent no-op success, and a
+// --done passed with it still takes effect.
+func TestApprove_AlreadyApprovedItemIsNoopSuccess(t *testing.T) {
+	w, dir := approvePlanSetup(t, plan.Item{ID: "safe1", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed})
+
+	var err error
+	out := captureStdout(t, func() { err = runApprove(w, false, "safe1", "", false) })
+	require.NoError(t, err)
+	require.Contains(t, out, "approved safe1")
+
+	out2 := captureStdout(t, func() { err = runApprove(w, false, "safe1", "", true /*done*/) })
+	require.NoError(t, err, "re-approving an approved item must succeed")
+	assert.Contains(t, out2, "safe1 already approved", "the no-op must be confirmed")
+	assert.NotContains(t, out2, "approved safe1 (", "the no-op must not print an applied-decision line")
+	assert.Equal(t, workspace.PhasePlanApproved, w.State.Phase, "--done must still apply")
+
+	items, lerr := w.LoadPlan()
+	require.NoError(t, lerr)
+	assert.Equal(t, plan.StatusApproved, items[0].Status)
+
+	code := -1
+	captureStdout(t, func() { code = approveHandler([]string{"-workspace", dir, "--item", "safe1"}) })
+	assert.Equal(t, 0, code, "the handler exits 0 on the idempotent re-run")
+}
+
+// A valid proposed ID applies the decision, prints one line for it plus a
+// summary, and the handler exits 0; an unknown ID exits 1.
+func TestApprove_ValidItemPrintsDecisionAndHandlerExits0(t *testing.T) {
+	w, dir := approvePlanSetup(t,
+		plan.Item{ID: "safe1", Class: "sql-injection", Target: "http://h/a", Status: plan.StatusProposed},
+		plan.Item{ID: "mut1", Class: "account-takeover", Target: "http://h/b", Mutating: true, Status: plan.StatusProposed})
+
+	var err error
+	out := captureStdout(t, func() { err = runApprove(w, false, "safe1", "", false) })
+	require.NoError(t, err)
+	assert.Contains(t, out, "approved safe1 (sql-injection)", "one line per applied decision")
+	assert.Contains(t, out, "1 approved, 0 rejected, 1 still proposed", "summary counts")
+
+	// Handler level: an unknown ID exits 1, a valid one exits 0 with its line.
+	code := -1
+	captureStdout(t, func() { code = approveHandler([]string{"-workspace", dir, "--item", "nope123"}) })
+	assert.Equal(t, 1, code, "an unknown --item ID must exit non-zero")
+
+	out2 := captureStdout(t, func() { code = approveHandler([]string{"-workspace", dir, "--item", "mut1", "--done"}) })
+	assert.Equal(t, 0, code)
+	assert.Contains(t, out2, "approved mut1 (account-takeover)")
+	assert.Contains(t, out2, "2 approved, 0 rejected, 0 still proposed")
+}
+
+// output_dir is optional: unset, the report renders into the workspace's
+// report/ subdir, separate from the raw workspace state.
+func TestRunReportInner_EmptyOutputDirFallsBackToWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	w, err := workspace.Create(dir, "d")
+	require.NoError(t, err)
+	store := finding.NewStore()
+	store.Add(context.Background(), finding.Finding{Title: "thing", Class: "sqli", Severity: "high", Endpoint: "/x",
+		Consequence: "c", Remediation: "r", Active: true, Verification: "verified"})
+	require.NoError(t, w.SaveResults(store))
+	w.State.Phase = workspace.PhaseVerified
+	require.NoError(t, w.Save())
+
+	require.NoError(t, runReportInner(w, "", nil))
+
+	for _, f := range []string{"report.md", "report.html", "findings.json"} {
+		_, serr := os.Stat(filepath.Join(dir, "report", f))
+		assert.NoError(t, serr, f+" must render into the workspace report dir when output_dir is unset")
+	}
+	di, serr := os.Stat(filepath.Join(dir, "report"))
+	require.NoError(t, serr)
+	assert.Equal(t, os.FileMode(0o700), di.Mode().Perm(), "the fallback report dir must be owner-only")
+	w2, err := workspace.Open(dir)
+	require.NoError(t, err)
+	assert.Equal(t, workspace.PhaseReported, w2.State.Phase)
 }
 
 // phaseCompleteOutcome returns the Outcome recorded on the "<phase> complete"

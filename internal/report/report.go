@@ -93,12 +93,20 @@ func partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
 }
 
 // Render writes report.md, report.html and findings.json into outDir,
-// creating it if needed.
+// creating it if needed. The dir ends up 0700 and every artifact 0600 even
+// when they pre-existed with looser modes: all three are shareable exports
+// that can carry masked-but-sensitive evidence. Findings pass through
+// RedactFinding first, so live credentials and raw secret values are never
+// persisted.
 func Render(store *finding.Store, stats RunStats, outDir string) error {
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return err
 	}
-	findings := store.List()
+	// MkdirAll leaves an already-existing dir at its old mode.
+	if err := os.Chmod(outDir, 0o700); err != nil {
+		return err
+	}
+	findings := RedactFindings(store.List())
 	reported, unresolved := partition(findings)
 	data := reportData{Findings: reported, Unresolved: unresolved,
 		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome}
@@ -149,15 +157,51 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 		"report.html":   html.Bytes(),
 		"findings.json": js.Bytes(),
 	} {
-		if err := os.WriteFile(filepath.Join(outDir, name), data, 0o644); err != nil {
+		if err := write0600(filepath.Join(outDir, name), data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// Partition is the exported two-tier split used by every report surface (CLI
-// report and MCP resources), so tiering never diverges.
+// write0600 writes data to path through a temp file chmod'ed 0600 and renamed
+// into place: os.WriteFile keeps the mode of an already-existing file, and the
+// atomic rename never leaves a half-written artifact.
+func write0600(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return cleanup(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// Partition is the exported two-tier split used by the report surfaces. The
+// MCP resources apply a stricter variant on top of it (their redactedPartition
+// demotes unverified findings out of the reported tier), so MCP tiering can be
+// more conservative than what Partition alone returns.
 func Partition(all []finding.Finding) (reported, unresolved []finding.Finding) {
 	return partition(all)
 }
