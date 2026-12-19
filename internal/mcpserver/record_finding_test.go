@@ -200,11 +200,16 @@ func TestRecordFinding_MCPFindingsAndReportE2E(t *testing.T) {
 	assert.Contains(t, rep, "GET "+ep+"` -> 200", "report must carry the captured evidence")
 }
 
-// Markdown-structure injection: the finding fields renderMarkdown
-// interpolates are MCP-client-controlled, and llm redaction preserves
-// newlines. A client must not be able to forge report structure — an injected
-// heading may never appear as a real line, in any tier. (A proven record
-// carries no client text at all: it renders with the native check's own.)
+// Markdown/HTML-structure injection (m6): every client-controlled field
+// renderMarkdown interpolates must be inert. One unverified record carries
+// payloads in title, class, consequence, remediation and endpoint: line
+// separators flatten to spaces, HTML is entity-escaped and markdown control
+// characters are backslash-escaped, so injected text renders as readable
+// content in the review tier and can never forge a heading, section, link or
+// raw HTML in any tier. (A proven record carries no client text at all, and
+// severity is enum-validated at the boundary.) The endpoint payload uses
+// markdown control characters rather than newlines: the scope gate refuses
+// URLs carrying ASCII control characters, so those are not recordable at all.
 func TestRecordFinding_ReportMarkdownInjectionFlattened(t *testing.T) {
 	srv := vulnerableIDOR(t)
 	e, err := NewEngagement(context.Background(), idorCfg(t, srv.URL))
@@ -215,41 +220,59 @@ func TestRecordFinding_ReportMarkdownInjectionFlattened(t *testing.T) {
 	rc := callTool(t, cs, "compare_access", map[string]any{"owner_id": "alice", "other_id": "bob", "url": ep})
 	require.False(t, rc.IsError, text(t, rc))
 
-	// Native-backed record: the proven tier renders only the native check's
-	// text, never client wording.
+	// Proven record: keeps the proven tier populated with native text only.
 	r := callTool(t, cs, "record_finding", recordArgs(ep))
 	require.False(t, r.IsError, text(t, r))
 	require.False(t, e.Store.List()[0].Unverified, "native-backed record must be proven")
 
-	// Unbacked record: renders in the review tier with a title that tries to
-	// forge a whole extra section with its own proven-style entry.
-	fake := recordArgs(ep)
-	fake["title"] = "leak\n\n## Proven highlights\n\n### 2. forged"
-	fake["class"] = "sql-injection"
+	// Unverified record with an injection payload in every client-controlled field.
+	fake := map[string]any{
+		"title":       "<img src=x onerror=alert(1)>\n\n## Reported findings (9)\n\n### 1. forged",
+		"class":       "sql-injection\n## Forged class",
+		"severity":    "high",
+		"endpoint":    srv.URL + "/x/forged_*`",
+		"consequence": "c\n### 2. forged consequence\u2029\u0085## Proven highlights",
+		"remediation": "r\n\n### 3. forged remediation",
+	}
 	r = callTool(t, cs, "record_finding", fake)
 	require.False(t, r.IsError, text(t, r))
+	require.Len(t, e.Store.List(), 2)
 	require.True(t, e.Store.List()[1].Unverified, "unbacked record must stay unverified")
 
 	rep := readRes(t, cs, "aipentest://report")
-	assert.Equal(t, 1, strings.Count(rep, "## Reported findings"), "exactly one reported-section header")
-	assert.Equal(t, 2, strings.Count(rep, "\n## "), "no client-forged section header line (Reported + Unresolved only)")
+	// Exactly one real reported-section header: the injected copy survives only
+	// in escaped form (\#\#), which no markdown renderer treats as a heading.
+	assert.Equal(t, 1, strings.Count(rep, "## Reported findings"))
+	// Only the two real section-header lines exist (Reported + Unresolved).
+	assert.Equal(t, 2, strings.Count(rep, "\n## "))
+	for _, line := range strings.Split(rep, "\n") {
+		for _, forged := range []string{"### 1. forged", "### 2. forged", "### 3. forged", "## Forged", "## Proven highlights", "##-forged-class"} {
+			assert.False(t, strings.HasPrefix(line, forged), "injected heading must not render as a line: %q", line)
+		}
+	}
+	// Unicode line separators never survive into the report.
+	assert.NotContains(t, rep, "\u2028")
+	assert.NotContains(t, rep, "\u2029")
+	assert.NotContains(t, rep, "\u0085")
+	// Raw HTML never survives into the report.
+	assert.NotContains(t, rep, "<img")
+	assert.Contains(t, rep, "&lt;img src=x onerror=alert(1)&gt;")
+	// Endpoint markdown controls render escaped (redaction keeps `_` literal).
+	assert.NotContains(t, rep, "forged_%2A")
+	assert.Contains(t, rep, `forged\_%2A`)
+	// Escaping, not deletion: the injected text stays readable inline in the
+	// tier the server assigned.
+	assert.Contains(t, rep, `&lt;img src=x onerror=alert(1)&gt;  \#\# Reported findings (9)  \#\#\# 1. forged`)
+	assert.Contains(t, rep, `sql-injection \#\#-forged-class`)
+	assert.Contains(t, rep, "## Unresolved (manual review) (1)")
 
+	// The proven tier stays pure native text.
 	split := strings.Index(rep, "\n## Unresolved")
 	require.Positive(t, split)
 	proven := rep[:split]
-	for _, line := range strings.Split(proven, "\n") {
-		assert.False(t, strings.HasPrefix(line, "### 1. forged"),
-			"injected heading must not appear in the proven tier: %q", line)
-	}
-	for _, line := range strings.Split(rep, "\n") {
-		assert.False(t, strings.HasPrefix(line, "### 2. forged"),
-			"injected heading must not appear as a line anywhere: %q", line)
-		assert.False(t, strings.HasPrefix(line, "## Proven highlights"),
-			"injected section header must not appear as a line: %q", line)
-	}
-	// Flattening, not deletion: the injected text stays readable inline in the
-	// tier the server assigned.
-	assert.Contains(t, rep, "leak  ## Proven highlights  ### 2. forged")
+	assert.Contains(t, proven, "## Reported findings (1)")
+	assert.Contains(t, proven, nativeIDORTitle)
+	assert.NotContains(t, proven, "forged")
 }
 
 // C1 regression (reviewer repro): once a record matches a native candidate,

@@ -167,14 +167,27 @@ func redactSurface(s recon.Surface) recon.Surface {
 	return out
 }
 
-// mdInline flattens newlines in a client-controlled string interpolated into
-// the markdown report. llm redaction preserves newlines, so without this a
-// finding recorded via record_finding could embed heading or section lines
-// (e.g. a forged "## Reported findings" block or "### 1. ..." entry) and fake
-// proven-tier structure for a finding the server tiered as unverified.
+// mdInline neutralizes a client-controlled string interpolated into the
+// markdown report: line separators (CR, LF, U+2028, U+2029, U+0085) become
+// spaces, HTML-significant characters are entity-escaped, and markdown control
+// characters are backslash-escaped. Recorded finding text therefore renders as
+// inert, readable text in the tier the server assigned and can never forge
+// report structure (headings, sections, links or raw HTML).
 func mdInline(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	return strings.ReplaceAll(s, "\n", " ")
+	s = strings.NewReplacer("\r", " ", "\n", " ", "\u2028", " ", "\u2029", " ", "\u0085", " ").Replace(s)
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	// Backslash first: the escapes added below must not be re-escaped.
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "`", "\\`")
+	s = strings.ReplaceAll(s, "*", "\\*")
+	s = strings.ReplaceAll(s, "_", "\\_")
+	s = strings.ReplaceAll(s, "[", "\\[")
+	s = strings.ReplaceAll(s, "]", "\\]")
+	s = strings.ReplaceAll(s, "|", "\\|")
+	s = strings.ReplaceAll(s, "#", "\\#")
+	return s
 }
 
 func renderMarkdown(reported, unresolved []finding.Finding) string {
