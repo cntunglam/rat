@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -351,4 +352,101 @@ func TestNewEngagement_RejectsProductionWithDestructive(t *testing.T) {
 	cfg.AllowDestructive, cfg.IsProduction = true, true
 	_, err := NewEngagement(context.Background(), cfg)
 	require.Error(t, err)
+}
+
+// --- authenticated-injection account parity (PR-1 row A6) ---------------------
+
+// The six injection tools re-exposed over MCP carry the SAME optional account
+// argument as the agent tool schemas; no other tool gained it, and the rest of
+// the surface (names, elicitation/gating registrations) is untouched.
+func TestServer_InjectionToolsExposeOptionalAccount(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	cs := connect(t, srv.URL)
+	res, err := cs.ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	byName := map[string]*mcp.Tool{}
+	for _, tl := range res.Tools {
+		byName[tl.Name] = tl
+	}
+	for _, name := range []string{"test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli"} {
+		tl, ok := byName[name]
+		require.True(t, ok, "missing %s", name)
+		schema, ok := tl.InputSchema.(map[string]any)
+		require.True(t, ok, "%s: client-side input schema must be an object", name)
+		props, ok := schema["properties"].(map[string]any)
+		require.True(t, ok, "%s: schema must expose properties", name)
+		acct, ok := props["account"].(map[string]any)
+		require.True(t, ok, "%s must expose an account property (agent schema parity)", name)
+		assert.Equal(t, "string", acct["type"], "%s: account must be a string", name)
+		if req, ok := schema["required"].([]any); ok {
+			for _, r := range req {
+				assert.NotEqual(t, "account", r, "%s: account must stay optional", name)
+			}
+		}
+	}
+	// Non-injection tools did not gain the argument.
+	for _, name := range []string{"test_unauthenticated_access", "compare_access", "record_finding", "http_request"} {
+		tl, ok := byName[name]
+		require.True(t, ok, "missing %s", name)
+		schema, ok := tl.InputSchema.(map[string]any)
+		require.True(t, ok, name)
+		props, _ := schema["properties"].(map[string]any)
+		assert.NotContains(t, props, "account", "%s must not gain an account property", name)
+	}
+}
+
+// The account validation is the agent's (shared dispatch): an unknown id is a
+// tool error naming the configured ids and sends no probe; a valid id sends
+// every probe as that account.
+func TestServer_InjectionAccountValidationParity(t *testing.T) {
+	var mu sync.Mutex
+	var auths []string
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := cfgFor(t, srv.URL)
+	cfg.Accounts = []config.Account{{ID: "alice", BearerToken: "tok"}}
+	e, err := NewEngagement(context.Background(), cfg)
+	require.NoError(t, err)
+	ct, st := mcp.NewInMemoryTransports()
+	_, err = New(e).Connect(context.Background(), st, nil)
+	require.NoError(t, err)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(context.Background(), ct, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close() })
+
+	before := atomic.LoadInt32(&hits)
+	r, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "test_sqli", Arguments: map[string]any{
+		"url": srv.URL + "/x?id=1", "param": "id", "account": "zzz",
+	}})
+	require.NoError(t, err)
+	assert.True(t, r.IsError, "an unknown account id must be a tool error")
+	body := text(t, r)
+	assert.Contains(t, body, `unknown account "zzz"`)
+	assert.Contains(t, body, "alice", "the error must name the configured ids")
+	assert.Equal(t, before, atomic.LoadInt32(&hits), "an unknown account must send no probe (never a guess)")
+
+	// A valid id flows through the same dispatch: every probe is authenticated.
+	mu.Lock()
+	mark := len(auths)
+	mu.Unlock()
+	r, err = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "test_sqli", Arguments: map[string]any{
+		"url": srv.URL + "/x?id=1", "param": "id", "account": "alice",
+	}})
+	require.NoError(t, err)
+	assert.False(t, r.IsError, text(t, r))
+	mu.Lock()
+	defer mu.Unlock()
+	probeAuths := auths[mark:]
+	require.NotEmpty(t, probeAuths, "the check must have sent probes")
+	for _, a := range probeAuths {
+		assert.Equal(t, "Bearer tok", a, "every probe must be sent as the named account")
+	}
 }
