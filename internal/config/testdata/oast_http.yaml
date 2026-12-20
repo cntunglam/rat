@@ -1,0 +1,14 @@
+name: oast-min
+targets:
+  - https://staging.example.com
+scope:
+  in_scope:
+    - staging.example.com
+accounts:
+  - { id: alice, role: user, bearer_token: token-alice }
+  - { id: bob, role: user, bearer_token: token-bob }
+budgets:
+  max_requests: 500
+authorization_ack: true
+oast:
+  server_url: http://oast.example.com
