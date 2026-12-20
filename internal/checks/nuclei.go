@@ -38,6 +38,13 @@ type nucleiResult struct {
 // nuclei runs outside our HTTP engine, so only in-scope targets are ever passed.
 // skipped is true when nuclei is absent or no target is in scope.
 //
+// interactshURL is the configured OAST collaborator server URL (empty = none
+// configured): with it, nuclei's interactsh-backed templates are pointed at
+// the OPERATOR-TRUSTED collaborator (-interactsh-url) instead of being
+// disabled; without it, OAST callbacks stay disabled (-no-interactsh) exactly
+// as before, so no callback embedding the target host ever reaches a public
+// third-party server.
+//
 // Tech targeting only NARROWS by exclusion and fails open. For each target,
 // techs detected with adequate confidence rule out their mutually-exclusive
 // peers (e.g. wordpress => drupal/joomla/magento); those peer tags are appended
@@ -46,14 +53,21 @@ type nucleiResult struct {
 // target is scanned exactly once. A nil/empty/low-confidence profile or nil KB
 // adds no excludes, giving exactly the untargeted run. profiles is keyed by
 // host; k (optional, nil-safe) supplies the peer lookup.
-func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string, profiles map[string]techfp.TechProfile, k *kb.KB) (findings []finding.Finding, skipped bool, err error) {
+func RunNuclei(ctx context.Context, r toolexec.Runner, pol *policy.Engine, targets []string, profiles map[string]techfp.TechProfile, k *kb.KB, interactshURL string) (findings []finding.Finding, skipped bool, err error) {
 	if pol == nil || !r.Available("nuclei") {
 		return nil, true, nil
 	}
 	// -no-interactsh: never send OAST callbacks (embedding the target host) to
-	// public third-party servers. -disable-redirects: no off-scope redirect following.
-	base := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing",
-		"-no-interactsh", "-disable-redirects", "-rate-limit", "50"}
+	// public third-party servers — unless the operator configured their OWN
+	// collaborator, which is then wired via -interactsh-url. -disable-redirects:
+	// no off-scope redirect following.
+	interactsh := []string{"-no-interactsh"}
+	if strings.TrimSpace(interactshURL) != "" {
+		interactsh = []string{"-interactsh-url", strings.TrimSpace(interactshURL)}
+	}
+	base := []string{"-jsonl", "-silent", "-disable-update-check", "-exclude-tags", "dos,intrusive,fuzzing"}
+	base = append(base, interactsh...)
+	base = append(base, "-disable-redirects", "-rate-limit", "50")
 	var inScope []string
 	for _, t := range targets {
 		if pol.Check("GET", t).Allowed {

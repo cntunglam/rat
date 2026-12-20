@@ -52,6 +52,13 @@ const paramOnlySchema = `{"type":"object","properties":{"url":{"type":"string"},
 	accountArgSchema +
 	`},"required":["url","param"]}`
 
+// xxeSchema is the JSON schema of test_xxe: the XML endpoint's url (the check
+// always POSTs a crafted XML body, so there is no param/field argument) plus
+// the optional account argument.
+const xxeSchema = `{"type":"object","properties":{"url":{"type":"string"},` +
+	accountArgSchema +
+	`},"required":["url"]}`
+
 func toolDefs() []llm.ToolDef {
 	obj := func(s string) json.RawMessage { return json.RawMessage(s) }
 	return []llm.ToolDef{
@@ -75,6 +82,12 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(paramOnlySchema)},
 		{Name: "test_nosqli", Description: "Test an injection point for NoSQL (operator) injection; the location is sent as a Mongo-style $ne operator object. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
 			Schema: obj(injectionSchema)},
+		{Name: "test_ssrf", Description: "Test a URL-ish query parameter for server-side request forgery (non-destructive, GET-only): injects a uniquely-marked OAST collaborator callback URL and proves the flaw ONLY when the collaborator records a DNS/HTTP interaction for that marker. Payloads never address internal/link-local/metadata hosts. Requires the configured OAST collaborator (oast.server_url); without it the check is skipped with zero probes. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(paramOnlySchema)},
+		{Name: "test_command_injection", Description: "Test an injection point for OS command injection, proven by a unique-nonce out-of-band collaborator callback (; | $() backtick × curl/wget/ping-DNS variants) or an exact in-band nonce echo (never a mere reflection of the input). Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field with callback + sleep-timing variants — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Requires the configured OAST collaborator (oast.server_url); without it the check is skipped with zero probes. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(injectionSchema)},
+		{Name: "test_xxe", Description: "Test an endpoint observed serving/accepting XML for XXE (XML external entity) injection by POSTing crafted XML bodies. ALWAYS mutating / DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating xxe plan item covers the target. In-band proof = a resolved system-file content pattern in the response absent from the request; out-of-band proof = a parameter-entity DTD fetch hitting the configured collaborator (in-band family runs without a collaborator). Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(xxeSchema)},
 		{Name: "test_jwt", Description: "Test whether the target accepts a FORGED JWT (authentication bypass / privilege escalation). It sends only safe GET probes, using the acting account's own JWT credential as the oracle. DESTRUCTIVE-CAPABLE: it runs only when allow_destructive is enabled AND an approved jwt-forgery plan item covers the target; the vulnerability class is fixed to jwt-forgery regardless of any class/method argument.",
 			Schema: obj(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}`)},
 		{Name: "scan_frontend_secrets", Description: "Classify frontend secret candidates found during recon; records clearly-sensitive exposed secrets and returns the ambiguous ones for your triage.",
@@ -160,6 +173,17 @@ const resetRateLimitClass = "missing-rate-limit-reset"
 // proposal). The gate and the recorded finding always use this constant, never a
 // model argument.
 const registrationRateLimitClass = "missing-rate-limit-registration"
+
+// ssrfClass, commandInjectionClass and xxeClass are the tool-derived
+// vulnerability classes for the OAST-wave checks (test_ssrf /
+// test_command_injection / test_xxe). The gates and recorded findings ALWAYS
+// use these constants, NEVER a model argument (none of the three tools exposes
+// a class arg), so the model cannot steer a gate or a recorded class.
+const (
+	ssrfClass             = "ssrf"
+	commandInjectionClass = "command-injection"
+	xxeClass              = "xxe"
+)
 
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
@@ -266,6 +290,7 @@ var (
 	executeTools = map[string]bool{
 		"http_request": true, "compare_access": true, "test_unauthenticated_access": true,
 		"test_sqli": true, "test_reflected_xss": true, "test_ssti": true, "test_open_redirect": true, "test_crlf": true, "test_nosqli": true, "test_jwt": true, "record_finding": true,
+		"test_ssrf": true, "test_command_injection": true, "test_xxe": true,
 	}
 )
 
@@ -609,6 +634,23 @@ func (a *Agent) injectionGate(class, target, param, method string) string {
 	return fmt.Sprintf("%s with a mutating method (%s) requires an approved mutating plan item for %s", httpGateRefusalPrefix, safeMethod(method), target)
 }
 
+// oastSkipResult is the fail-closed "collaborator not configured" tool result
+// for the OAST-wave checks: a benign skip (like test_session without a
+// browser), never an error and never a claim — zero probes were sent.
+func oastSkipResult(check string) string {
+	return `{"result":"` + check + ` check skipped: no OAST collaborator is configured (oast.server_url); the out-of-band proof channel is unavailable"}`
+}
+
+// interactshURL is the configured OAST collaborator's server URL ("" when none
+// is configured), which run_nuclei wires through -interactsh-url. Without it,
+// nuclei keeps its unconditional -no-interactsh.
+func (a *Agent) interactshURL() string {
+	if a.oast == nil {
+		return ""
+	}
+	return a.oast.ServerURL()
+}
+
 // approvedMutatingFor reports whether the approved plan authorises a mutating
 // injection of class against (target, param). It requires a StatusApproved,
 // Mutating item that Matches on (class, target, param) with an empty CheckID
@@ -734,6 +776,17 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		// The chosen injection identity is part of the audit trail; the automatic
 		// anonymous->primary retry additionally leaves a trail in the finding's
 		// evidence Note ("probe sent as account ...").
+		detail := paramDetail(p.Param)
+		if p.Account != "" {
+			if detail != "" {
+				detail += " "
+			}
+			detail += "account=" + p.Account
+		}
+		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), detail
+	case "test_ssrf", "test_command_injection", "test_xxe":
+		// The OAST-wave tools audit exactly like the injection tools: the target
+		// URL (redacted), the injected param (if any) and the acting account.
 		detail := paramDetail(p.Param)
 		if p.Account != "" {
 			if detail != "" {
@@ -1046,6 +1099,114 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return "", err
 		}
 		// CheckNoSQLi returns a value Finding; a zero Class means no hit.
+		if f.Class == "" {
+			return a.checkResult(nil, nil)
+		}
+		return a.checkResult(&f, nil)
+	case "test_ssrf":
+		var args struct {
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Account string `json:"account"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
+		}
+		// The class is tool-derived ("ssrf"), never from model args, so the model
+		// cannot steer the gate or the recorded class.
+		if ref := a.executeGate(ssrfClass, args.URL, args.Param); ref != "" {
+			return ref, nil
+		}
+		// Fail-closed without a collaborator: the proof channel IS the OAST
+		// callback, so with no collaborator there is nothing to prove with —
+		// skip with zero probes instead of guessing.
+		if a.oast == nil {
+			return oastSkipResult("ssrf"), nil
+		}
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			return checks.CheckSSRF(ctx, a.eng, a.oast, args.URL, args.Param, acct)
+		})
+		if err != nil {
+			return "", err
+		}
+		// CheckSSRF returns a value Finding; a zero Class means no hit.
+		if f.Class == "" {
+			return a.checkResult(nil, nil)
+		}
+		return a.checkResult(&f, nil)
+	case "test_command_injection":
+		var args struct {
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Method  string `json:"method"`
+			Field   string `json:"field"`
+			Account string `json:"account"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
+		}
+		loc, body := injectLocation(args.Param, args.Field, args.Method)
+		// The class is tool-derived ("command-injection"), never from model args.
+		// A non-GET method takes the body/sleep-timing path through the
+		// allow_destructive gate: zero probes without the switch AND an approved
+		// mutating plan item.
+		if ref := a.injectionGate(commandInjectionClass, args.URL, loc, args.Method); ref != "" {
+			return ref, nil
+		}
+		// Fail-closed without a collaborator (like test_ssrf).
+		if a.oast == nil {
+			return oastSkipResult("command-injection"), nil
+		}
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			if body {
+				return checks.CheckCommandInjectionBody(ctx, a.eng, a.oast, args.URL, loc, args.Method, acct)
+			}
+			return checks.CheckCommandInjection(ctx, a.eng, a.oast, args.URL, loc, acct)
+		})
+		if err != nil {
+			return "", err
+		}
+		// CheckCommandInjection returns a value Finding; a zero Class means no hit.
+		if f.Class == "" {
+			return a.checkResult(nil, nil)
+		}
+		return a.checkResult(&f, nil)
+	case "test_xxe":
+		var args struct {
+			URL     string `json:"url"`
+			Account string `json:"account"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
+		}
+		// xxe is ALWAYS mutating (the check POSTs crafted XML bodies): feeding
+		// injectionGate the fixed non-GET method makes the gate refuse unless
+		// allow_destructive is on AND an approved MUTATING xxe plan item covers
+		// the target — zero probes otherwise. The class is tool-derived, never a
+		// model arg. Unlike ssrf/command-injection, no collaborator is required:
+		// the in-band file-resolution proof works without one (a.oast may be nil).
+		if ref := a.injectionGate(xxeClass, args.URL, "", "POST"); ref != "" {
+			return ref, nil
+		}
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			return checks.CheckXXE(ctx, a.eng, a.oast, args.URL, acct)
+		})
+		if err != nil {
+			return "", err
+		}
+		// CheckXXE returns a value Finding; a zero Class means no hit.
 		if f.Class == "" {
 			return a.checkResult(nil, nil)
 		}
@@ -1490,7 +1651,9 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		// Pass the detected profiles and the fingerprint kb so nuclei is
 		// targeted additively (and confidently-ruled-out peers excluded). Both are
 		// nil-safe: a nil kb makes RunNuclei fall open to the untargeted run.
-		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets, a.techProfiles, a.kb)
+		// The configured OAST collaborator (when any) is wired via
+		// -interactsh-url; without it nuclei keeps -no-interactsh.
+		fs, skipped, err := checks.RunNuclei(ctx, a.runner, a.pol, a.targets, a.techProfiles, a.kb, a.interactshURL())
 		if err != nil {
 			return "", err
 		}
