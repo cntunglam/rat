@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"github.com/cntunglam/rat/internal/config"
 	"github.com/cntunglam/rat/internal/finding"
 	"github.com/cntunglam/rat/internal/httpengine"
+	"github.com/cntunglam/rat/internal/llm"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/policy"
 	"github.com/cntunglam/rat/internal/recon"
@@ -329,4 +331,36 @@ func TestDispatch_InjectionExplicitAccountAuthFailureIsToolError(t *testing.T) {
 	assert.ErrorIs(t, err, httpengine.ErrAuthFailed)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&hits), "an explicit account is never retried as another identity")
 	assert.Empty(t, ag.candidates)
+}
+
+// The agent-side contract the provider model sees: every injection tool exposes
+// an OPTIONAL account property in its schema (the MCP schema is snapshot-tested
+// separately; deleting accountArgSchema here would otherwise leave the suite
+// green while silently removing authenticated injection from the model).
+func TestInjectionToolSchemas_ExposeOptionalAccount(t *testing.T) {
+	names := []string{"test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli"}
+	defs := map[string]string{}
+	for _, d := range toolDefs() {
+		defs[d.Name] = string(d.Schema)
+	}
+	for _, n := range names {
+		schema, ok := defs[n]
+		require.True(t, ok, "tool %s missing from toolDefs", n)
+		var s struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(schema), &s), n)
+		assert.Contains(t, s.Properties, "account", "%s schema must expose account", n)
+		assert.NotContains(t, s.Required, "account", "%s: account must stay optional", n)
+	}
+}
+
+// The chosen injection identity is part of the tool_call audit detail; the
+// anonymous default keeps the historical detail verbatim.
+func TestToolCallAudit_InjectionAccountDetail(t *testing.T) {
+	_, _, detail := toolCallAudit(llm.ToolCall{ID: "1", Name: "test_sqli", Args: json.RawMessage(`{"url":"http://t/x","param":"q","account":"alice"}`)})
+	assert.Equal(t, "param=q account=alice", detail)
+	_, _, detail = toolCallAudit(llm.ToolCall{ID: "2", Name: "test_sqli", Args: json.RawMessage(`{"url":"http://t/x","param":"q"}`)})
+	assert.Equal(t, "param=q", detail)
 }

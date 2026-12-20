@@ -721,6 +721,7 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		URL     string `json:"url"`
 		Target  string `json:"target"`
 		Param   string `json:"param"`
+		Account string `json:"account"`
 		CheckID string `json:"check_id"`
 		OwnerID string `json:"owner_id"`
 		OtherID string `json:"other_id"`
@@ -730,7 +731,17 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 	case "http_request":
 		return p.URL, tc.Name + " " + safeMethod(p.Method) + " " + llm.RedactURL(p.URL), ""
 	case "test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli":
-		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
+		// The chosen injection identity is part of the audit trail; the automatic
+		// anonymous->primary retry additionally leaves a trail in the finding's
+		// evidence Note ("probe sent as account ...").
+		detail := paramDetail(p.Param)
+		if p.Account != "" {
+			if detail != "" {
+				detail += " "
+			}
+			detail += "account=" + p.Account
+		}
+		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), detail
 	case "test_jwt", "test_session":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
 	case "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit":
