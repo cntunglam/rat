@@ -15,20 +15,23 @@ import (
 )
 
 // CheckSSTI probes the query parameter param of rawURL for server-side template
-// injection with two non-destructive, GET-only probes. Two random integer
-// factors a and b are chosen so their product a*b has at least five digits (so
-// it is unlikely to occur naturally in a page), and two canaries are injected
-// into param: ${a*b} and {{a*b}} (covering the two most common template
-// delimiter families).
+// injection with non-destructive, GET-only probes: one canary per template
+// dialect (see sstiDialects). Two random integer factors a and b are chosen so
+// their product a*b has at least five digits (so it is unlikely to occur
+// naturally in a page), and each dialect's canary injects that expression in its
+// own delimiters — ${a*b}, {{a*b}}, ERB's <%= a*b %> and #{a*b}, Smarty's {a*b},
+// Thymeleaf/Pebble's *{a*b} — plus the fixed Jinja string-multiplication
+// discriminator {{7*'7'}}, whose evaluated form ("7777777") no echo of the
+// literal can produce.
 //
 // A finding is returned only on a clear arithmetic-evaluation signal
-// (conservative by design): for either canary, the computed product must appear
-// in that probe's response AND be absent from the baseline response AND the
-// literal expression text (the injected ${a*b}/{{a*b}} string) must be absent
-// from that probe's response. The last condition means a server that merely
-// reflects the payload back — the digits are present only as part of the echoed
-// literal — is never flagged; the engine has to have multiplied the factors.
-// Either delimiter firing counts.
+// (conservative by design): for a dialect, its expected output must appear in
+// that probe's response AND be absent from the baseline response AND the literal
+// expression text (the injected payload) must be absent from that probe's
+// response. The last condition means a server that merely reflects the payload
+// back — the digits are present only as part of the echoed literal — is never
+// flagged; the engine has to have evaluated the expression. Any dialect firing
+// counts, and the finding's evidence names it.
 //
 // The returned Finding's zero value (Class=="") means no hit. A non-nil error is
 // an engine/transport failure, or an auth failure on the baseline probe returned
@@ -105,14 +108,14 @@ func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		// residual auth failure back to "no signal".
 		return finding.Finding{}, fmt.Errorf("baseline fetch of %s failed authentication: %w", rawURL, httpengine.ErrAuthFailed)
 	}
-	// If the product already appears in the baseline, an evaluated product cannot
-	// be attributed to the injection — bail out conservatively.
-	if strings.Contains(base.Response.Body, product) {
-		return finding.Finding{}, nil
-	}
-
-	for _, payload := range []string{"${" + inner + "}", "{{" + inner + "}}"} {
-		ev, ok, err := send(payload)
+	// Any dialect whose expected output already appears in the baseline is
+	// skipped below: an evaluated product could not be attributed to the
+	// injection there.
+	for _, d := range sstiDialects(inner, product) {
+		if strings.Contains(base.Response.Body, d.output) {
+			continue
+		}
+		ev, ok, err := send(d.payload)
 		if err != nil {
 			return finding.Finding{}, err
 		}
@@ -120,19 +123,57 @@ func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 			continue // auth failure on this probe: no signal
 		}
 		body := ev.Response.Body
-		// Hit: the product appears (the engine multiplied the factors) AND the
-		// literal expression is NOT reflected (so a plain echo of the payload,
-		// whose digits are only part of the literal, is not mistaken for a hit).
-		if strings.Contains(body, product) && !strings.Contains(body, payload) {
+		// Hit: the expected output appears (the engine evaluated the expression)
+		// AND the literal expression is NOT reflected (so a plain echo of the
+		// payload, whose digits are only part of the literal, is not mistaken for
+		// a hit).
+		if strings.Contains(body, d.output) && !strings.Contains(body, d.payload) {
 			ev.Note = appendNote(ev.Note, fmt.Sprintf(
-				"the template expression %s was evaluated server-side to its product %s (absent from the baseline; the literal expression was not reflected)",
-				payload, product))
+				"the %s expression %s was evaluated server-side to %s (absent from the baseline; the literal expression was not reflected)",
+				d.dialect, d.payload, d.output))
 			f := sstiFinding(rawURL, param, ev)
 			noteAccountIdentity(&f, accountID)
 			return f, nil
 		}
 	}
 	return finding.Finding{}, nil
+}
+
+// sstiDialect is one template-engine payload family: the dialect named in the
+// finding's evidence, the exact payload injected, and the response text that
+// proves the engine evaluated it.
+type sstiDialect struct {
+	dialect string
+	payload string
+	output  string
+}
+
+// jinjaStringMultPayload and jinjaStringMultOutput are the fixed Jinja
+// string-multiplication discriminator: {{7*'7'}} evaluates to the seven-character
+// string "7777777" in Jinja2/Twig (which repeat a string), where an arithmetic
+// engine would either multiply to 49 or raise a type error. Its output is fixed
+// (not derived from the run's random factors), so a page that naturally contains
+// "7777777" is skipped rather than misread as a hit.
+const (
+	jinjaStringMultPayload = "{{7*'7'}}"
+	jinjaStringMultOutput  = "7777777"
+)
+
+// sstiDialects returns the dialect canaries in probe order: the two historical
+// delimiter families first (their exact payload text is unchanged), then the
+// remaining dialects of the same arithmetic oracle, then the Jinja
+// string-multiplication discriminator. inner is the run's "a*b" expression and
+// product its evaluated form.
+func sstiDialects(inner, product string) []sstiDialect {
+	return []sstiDialect{
+		{"${…} (FreeMarker/Velocity/Thymeleaf)", "${" + inner + "}", product},
+		{"{{…}} (Jinja2/Nunjucks/Twig)", "{{" + inner + "}}", product},
+		{"ERB <%= … %>", "<%= " + inner + " %>", product},
+		{"ERB/Ruby interpolation #{…}", "#{" + inner + "}", product},
+		{"Smarty {…}", "{" + inner + "}", product},
+		{"Thymeleaf/Pebble selection *{…}", "*{" + inner + "}", product},
+		{"Jinja2 string multiplication", jinjaStringMultPayload, jinjaStringMultOutput},
+	}
 }
 
 // sstiFactors returns two random integers in [100,999]; their product is always
