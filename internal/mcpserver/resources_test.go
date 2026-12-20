@@ -156,7 +156,8 @@ func TestRedactFinding_FieldInventory(t *testing.T) {
 func TestRedactSurface_FieldInventory(t *testing.T) {
 	known := map[string]bool{
 		"recon.Surface.Endpoints": true, "recon.Surface.FrontendSecrets": true, "recon.Surface.Signals": true,
-		"recon.HostSignals.Headers": true, "recon.HostSignals.Cookies": true, "recon.HostSignals.Metas": true,
+		"recon.Surface.AuthRequired": true,
+		"recon.HostSignals.Headers":  true, "recon.HostSignals.Cookies": true, "recon.HostSignals.Metas": true,
 		"recon.HostSignals.ScriptSrcs": true, "recon.HostSignals.Subresources": true,
 		"recon.HostSignals.FaviconHash": true, "recon.HostSignals.ProbePaths": true, "recon.HostSignals.Soft404": true,
 	}

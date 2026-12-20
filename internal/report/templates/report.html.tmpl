@@ -16,6 +16,7 @@ pre{background:#f4f4f4;padding:.75rem;overflow-x:auto;white-space:pre-wrap}
 <h2>Executive Summary</h2>
 {{if .Outcome}}<p><strong>Engagement outcome:</strong> {{.Outcome}} ({{.Loopbacks}} loop-back(s)).</p>
 {{end}}{{if gt .OutOfScopeBlocked 0}}<p class="scopewarn">⚠ {{.OutOfScopeBlocked}} request(s) were blocked as out of scope. No findings here does NOT mean the target is clean — confirm the scope covers the hosts actually under test, then re-run.</p>
+{{end}}{{if .InjectionSweep}}<p><strong>Injection coverage:</strong> {{.InjectionSweep}}.</p>
 {{end}}{{range .Findings}}<h3>{{.ID}}: {{.Title}}{{if .Unverified}} <span class="unverified">[UNVERIFIED]</span>{{end}}</h3>
 <ul>
 <li><strong>Severity:</strong> {{.Severity}}</li>

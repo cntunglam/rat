@@ -46,6 +46,13 @@ type Surface struct {
 	FrontendSecrets []SecretCandidate
 	// Signals holds per-host fingerprint signals, keyed by host (host[:port]).
 	Signals map[string]HostSignals
+	// AuthRequired lists the absolute URLs the crawl reached that answered 401
+	// to its ANONYMOUS request. They are the endpoints where an authentication
+	// wall was actually observed, so the deterministic injection sweep plans
+	// their probes as the primary account instead of anonymously. A 403 is
+	// deliberately not recorded: it says "authenticated but forbidden", which a
+	// plain credential upgrade does not resolve. Deduped, in crawl order.
+	AuthRequired []string
 }
 
 // HostSignals are the raw tech-fingerprint signals observed for one host.
@@ -436,6 +443,12 @@ crawl:
 		if err != nil {
 			if errors.Is(err, httpengine.ErrBudget) {
 				break crawl
+			}
+			// An anonymous 401 is the observation that marks this endpoint as
+			// auth-gated; the injection sweep reads it from Surface.AuthRequired.
+			// The engine still returns the response evidence alongside the error.
+			if errors.Is(err, httpengine.ErrAuthFailed) && ev.Response.Status == 401 {
+				c.out.AuthRequired = addUnique(c.out.AuthRequired, it.url)
 			}
 			continue // blocked, auth failure, network error: skip this URL
 		}

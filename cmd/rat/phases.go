@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/cntunglam/rat/internal/agent"
 	"github.com/cntunglam/rat/internal/audit"
@@ -287,7 +288,8 @@ func runReportInner(w *workspace.Workspace, outDir string, cfg *config.Engagemen
 			outcome = "incomplete: " + inc + " (results are partial; not a verified-complete run)"
 		}
 	}
-	stats := report.RunStats{OutOfScopeBlocked: w.State.OutOfScopeBlocked, Loopbacks: w.State.Loopbacks, Outcome: outcome}
+	stats := report.RunStats{OutOfScopeBlocked: w.State.OutOfScopeBlocked, Loopbacks: w.State.Loopbacks, Outcome: outcome,
+		InjectionSweep: w.State.InjectionSweep}
 	if err := report.Render(store, stats, outDir); err != nil {
 		return err
 	}
@@ -1281,6 +1283,335 @@ func oastProposals(surface recon.Surface, targets []string, pol *policy.Engine, 
 	return out
 }
 
+// ---- PR-5 SWEEP: the deterministic risk-ranked injection sweep ----
+
+// sweepReadClasses are the read-class injection families the sweep proposes for
+// a ranked candidate parameter, in this fixed order. The order is part of the
+// deterministic proposal sequence: it decides which families a budget cut-off
+// leaves out. Every one is a GET-only oracle that mutates nothing, so
+// plan.AutoApprovable accepts it and the `approve --all-safe` / model-gate
+// behavior is unchanged. The mutating members of the wave (sql-injection-time,
+// stored-xss, xxe) are deliberately absent: the sweep never proposes a class
+// that would become auto-approvable mutating, nor a switch-gated one.
+var sweepReadClasses = []string{
+	"sql-injection",
+	"reflected-xss",
+	"open-redirect",
+	"crlf",
+	"ssti",
+	"nosql-injection",
+}
+
+// sweepOASTClasses are proposed ONLY when the OAST collaborator registered:
+// their proof is an out-of-band callback, so without a collaborator there is no
+// oracle to run and the class would only burn budget. Both are read-class GET
+// probes (`command-injection`'s body/sleep siblings are not the sweep's).
+var sweepOASTClasses = []string{"ssrf", "command-injection"}
+
+// sweepMaxPerClass caps how many endpoint+parameter items one class may be
+// proposed against, so no single family can monopolize the sweep's budget share
+// on a large surface.
+const sweepMaxPerClass = 20
+
+// sweepClassCostRequests is the sweep's per-item request ESTIMATE, used only to
+// bound the proposal list before any probe is sent: the expected number of
+// target requests one item spends on a target that does not inject. It is a
+// planning estimate, not a limit — the execute floor measures the ACTUAL spend
+// against the same reservation, so an under-estimate can never over-spend.
+var sweepClassCostRequests = map[string]int{
+	"sql-injection":     16, // error + boolean + numeric families, then the UNION ramp
+	"reflected-xss":     2,  // baseline + marked payload
+	"open-redirect":     4,  // one probe per redirect variant
+	"crlf":              2,  // baseline + CRLF probe
+	"ssti":              8,  // baseline + one canary per dialect
+	"nosql-injection":   2,  // baseline + operator probe
+	"ssrf":              2,  // one collaborator-URL probe
+	"command-injection": 12, // out-of-band callback variants + the echo probe
+}
+
+// Risk-signal tables. A candidate's score only ORDERS it; the budget and the
+// per-class cap decide what is actually proposed, so a low signal costs a
+// candidate its priority, never its safety.
+var (
+	// sweepParamSignalTokens mark a parameter whose value plausibly reaches a
+	// query, a shell, a template, a URL fetch or a privileged code path.
+	sweepParamSignalTokens = map[string]bool{
+		"id": true, "url": true, "uri": true, "next": true, "q": true,
+		"query": true, "file": true, "path": true, "redirect": true,
+		"dest": true, "cmd": true, "exec": true, "target": true,
+		"admin": true, "debug": true, "token": true,
+	}
+	// sweepPathAuthTokens mark auth/admin-ish route shapes.
+	sweepPathAuthTokens = map[string]bool{
+		"admin": true, "auth": true, "login": true, "signin": true,
+		"internal": true, "private": true, "manage": true, "account": true,
+		"dashboard": true, "actuator": true, "debug": true, "console": true,
+	}
+	// sweepPathWriteTokens mark write-ish route shapes.
+	sweepPathWriteTokens = map[string]bool{
+		"write": true, "update": true, "create": true, "delete": true,
+		"edit": true, "upload": true, "import": true, "set": true,
+		"reset": true, "transfer": true,
+	}
+)
+
+// Ranking weights. The weights are fixed (not tuned at runtime) so the order is
+// reproducible run to run; an observed anonymous 401 dominates, because that is
+// the one signal that proves a real authentication wall rather than a name.
+const (
+	sweepScoreParamSignal = 4
+	sweepScorePathAuth    = 3
+	sweepScorePathWrite   = 2
+	sweepScoreAuthGated   = 10
+)
+
+// sweepCandidate is one (endpoint, parameter) pair the sweep may exercise, with
+// the risk signals that ranked it and the identity its probes must act as.
+type sweepCandidate struct {
+	// Target is the absolute in-scope URL that carries the parameter.
+	Target string
+	Param  string
+	Score  int
+	// Signals are the human-readable reasons for the score, in a fixed order,
+	// recorded in the item's Rationale.
+	Signals []string
+	// AccountID is the primary account when the endpoint was observed answering
+	// 401 anonymously ("" = anonymous).
+	AccountID string
+}
+
+// sweepTokens splits a URL path or parameter name into lowercase word tokens on
+// non-alphanumeric boundaries and camelCase humps, dropping trailing digits, so
+// "userId", "user_id", "USER-ID2" and "id" all yield the token "id".
+func sweepTokens(s string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		tok := strings.TrimRight(strings.ToLower(string(cur)), "0123456789")
+		cur = cur[:0]
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	var prev rune
+	for _, r := range s {
+		switch {
+		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
+			flush()
+		case unicode.IsUpper(r) && unicode.IsLower(prev):
+			// camelCase hump boundary (URLValue -> url|value)
+			flush()
+			cur = append(cur, r)
+		default:
+			cur = append(cur, r)
+		}
+		prev = r
+	}
+	flush()
+	return out
+}
+
+// sweepRisk scores one candidate deterministically from its parameter name, its
+// path shape and an observed anonymous 401, returning the score and the signals
+// in a fixed order (param signals, auth path, write path, auth-gated).
+func sweepRisk(target, param string, authGated bool) (int, []string) {
+	score := 0
+	var signals []string
+	for _, tok := range sweepTokens(param) {
+		if sweepParamSignalTokens[tok] {
+			signals = append(signals, "param="+tok)
+		}
+	}
+	score += sweepScoreParamSignal * len(signals)
+
+	u, err := url.Parse(target)
+	if err != nil {
+		u = &url.URL{}
+	}
+	authHits, writeHits := 0, 0
+	for _, tok := range sweepTokens(u.Path) {
+		switch {
+		case sweepPathAuthTokens[tok]:
+			authHits++
+			signals = append(signals, "auth-path="+tok)
+		case sweepPathWriteTokens[tok]:
+			writeHits++
+			signals = append(signals, "write-path="+tok)
+		}
+	}
+	score += sweepScorePathAuth*authHits + sweepScorePathWrite*writeHits
+
+	if authGated {
+		score += sweepScoreAuthGated
+		signals = append(signals, "observed-401-anonymously")
+	}
+	return score, signals
+}
+
+// sweepCandidates mines and ranks the injection sweep's candidates from the
+// ALREADY-CAPTURED surface — it sends no request and needs no model.
+//
+// Sources: every discovered endpoint carrying query parameters (the surface
+// already folds in the OpenAPI-spec paths and the JS-mined literals, so those
+// params are covered), plus EVERY field of every captured GET form — the form
+// plan items only ever carry the first field, so a multi-field form's later
+// inputs would otherwise never be attacked. POST forms are deliberately
+// excluded: their fields can only be injected with a mutating request, and the
+// sweep proposes read-class probes only. Path-template params (OpenAPI
+// "/pets/{petId}") are not candidates either: none of the read-class oracles
+// injects into a path segment.
+//
+// An endpoint the crawl observed answering 401 to an ANONYMOUS request gets the
+// primary account as its acting identity, so the sweep reaches the authenticated
+// surface instead of bouncing off the login wall.
+//
+// Deduped on (canonical target, parameter) and ordered by risk: highest score
+// first, with an explicit (target, parameter) tiebreak so the order — and
+// therefore which candidates survive the per-class cap and the budget cut-off —
+// is reproducible run to run (never map iteration order).
+func sweepCandidates(surface recon.Surface, forms []browserrecon.Form, targets []string, primaryAccountID string, pol *policy.Engine) []sweepCandidate {
+	inScope := func(target string) bool { return pol == nil || pol.CheckScope(target).Allowed }
+	authGated := make(map[string]bool, len(surface.AuthRequired))
+	for _, raw := range surface.AuthRequired {
+		authGated[plan.CanonTarget(raw)] = true
+	}
+	bases := make([]*url.URL, 0, len(targets))
+	for _, t := range targets {
+		if b, err := url.Parse(strings.TrimSpace(t)); err == nil && b.Host != "" {
+			bases = append(bases, b)
+		}
+	}
+
+	seen := map[string]bool{}
+	var cands []sweepCandidate
+	add := func(target, param string) {
+		if param == "" || !inScope(target) {
+			return
+		}
+		key := plan.CanonTarget(target) + "\x00" + param
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		gated := authGated[plan.CanonTarget(target)]
+		score, signals := sweepRisk(target, param, gated)
+		account := ""
+		if gated {
+			account = primaryAccountID
+		}
+		cands = append(cands, sweepCandidate{Target: target, Param: param, Score: score, Signals: signals, AccountID: account})
+	}
+
+	// Discovered endpoints carrying query parameters (sorted for determinism).
+	endpoints := append([]string(nil), surface.Endpoints...)
+	sort.Strings(endpoints)
+	for _, ep := range endpoints {
+		for _, base := range bases {
+			abs := resolveEndpoint(base, ep)
+			if abs == "" {
+				continue
+			}
+			u, err := url.Parse(abs)
+			if err != nil {
+				continue
+			}
+			names := make([]string, 0, len(u.Query()))
+			for name := range u.Query() {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				add(abs, name)
+			}
+		}
+	}
+
+	// Every field of every captured GET form. A blank method is GET (the HTML
+	// default, same rule browserrecon.FormItems uses).
+	for _, form := range forms {
+		method := strings.ToUpper(strings.TrimSpace(form.Method))
+		if method != "" && method != "GET" {
+			continue
+		}
+		target := strings.TrimSpace(form.Action)
+		if target == "" {
+			target = strings.TrimSpace(form.PageURL)
+		}
+		fields := append([]string(nil), form.Fields...)
+		sort.Strings(fields)
+		for _, name := range fields {
+			add(target, name)
+		}
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].Score != cands[j].Score {
+			return cands[i].Score > cands[j].Score
+		}
+		if cands[i].Target != cands[j].Target {
+			return cands[i].Target < cands[j].Target
+		}
+		return cands[i].Param < cands[j].Param
+	})
+	return cands
+}
+
+// injectionSweepProposals turns the ranked candidates into read-class plan
+// items, bounded by the sweep's share of the request budget (`remaining`
+// requests left when the proposal is made) and by the per-class cap.
+//
+// It is pure arithmetic, so the numbers are exact and testable: one allowance
+// for the whole sweep (plan.SweepBudgetRequests, 40% of remaining, floored) and
+// one estimated cost per item (sweepClassCostRequests). A candidate/family pair
+// is proposed only while both still fit, which makes the proposed list
+// deterministic for a given (candidates, remaining, oastEnabled) input. Zero
+// remaining yields zero items and no error — no budget is not a failure.
+//
+// The returned coverage counts CANDIDATE PARAMS, not items: Candidates is what
+// the surface offered, so the report can state how much of it the run reached.
+func injectionSweepProposals(cands []sweepCandidate, remaining int, oastEnabled bool) ([]plan.Item, report.SweepCoverage) {
+	classes := append([]string(nil), sweepReadClasses...)
+	if oastEnabled {
+		classes = append(classes, sweepOASTClasses...)
+	}
+	cov := report.SweepCoverage{Candidates: len(cands)}
+	allowance := plan.SweepBudgetRequests(remaining)
+	spent := 0
+	perClass := make(map[string]int, len(classes))
+	var items []plan.Item
+	for _, c := range cands {
+		for _, class := range classes {
+			if perClass[class] >= sweepMaxPerClass {
+				continue // per-class cap
+			}
+			cost := sweepClassCostRequests[class]
+			if spent+cost > allowance {
+				continue // budget reservation
+			}
+			rationale := "deterministic injection sweep: " + strings.Join(c.Signals, "; ")
+			if len(c.Signals) == 0 {
+				rationale = "deterministic injection sweep: no risk signal (ranked below the signalled candidates)"
+			}
+			spent += cost
+			perClass[class]++
+			items = append(items, plan.Item{
+				ID:        plan.NewID(),
+				Class:     class,
+				Target:    c.Target,
+				Param:     c.Param,
+				AccountID: c.AccountID,
+				Rationale: rationale,
+				Mutating:  plan.Classify(class, "GET"),
+				Status:    plan.StatusProposed,
+			})
+		}
+	}
+	return items, cov
+}
+
 // signalsHostKey returns the host[:port] key recon uses for a target's signals
 // (the parsed URL's Host), so a profile can be matched back to its target URL.
 func signalsHostKey(target string) string {
@@ -1580,6 +1911,25 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// Without it this is nil and the candidates stay concern-only; plan.Merge
 	// dedups so a re-run never double-adds an item.
 	merged = plan.Merge(merged, oastProposals(surface, cfg.Targets, pol, oastClient != nil))
+	// PR-5 SWEEP: the deterministic, risk-ranked injection sweep. Candidates are
+	// mined from the captured surface (query-bearing endpoints, which already
+	// include the OpenAPI/JS-mined params) and EVERY field of the captured GET
+	// forms — no model involved — then proposed read-class only (plus ssrf /
+	// command-injection when the collaborator registered), per-class capped and
+	// bounded by 40% of the requests still left at this point. Being read-class
+	// they are auto-approvable exactly as before, so `approve --all-safe` and the
+	// model gate behave unchanged; plan.Merge dedups against the model's and the
+	// other deterministic proposals. The coverage record is persisted in the
+	// workspace state for the report's coverage line.
+	primaryAccount := ""
+	if len(cfg.Accounts) > 0 {
+		primaryAccount = cfg.Accounts[0].ID
+	}
+	sweepItems, sweepCov := injectionSweepProposals(
+		sweepCandidates(surface, rawBrowserForms, cfg.Targets, primaryAccount, pol),
+		eng.RequestsRemaining(), oastClient != nil)
+	merged = plan.Merge(merged, sweepItems)
+	w.State.InjectionSweep = sweepCov
 	if err := w.SavePlan(merged); err != nil {
 		return err
 	}
@@ -1773,6 +2123,10 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	}
 	runPostureChecks(ctx, approved, eng, primaryAccountID, cfg.IsProduction, store)
 	runSurfaceChecks(ctx, approved, eng, store, cfg.Accounts)
+	// The deterministic injection sweep runs in the same floor: it is aimed by
+	// discovery, not by the model, so a model that spends the whole budget
+	// exploring cannot leave the injection surface untested.
+	runInjectionSweep(ctx, approved, eng, oastClient, store, &w.State.InjectionSweep)
 	runLoginSQLiCheck(ctx, approved, eng, execBrowser, cfg, pol, w, store)
 	var csrfCookies []*http.Cookie
 	if sess, err := w.LoadSession(); err == nil {
@@ -1912,6 +2266,137 @@ func runSurfaceChecks(ctx context.Context, approved []plan.Item, eng *httpengine
 			}
 		}
 	}
+}
+
+// isSweepClass reports whether class is one the deterministic injection sweep
+// owns (and therefore executes as a floor).
+func isSweepClass(class string) bool {
+	c := plan.CanonClass(class)
+	for _, s := range sweepReadClasses {
+		if s == c {
+			return true
+		}
+	}
+	for _, s := range sweepOASTClasses {
+		if s == c {
+			return true
+		}
+	}
+	return false
+}
+
+// sweepParamKey identifies one candidate parameter for coverage counting.
+func sweepParamKey(it plan.Item) string { return plan.CanonTarget(it.Target) + "\x00" + it.Param }
+
+// runInjectionSweep executes the approved deterministic injection-sweep items as
+// part of the surface floor, before the agent loop, so injection coverage no
+// longer depends on the model choosing targets. It mirrors runSurfaceChecks: it
+// runs only APPROVED items (the plan/approve gate is unchanged), logs and skips a
+// failing check (redacted, never fatal), never sends a mutating probe, and does
+// not set Active — runExecute's MarkActiveExcept does, so it must run before it.
+//
+// The spend is bounded twice: by the same 40% reservation the proposals were
+// budgeted against (plan.SweepBudgetRequests, measured on the ACTUAL requests
+// the oracles spent), and by the per-class cap baked into the plan. Items it does
+// not reach are counted as skipped in cov, which the report prints as the
+// sweep's coverage line.
+//
+// cov is the discover-time coverage record, updated in place: Candidates comes
+// from discovery, Exercised is set here. A hand-built plan with no discovery
+// record still gets a truthful line, because Candidates is raised to the number
+// of distinct approved sweep parameters actually present.
+func runInjectionSweep(ctx context.Context, approved []plan.Item, eng *httpengine.Engine, col oast.Collaborator, store *finding.Store, cov *report.SweepCoverage) {
+	var items []plan.Item
+	planned := map[string]bool{}
+	for _, it := range approved {
+		if !isSweepClass(it.Class) || it.Mutating {
+			continue
+		}
+		// ssrf / command-injection can only be proven out of band: without the
+		// collaborator there is no oracle to run, so skip rather than burn budget.
+		if col == nil && (plan.CanonClass(it.Class) == "ssrf" || plan.CanonClass(it.Class) == "command-injection") {
+			continue
+		}
+		items = append(items, it)
+		planned[sweepParamKey(it)] = true
+	}
+	if len(items) == 0 {
+		return
+	}
+	if cov.Candidates < len(planned) {
+		cov.Candidates = len(planned)
+	}
+
+	allowance := plan.SweepBudgetRequests(eng.RequestsRemaining())
+	start := eng.RequestsUsed()
+	exercised := make(map[string]bool, len(planned))
+	for _, it := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		if eng.RequestsUsed()-start >= allowance {
+			break // budget-capped: the rest of the sweep does not run
+		}
+		f, err := runSweepItem(ctx, eng, col, it)
+		// The oracle ran (its probes were attempted), so the parameter counts as
+		// exercised whatever the verdict — the coverage line reports reach, not
+		// findings.
+		exercised[sweepParamKey(it)] = true
+		if errors.Is(err, httpengine.ErrBudget) {
+			break
+		}
+		if err != nil {
+			// An auth failure is an expected "not testable anonymously" verdict, not a
+			// sweep defect; the rest are worth a redacted warning.
+			if !errors.Is(err, httpengine.ErrAuthFailed) {
+				log.Printf("WARNING: injection sweep %s on %q (%s) failed: %v", it.Class, it.Target, it.Param, llm.Redact(err.Error()))
+				auditWarn(ctx, "injection sweep item failed")
+			}
+			continue
+		}
+		if f != nil {
+			store.Add(ctx, *f)
+		}
+	}
+	cov.Exercised = len(exercised)
+}
+
+// runSweepItem runs one sweep item's native oracle in the item's planned
+// identity ("" = anonymous). A nil finding means "not proven" — never a
+// concern: the passive injection-concern surfacer already covers unproven
+// leads, and the sweep's contract is proof only.
+func runSweepItem(ctx context.Context, eng *httpengine.Engine, col oast.Collaborator, it plan.Item) (*finding.Finding, error) {
+	switch plan.CanonClass(it.Class) {
+	case "sql-injection":
+		return checks.CheckSQLi(ctx, eng, it.Target, it.Param, it.AccountID)
+	case "reflected-xss":
+		return checks.CheckReflectedXSS(ctx, eng, it.Target, it.Param, it.AccountID)
+	case "open-redirect":
+		return sweptValue(checks.CheckOpenRedirect(ctx, eng, it.Target, it.Param, it.AccountID))
+	case "crlf":
+		return sweptValue(checks.CheckCRLF(ctx, eng, it.Target, it.Param, it.AccountID))
+	case "ssti":
+		return sweptValue(checks.CheckSSTI(ctx, eng, it.Target, it.Param, it.AccountID))
+	case "nosql-injection":
+		return sweptValue(checks.CheckNoSQLi(ctx, eng, it.Target, it.Param, it.AccountID))
+	case "ssrf":
+		return sweptValue(checks.CheckSSRF(ctx, eng, col, it.Target, it.Param, it.AccountID))
+	case "command-injection":
+		return sweptValue(checks.CheckCommandInjection(ctx, eng, col, it.Target, it.Param, it.AccountID))
+	}
+	return nil, nil
+}
+
+// sweptValue adapts an oracle's value-returning contract (a zero Finding means
+// no signal) to the sweep's pointer contract.
+func sweptValue(f finding.Finding, err error) (*finding.Finding, error) {
+	if err != nil {
+		return nil, err
+	}
+	if f.Class == "" {
+		return nil, nil
+	}
+	return &f, nil
 }
 
 // runLoginSQLiCheck runs the deterministic login SQL-injection bypass check when
