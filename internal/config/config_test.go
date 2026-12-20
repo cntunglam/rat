@@ -427,3 +427,72 @@ func TestLoginSpec_PasswordlessNeverPrintsCredentials(t *testing.T) {
 		require.Contains(t, s, "{code}")
 	}
 }
+
+// ---- OAST collaborator config (PR-3 row C2) ----
+
+func TestLoad_OASTAbsentIsDisabled(t *testing.T) {
+	// An omitted oast block leaves the feature OFF: zero value, not enabled, and
+	// no defaults are applied (nothing consumes them).
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.Equal(t, OASTConfig{}, e.OAST)
+	require.False(t, e.OAST.Enabled())
+	require.Zero(t, e.OAST.PollInterval)
+	require.Zero(t, e.OAST.Wait)
+}
+
+func TestLoad_OASTParsedWithDefaults(t *testing.T) {
+	e, err := Load("testdata/oast.yaml")
+	require.NoError(t, err)
+	require.True(t, e.OAST.Enabled())
+	require.Equal(t, "https://oast.example.com", e.OAST.ServerURL)
+	require.Equal(t, "RAT_OAST_TOKEN", e.OAST.APITokenEnv)
+	require.Equal(t, 5*time.Second, e.OAST.PollInterval)
+	require.Equal(t, 90*time.Second, e.OAST.Wait)
+
+	// Unset poll_interval/wait resolve to the documented 2s/60s defaults.
+	min, err := Load("testdata/oast_min.yaml")
+	require.NoError(t, err)
+	require.True(t, min.OAST.Enabled())
+	require.Equal(t, DefaultOASTPollInterval, min.OAST.PollInterval)
+	require.Equal(t, DefaultOASTWait, min.OAST.Wait)
+	require.Equal(t, 2*time.Second, min.OAST.PollInterval)
+	require.Equal(t, 60*time.Second, min.OAST.Wait)
+}
+
+func TestLoad_OASTRejectsNonHTTPS(t *testing.T) {
+	// Validation requires an ABSOLUTE https:// URL; plaintext http is refused at
+	// Load (the collaborator receives interaction data and possibly a token).
+	_, err := Load("testdata/oast_http.yaml")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "oast.server_url")
+	require.Contains(t, err.Error(), "https")
+}
+
+func TestLoad_OASTRejectsTokenInFile(t *testing.T) {
+	// The token is env-only: a `token:` key inside the oast block is an unknown
+	// field, and KnownFields(true) rejects the whole config at Load.
+	_, err := Load("testdata/oast_token_in_file.yaml")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "token")
+}
+
+func TestOASTConfig_APITokenFromEnvOnly(t *testing.T) {
+	// No api_token_env: no token, no error (anonymous collaborator).
+	tok, err := OASTConfig{ServerURL: "https://oast.example.com"}.APIToken()
+	require.NoError(t, err)
+	require.Empty(t, tok)
+
+	// api_token_env set and exported: the value comes from the environment.
+	t.Setenv("RAT_OAST_TOKEN", "tok-value-from-env")
+	tok, err = OASTConfig{ServerURL: "https://oast.example.com", APITokenEnv: "RAT_OAST_TOKEN"}.APIToken()
+	require.NoError(t, err)
+	require.Equal(t, "tok-value-from-env", tok)
+
+	// api_token_env set but UNSET in the environment: an error naming the
+	// VARIABLE (never a value) so the caller fails closed.
+	tok, err = OASTConfig{ServerURL: "https://oast.example.com", APITokenEnv: "RAT_OAST_TOKEN_MISSING"}.APIToken()
+	require.Error(t, err)
+	require.Empty(t, tok)
+	require.Contains(t, err.Error(), "RAT_OAST_TOKEN_MISSING")
+}

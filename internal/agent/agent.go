@@ -21,6 +21,7 @@ import (
 	"github.com/cntunglam/rat/internal/kb"
 	"github.com/cntunglam/rat/internal/llm"
 	"github.com/cntunglam/rat/internal/netscan"
+	"github.com/cntunglam/rat/internal/oast"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/policy"
 	"github.com/cntunglam/rat/internal/recon"
@@ -204,6 +205,13 @@ type Agent struct {
 	// auditing (dispatch then runs unchanged); a nil *audit.Log is itself a
 	// valid no-op Sink.
 	audit audit.Sink
+
+	// oast is the registered out-of-band collaborator (config oast.server_url)
+	// the proven SSRF / command-injection / XXE oracles use as their proof
+	// channel, and whose server URL run_nuclei wires via -interactsh-url. nil
+	// means no collaborator is configured: those tools fail closed (skipped,
+	// zero probes) and nuclei keeps -no-interactsh.
+	oast oast.Collaborator
 }
 
 // SetAudit sets the audit sink dispatch emits tool_call/tool_result events to.
@@ -445,6 +453,11 @@ type PhaseOptions struct {
 	// test_rate_limit check replays. Zero (the default) uses
 	// checks.DefaultRateLimitOptions (12 attempts).
 	RateLimitN int
+	// OAST is the registered out-of-band collaborator client (nil = none
+	// configured) for the test_ssrf / test_command_injection / test_xxe oracles
+	// and nuclei's -interactsh-url wiring. The caller builds and registers it
+	// (fail-closed: a registration error yields nil) and owns its lifecycle.
+	OAST oast.Collaborator
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -519,7 +532,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
 		promptable: phaseOpts.Promptable, phase: phaseOpts.Phase, allTools: phaseOpts.AllTools, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
-		techProfiles: techProfiles, kb: phaseOpts.KB}
+		techProfiles: techProfiles, kb: phaseOpts.KB, oast: phaseOpts.OAST}
 }
 
 // Proposed returns a copy of the plan items the model proposed this run (via
