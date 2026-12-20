@@ -61,8 +61,9 @@ func sweepClasses(items []plan.Item) []string {
 }
 
 // E1: candidate mining takes EVERY query parameter of the captured endpoints
-// (which is how the OpenAPI/JS-mined params arrive), and EVERY field of a
-// captured GET form — not just its first — deduped by (endpoint, param).
+// (which is how the OpenAPI-spec-declared query params and the JS-mined literals
+// arrive), and EVERY field of a captured GET form — not just its first — deduped
+// by (endpoint, param).
 // POST-form fields are excluded: they can only be injected mutably.
 func TestSweepCandidates_MinesEveryEndpointParamAndEveryFormField(t *testing.T) {
 	const host = "app.example.com"
@@ -433,6 +434,7 @@ func TestRunInjectionSweep_StopsAtBudgetReservation(t *testing.T) {
 
 	assert.Equal(t, 1, cov.Exercised, "only the first candidate fits the reservation")
 	assert.LessOrEqual(t, eng.RequestsUsed(), 4, "the engine budget is never exceeded")
+	assert.NotZero(t, hits, "the first item's probes actually reached the target")
 
 	line := cov.Line()
 	assert.Contains(t, line, "1 of 2 candidate params exercised")
@@ -504,4 +506,47 @@ func TestRunExecute_InjectionSweepCoverageLineInReport(t *testing.T) {
 	require.Contains(t, line, "injection sweep: 1 of 1 candidate params exercised (budget-capped: 0 skipped)",
 		"the single candidate param is exercised and nothing is skipped")
 	assert.Contains(t, string(md), line, "the report prints the sweep's coverage line")
+}
+
+// E2: an observed anonymous 401 dominates every reachable stacking of the weaker
+// signals — a param name carrying several signal tokens plus auth/write path
+// tokens still cannot outrank it.
+func TestSweepCandidates_AuthGatedOutranksStackedSignals(t *testing.T) {
+	const host = "app.example.com"
+	pol := sweepTestPolicy(host)
+	surface := recon.Surface{
+		// Many signal tokens in one name, on an admin write-ish path.
+		Endpoints: []string{"/admin/users/delete?redirect_url_cmd_target=1", "/plain/api?x=1"},
+		// The crawl recorded this one answering 401 anonymously.
+		AuthRequired: []string{"http://app.example.com/plain/api?x=1"},
+	}
+	cands := sweepCandidates(surface, nil, []string{"http://" + host}, "alice", pol)
+	require.Len(t, cands, 2)
+	assert.Equal(t, "http://app.example.com/plain/api?x=1", cands[0].Target,
+		"the 401-observed endpoint outranks stacked name/path signals")
+	assert.Equal(t, "alice", cands[0].AccountID)
+	assert.Greater(t, cands[0].Score, cands[1].Score)
+}
+
+// E7: an auth failure means no probe reached the target, so the parameter is NOT
+// counted as exercised (otherwise N is inflated and skipped understated).
+func TestRunInjectionSweep_AuthFailureIsNotExercised(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("login required"))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	eng := httpengine.New(nil, sweepTestPolicy(u.Hostname()), 50)
+	store := finding.NewStore()
+	cov := report.SweepCoverage{Candidates: 1}
+
+	runInjectionSweep(context.Background(), []plan.Item{
+		{ID: "s1", Class: "reflected-xss", Target: srv.URL + "/a?q=1", Param: "q", Status: plan.StatusApproved},
+	}, eng, nil, store, &cov)
+
+	assert.Zero(t, cov.Exercised, "an auth failure exercises nothing")
+	line := cov.Line()
+	assert.Contains(t, line, "0 of 1 candidate params exercised")
+	assert.Contains(t, line, "1 skipped")
 }

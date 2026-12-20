@@ -1362,7 +1362,10 @@ const (
 	sweepScoreParamSignal = 4
 	sweepScorePathAuth    = 3
 	sweepScorePathWrite   = 2
-	sweepScoreAuthGated   = 10
+	// sweepScoreAuthGated must outrank every reachable combination of the weaker
+	// signals (a param name can yield several signal tokens), so it is set above
+	// sweepScoreParamSignal * maxSignalTokens + path weights.
+	sweepScoreAuthGated = 100
 )
 
 // sweepCandidate is one (endpoint, parameter) pair the sweep may exercise, with
@@ -1455,8 +1458,8 @@ func sweepRisk(target, param string, authGated bool) (int, []string) {
 // ALREADY-CAPTURED surface — it sends no request and needs no model.
 //
 // Sources: every discovered endpoint carrying query parameters (the surface
-// already folds in the OpenAPI-spec paths and the JS-mined literals, so those
-// params are covered), plus EVERY field of every captured GET form — the form
+// already folds in the OpenAPI-spec paths WITH their declared query parameters,
+// plus the JS-mined literals), plus EVERY field of every captured GET form — the form
 // plan items only ever carry the first field, so a multi-field form's later
 // inputs would otherwise never be attacked. POST forms are deliberately
 // excluded: their fields can only be injected with a mutating request, and the
@@ -1913,8 +1916,9 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	merged = plan.Merge(merged, oastProposals(surface, cfg.Targets, pol, oastClient != nil))
 	// PR-5 SWEEP: the deterministic, risk-ranked injection sweep. Candidates are
 	// mined from the captured surface (query-bearing endpoints, which already
-	// include the OpenAPI/JS-mined params) and EVERY field of the captured GET
-	// forms — no model involved — then proposed read-class only (plus ssrf /
+	// include the OpenAPI-spec paths with their declared query parameters and the
+	// JS-mined params) and EVERY field of the captured GET forms — no model
+	// involved — then proposed read-class only (plus ssrf /
 	// command-injection when the collaborator registered), per-class capped and
 	// bounded by 40% of the requests still left at this point. Being read-class
 	// they are auto-approvable exactly as before, so `approve --all-safe` and the
@@ -2338,12 +2342,14 @@ func runInjectionSweep(ctx context.Context, approved []plan.Item, eng *httpengin
 			break // budget-capped: the rest of the sweep does not run
 		}
 		f, err := runSweepItem(ctx, eng, col, it)
-		// The oracle ran (its probes were attempted), so the parameter counts as
-		// exercised whatever the verdict — the coverage line reports reach, not
-		// findings.
-		exercised[sweepParamKey(it)] = true
 		if errors.Is(err, httpengine.ErrBudget) {
 			break
+		}
+		// A parameter counts as exercised only when the oracle actually ran: an
+		// auth failure or a transport error means no probe reached the target, so
+		// counting it would inflate the coverage line's N and understate skipped.
+		if err == nil {
+			exercised[sweepParamKey(it)] = true
 		}
 		if err != nil {
 			// An auth failure is an expected "not testable anonymously" verdict, not a
