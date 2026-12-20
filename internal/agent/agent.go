@@ -119,6 +119,10 @@ type Agent struct {
 	targets          []string
 	sourceRepoPath   string
 	runner           toolexec.Runner
+	// jwtPublicKey is the engagement's optional jwt_public_key (inline PEM or a
+	// file:// path) that test_jwt's key-confusion forgery signs with. Empty means
+	// no configured key source, so that family runs only on mined JWKS material.
+	jwtPublicKey string
 
 	// Network reconnaissance.
 	resolver     netscan.Resolver
@@ -445,6 +449,12 @@ type PhaseOptions struct {
 	// test_rate_limit check replays. Zero (the default) uses
 	// checks.DefaultRateLimitOptions (12 attempts).
 	RateLimitN int
+	// JWTPublicKey is the engagement's optional public key (config
+	// jwt_public_key: inline PEM or a file:// path) that the execute-phase
+	// test_jwt check forges with for its RS256->HS256 key confusion. Empty (the
+	// default) means no configured key source, so that forgery family runs only on
+	// JWKS material the check can mine in scope.
+	JWTPublicKey string
 }
 
 // addDiscoveredHost records an in-scope discovered subdomain for later scanning,
@@ -517,7 +527,7 @@ func New(p llm.Provider, eng *httpengine.Engine, store *finding.Store, surface r
 		pol: pol, targets: targets, sourceRepoPath: sourceRepoPath, runner: runner,
 		resolver: netOpts.Resolver, ctDoer: netOpts.CTDoer,
 		enableCT: netOpts.EnableCT, fullPortScan: netOpts.FullPortScan, udpScan: netOpts.UDPScan,
-		promptable: phaseOpts.Promptable, phase: phaseOpts.Phase, allTools: phaseOpts.AllTools, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN,
+		promptable: phaseOpts.Promptable, phase: phaseOpts.Phase, allTools: phaseOpts.AllTools, approvedPlan: approvedPlan, browser: phaseOpts.Browser, loginSpec: phaseOpts.LoginSpec, resetFlow: phaseOpts.ResetFlow, registrationFlow: phaseOpts.RegistrationFlow, reauthBrowser: phaseOpts.ReauthBrowser, allowDestructive: phaseOpts.AllowDestructive, rateLimitN: phaseOpts.RateLimitN, jwtPublicKey: phaseOpts.JWTPublicKey,
 		seedTokens: phaseOpts.SeedTokens, seedTranscript: seedTranscript,
 		techProfiles: techProfiles, kb: phaseOpts.KB}
 }
