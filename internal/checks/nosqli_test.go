@@ -30,7 +30,7 @@ func TestNoSQLi_OperatorBypassDiffers(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
 	})
-	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 	require.NoError(t, err)
 	assert.Equal(t, "nosql-injection", f.Class)
 	assert.Equal(t, "high", f.Severity)
@@ -56,7 +56,7 @@ func TestNoSQLi_StableNoDiffNoFinding(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
 	})
-	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class, "a status-only change must not be a finding")
 	assert.Empty(t, f.Evidence)
@@ -79,7 +79,7 @@ func TestNoSQLi_Non2xxErrorBodyNoFinding(t *testing.T) {
 				}
 				_, _ = w.Write([]byte("<ul><li>alice</li></ul>"))
 			})
-			f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+			f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 			require.NoError(t, err)
 			assert.Equal(t, "", f.Class, "a non-2xx error body must not be a finding")
 			assert.Empty(t, f.Evidence)
@@ -99,7 +99,7 @@ func TestNoSQLi_NoisyNoFinding(t *testing.T) {
 		mu.Unlock()
 		_, _ = fmt.Fprintf(w, "<p>generated %s #%d</p>", time.Now().Format(time.RFC3339Nano), c)
 	})
-	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class)
 	assert.Empty(t, f.Evidence)
@@ -108,7 +108,7 @@ func TestNoSQLi_NoisyNoFinding(t *testing.T) {
 // TestNoSQLi_RequiresParam: an empty param is a usage error.
 func TestNoSQLi_RequiresParam(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {})
-	_, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "")
+	_, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "", "")
 	require.Error(t, err)
 }
 
@@ -117,7 +117,7 @@ func TestNoSQLi_RequiresParam(t *testing.T) {
 func TestNoSQLi_PropagatesEngineError(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"127.0.0.1"}}, config.PolicyConfig{})
 	eng := httpengine.New(nil, pol, 100)
-	f, err := CheckNoSQLi(context.Background(), eng, "http://example.com/users?id=1", "id")
+	f, err := CheckNoSQLi(context.Background(), eng, "http://example.com/users?id=1", "id", "")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Equal(t, "", f.Class)
@@ -139,7 +139,7 @@ func TestNoSQLi_BracketedKeysIgnoredNoFinding(t *testing.T) {
 		// parameter is effectively absent and the full list is shown.
 		_, _ = w.Write([]byte("<p>showing all 3 results</p>"))
 	})
-	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class, "a param-removal differential must not be a finding")
 	assert.Empty(t, f.Evidence)
@@ -210,7 +210,7 @@ func TestNoSQLi_QsMongoOperatorSemanticsStillFinds(t *testing.T) {
 		}
 		_, _ = w.Write(render()) // no id at all
 	})
-	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+	f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 	require.NoError(t, err)
 	assert.Equal(t, "nosql-injection", f.Class,
 		"a genuine $ne bypass under qs+Mongo semantics must be reported when the baseline id matches a record")
@@ -245,7 +245,7 @@ func TestNoSQLi_ControlProbeRequestBudget(t *testing.T) {
 			}
 			_, _ = w.Write([]byte("<ul></ul>")) // unknown bracketed key: subdocument match, empty
 		})
-		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 		require.NoError(t, err)
 		require.Equal(t, "nosql-injection", f.Class)
 		mu.Lock()
@@ -266,7 +266,7 @@ func TestNoSQLi_ControlProbeRequestBudget(t *testing.T) {
 			}
 			_, _ = w.Write([]byte("<p>showing all results</p>"))
 		})
-		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id")
+		f, err := CheckNoSQLi(context.Background(), eng, base+"/users?id=1", "id", "")
 		require.NoError(t, err)
 		assert.Equal(t, "", f.Class)
 		mu.Lock()

@@ -31,6 +31,11 @@ type httpRequestArgs struct {
 type paramArgs struct {
 	URL   string `json:"url" jsonschema:"absolute endpoint URL; must be in scope"`
 	Param string `json:"param" jsonschema:"query parameter to test"`
+	// Account is the optional authenticated-injection identity, at parity with
+	// the agent injection tool schemas: it must name a configured account (the
+	// agent dispatch refuses an unknown id naming the configured ids, never a
+	// guess); empty means the anonymous default.
+	Account string `json:"account,omitempty" jsonschema:"configured account id to send the probes as (authenticated injection); omit for anonymous; an unknown id is refused with the configured account ids"`
 }
 
 type urlArgs struct {
@@ -222,12 +227,12 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[noArgs](s, d, "scan_source_secrets", "Scan the configured source repository for committed secrets.")
 	add[compareAccessArgs](s, d, "compare_access", "Check whether another account can read a resource owned by one account (broken access control).")
 	add[urlArgs](s, d, "test_unauthenticated_access", "Check whether a URL is reachable without authentication.")
-	add[paramArgs](s, d, "test_sqli", "Test a query parameter for SQL injection (GET).")
-	add[paramArgs](s, d, "test_reflected_xss", "Test a query parameter for reflected XSS (GET).")
-	add[paramArgs](s, d, "test_ssti", "Test a query parameter for server-side template injection (GET).")
-	add[paramArgs](s, d, "test_open_redirect", "Test a query parameter for open redirect (GET).")
-	add[paramArgs](s, d, "test_crlf", "Test a query parameter for CRLF/header injection (GET).")
-	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET).")
+	add[paramArgs](s, d, "test_sqli", "Test a query parameter for SQL injection (GET). Optionally as a configured account (account); omit for anonymous.")
+	add[paramArgs](s, d, "test_reflected_xss", "Test a query parameter for reflected XSS (GET). Optionally as a configured account (account); omit for anonymous.")
+	add[paramArgs](s, d, "test_ssti", "Test a query parameter for server-side template injection (GET). Optionally as a configured account (account); omit for anonymous.")
+	add[paramArgs](s, d, "test_open_redirect", "Test a query parameter for open redirect (GET). Optionally as a configured account (account); omit for anonymous.")
+	add[paramArgs](s, d, "test_crlf", "Test a query parameter for CRLF/header injection (GET). Optionally as a configured account (account); omit for anonymous.")
+	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET). Optionally as a configured account (account); omit for anonymous.")
 	addRecordFinding(s, d)
 
 	if d.eng != nil && d.eng.Promptable {

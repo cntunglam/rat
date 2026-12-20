@@ -24,7 +24,7 @@ func TestOpenRedirect_LocationToMarker(t *testing.T) {
 		w.Header().Set("Location", r.URL.Query().Get("url"))
 		w.WriteHeader(http.StatusFound)
 	})
-	f, err := CheckOpenRedirect(context.Background(), eng, base+"/go?url=x", "url")
+	f, err := CheckOpenRedirect(context.Background(), eng, base+"/go?url=x", "url", "")
 	require.NoError(t, err)
 	assert.Equal(t, "open-redirect", f.Class)
 	assert.Equal(t, "medium", f.Severity)
@@ -54,7 +54,7 @@ func TestOpenRedirect_ProtocolRelativeLocation(t *testing.T) {
 		w.Header().Set("Location", target)
 		w.WriteHeader(http.StatusMovedPermanently)
 	})
-	f, err := CheckOpenRedirect(context.Background(), eng, base+"/r?next=x", "next")
+	f, err := CheckOpenRedirect(context.Background(), eng, base+"/r?next=x", "next", "")
 	require.NoError(t, err)
 	assert.Equal(t, "open-redirect", f.Class)
 }
@@ -69,7 +69,7 @@ func TestOpenRedirect_SafeLocationNoFinding(t *testing.T) {
 		w.Header().Set("Location", "https://example.org/account")
 		w.WriteHeader(http.StatusFound)
 	})
-	f, err := CheckOpenRedirect(context.Background(), eng, base+"/go?url=x", "url")
+	f, err := CheckOpenRedirect(context.Background(), eng, base+"/go?url=x", "url", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class, "a redirect to an unrelated host is not an open redirect")
 	assert.Empty(t, f.Evidence)
@@ -85,7 +85,7 @@ func TestOpenRedirect_SafeLocationNoFinding(t *testing.T) {
 		w.Header().Set("Location", "/landing?next="+r.URL.Query().Get("url"))
 		w.WriteHeader(http.StatusFound)
 	})
-	f, err = CheckOpenRedirect(context.Background(), eng2, base2+"/go?url=x", "url")
+	f, err = CheckOpenRedirect(context.Background(), eng2, base2+"/go?url=x", "url", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class, "the marker only inside an in-scope Location's query is not a hit")
 
@@ -93,7 +93,7 @@ func TestOpenRedirect_SafeLocationNoFinding(t *testing.T) {
 	eng3, base3 := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("home"))
 	})
-	f, err = CheckOpenRedirect(context.Background(), eng3, base3+"/p?url=x", "url")
+	f, err = CheckOpenRedirect(context.Background(), eng3, base3+"/p?url=x", "url", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class)
 }
@@ -101,7 +101,7 @@ func TestOpenRedirect_SafeLocationNoFinding(t *testing.T) {
 // TestOpenRedirect_RequiresParam: an empty param is a usage error.
 func TestOpenRedirect_RequiresParam(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {})
-	_, err := CheckOpenRedirect(context.Background(), eng, base+"/p?url=x", "")
+	_, err := CheckOpenRedirect(context.Background(), eng, base+"/p?url=x", "", "")
 	require.Error(t, err)
 }
 
@@ -110,7 +110,7 @@ func TestOpenRedirect_RequiresParam(t *testing.T) {
 func TestOpenRedirect_PropagatesEngineError(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"127.0.0.1"}}, config.PolicyConfig{})
 	eng := httpengine.New(nil, pol, 100)
-	f, err := CheckOpenRedirect(context.Background(), eng, "http://example.com/go?url=x", "url")
+	f, err := CheckOpenRedirect(context.Background(), eng, "http://example.com/go?url=x", "url", "")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Equal(t, "", f.Class)

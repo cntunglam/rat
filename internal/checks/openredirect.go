@@ -30,8 +30,15 @@ import (
 // Location (which the engine follows) is never flagged.
 //
 // The returned Finding's zero value (Class=="") means no hit. A non-nil error is
-// an engine/transport failure only; an auth failure on the probe is treated as
-// no signal, not an error.
+// an engine/transport failure, or an auth failure on the probe returned wrapped
+// as httpengine.ErrAuthFailed so the tool dispatch layer can decide to retry as
+// a configured account (dispatch degrades a residual auth failure back to "no
+// signal").
+//
+// accountID selects the acting identity for the probe: empty sends it
+// anonymously (eng.DoAnonymous — byte-identical to the historical anonymous-only
+// behavior); a non-empty id sends it as that configured account (eng.Do). The
+// oracle never picks a fallback identity and never retries across identities.
 //
 // GET-only by design (no body/mutating variant, unlike SSTI/SQLi/NoSQLi): an
 // open redirect is a REDIRECT-PARAMETER bug — the vulnerable input is the
@@ -39,7 +46,7 @@ import (
 // signal is the 3xx Location. A urlencoded form BODY field is not that surface,
 // so a mutating body probe adds nothing here; the GET query-parameter form is the
 // check.
-func CheckOpenRedirect(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
+func CheckOpenRedirect(ctx context.Context, eng *httpengine.Engine, rawURL, param, accountID string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckOpenRedirect requires a non-empty param")
 	}
@@ -58,10 +65,10 @@ func CheckOpenRedirect(ctx context.Context, eng *httpengine.Engine, rawURL, para
 	pu := *u
 	pu.RawQuery = q.Encode()
 
-	ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
+	ev, err := injectDo(ctx, eng, accountID, httpengine.Request{Method: "GET", URL: pu.String()})
 	if err != nil {
 		if errors.Is(err, httpengine.ErrAuthFailed) {
-			return finding.Finding{}, nil // auth failure: no signal
+			return finding.Finding{}, fmt.Errorf("probe %s on %s failed authentication: %w", param, rawURL, err)
 		}
 		return finding.Finding{}, fmt.Errorf("probe %s on %s: %w", param, rawURL, err)
 	}
@@ -92,7 +99,9 @@ func CheckOpenRedirect(ctx context.Context, eng *httpengine.Engine, rawURL, para
 	ev.Note = appendNote(ev.Note, fmt.Sprintf(
 		"the %q parameter was reflected into the Location of a %d redirect, sending the client to the injected off-scope host %s",
 		param, status, markerHost))
-	return openRedirectFinding(rawURL, param, ev), nil
+	f := openRedirectFinding(rawURL, param, ev)
+	noteAccountIdentity(&f, accountID)
+	return f, nil
 }
 
 // openRedirectMarkerHost returns a unique, off-scope marker host of the form
