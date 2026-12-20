@@ -127,6 +127,15 @@ type Collaborator interface {
 	ServerURL() string
 }
 
+// WindowWaiter is an optional Collaborator extension that waits for an
+// interaction using a CALLER-SUPPLIED window instead of the configured one. A
+// caller that runs many probes in a row (the injection sweep) uses a short
+// window per probe so the whole phase is bounded — N probes cost N×window
+// instead of N×configured-wait — while every probe still gets a fair wait.
+type WindowWaiter interface {
+	WaitForHitsWithin(ctx context.Context, markers []string, window time.Duration) (Hit, error)
+}
+
 // Client is a registered interactsh collaboration. The zero value is not
 // usable; build one with Register.
 type Client struct {
@@ -335,6 +344,24 @@ func (c *Client) CallbackHost(marker string) (string, error) {
 // one of the markers wins; a hit is audit-logged. ErrTimeout means the window
 // elapsed with no matching interaction (polls succeeded); any other error is a
 // transport/protocol failure and fails closed.
+// WaitForHitsWithin implements WindowWaiter; the configured wait is unchanged
+// for every other caller. A window at or above the configured wait delegates
+// unchanged; a shorter one bounds the call, and our own expiry is reported as
+// ErrTimeout so callers keep the "no interaction" contract (a caller-ctx
+// cancellation still surfaces as that ctx error).
+func (c *Client) WaitForHitsWithin(ctx context.Context, markers []string, window time.Duration) (Hit, error) {
+	if window <= 0 || window >= c.wait {
+		return c.WaitForHits(ctx, markers)
+	}
+	ctxW, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	hit, err := c.WaitForHits(ctxW, markers)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return Hit{}, ErrTimeout
+	}
+	return hit, err
+}
+
 func (c *Client) WaitForHits(ctx context.Context, markers []string) (Hit, error) {
 	if len(markers) == 0 {
 		return Hit{}, ErrTimeout

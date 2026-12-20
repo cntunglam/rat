@@ -2309,6 +2309,43 @@ func sweepParamKey(it plan.Item) string { return plan.CanonTarget(it.Target) + "
 // from discovery, Exercised is set here. A hand-built plan with no discovery
 // record still gets a truthful line, because Candidates is raised to the number
 // of distinct approved sweep parameters actually present.
+// The sweep's out-of-band phase is bounded in WALL CLOCK, not only in requests:
+// collaborator polls are not target requests, so the request reservation cannot
+// bound it. Each out-of-band item waits at most sweepOOBWindow (a callback
+// normally arrives within a second or two), and at most sweepMaxOOBItems items
+// run, so the phase costs at most ~sweepMaxOOBItems x sweepOOBWindow before the
+// agent loop starts.
+//
+// They are variables so a test can shrink them; nothing reassigns them at runtime.
+var (
+	sweepOOBWindow   = 10 * time.Second
+	sweepMaxOOBItems = 12
+)
+
+// oobClass reports whether a sweep class can only be proven out of band.
+func oobClass(class string) bool {
+	switch plan.CanonClass(class) {
+	case "ssrf", "command-injection":
+		return true
+	}
+	return false
+}
+
+// sweepCollaborator bounds every wait the sweep performs: it forwards to the
+// collaborator's short-window wait when available, so the per-item cost is
+// sweepOOBWindow instead of the engagement's configured wait.
+type sweepCollaborator struct {
+	oast.Collaborator
+	window time.Duration
+}
+
+func (s sweepCollaborator) WaitForHits(ctx context.Context, markers []string) (oast.Hit, error) {
+	if ww, ok := s.Collaborator.(oast.WindowWaiter); ok {
+		return ww.WaitForHitsWithin(ctx, markers, s.window)
+	}
+	return s.Collaborator.WaitForHits(ctx, markers)
+}
+
 func runInjectionSweep(ctx context.Context, approved []plan.Item, eng *httpengine.Engine, col oast.Collaborator, store *finding.Store, cov *report.SweepCoverage) {
 	var items []plan.Item
 	planned := map[string]bool{}
@@ -2326,6 +2363,23 @@ func runInjectionSweep(ctx context.Context, approved []plan.Item, eng *httpengin
 	}
 	if len(items) == 0 {
 		return
+	}
+	// Cap the out-of-band items (they are the ones whose wait cannot be charged
+	// against the request budget) and bound each of their waits.
+	if col != nil {
+		oob, inline := 0, items[:0:0]
+		for _, it := range items {
+			if oobClass(it.Class) {
+				oob++
+				if oob > sweepMaxOOBItems {
+					delete(planned, sweepParamKey(it))
+					continue
+				}
+			}
+			inline = append(inline, it)
+		}
+		items = inline
+		col = sweepCollaborator{Collaborator: col, window: sweepOOBWindow}
 	}
 	if cov.Candidates < len(planned) {
 		cov.Candidates = len(planned)

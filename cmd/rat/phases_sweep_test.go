@@ -9,13 +9,17 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cntunglam/rat/internal/oast"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cntunglam/rat/internal/browserrecon"
 	"github.com/cntunglam/rat/internal/config"
@@ -549,4 +553,95 @@ func TestRunInjectionSweep_AuthFailureIsNotExercised(t *testing.T) {
 	line := cov.Line()
 	assert.Contains(t, line, "0 of 1 candidate params exercised")
 	assert.Contains(t, line, "1 skipped")
+}
+
+// A blocking collaborator records how long each wait is allowed to run: the
+// sweep must bound every out-of-band wait to its own short window instead of the
+// engagement's configured wait, so N probes cannot block the floor for N minutes.
+type blockingCollaborator struct {
+	mu      sync.Mutex
+	windows []time.Duration
+	waits   int
+}
+
+func (b *blockingCollaborator) NewMarker() (string, error) { return "m1", nil }
+func (b *blockingCollaborator) PayloadURL(m string) (string, error) {
+	return "http://" + m + ".oast.test/", nil
+}
+func (b *blockingCollaborator) CallbackHost(m string) (string, error) { return m + ".oast.test", nil }
+func (b *blockingCollaborator) ServerURL() string                     { return "https://oast.test" }
+
+func (b *blockingCollaborator) WaitForHits(ctx context.Context, _ []string) (oast.Hit, error) {
+	select {
+	case <-time.After(20 * time.Second): // would block far past the sweep window
+		return oast.Hit{}, oast.ErrTimeout
+	case <-ctx.Done():
+		return oast.Hit{}, oast.ErrTimeout
+	}
+}
+
+func (b *blockingCollaborator) WaitForHitsWithin(ctx context.Context, markers []string, window time.Duration) (oast.Hit, error) {
+	b.mu.Lock()
+	b.windows = append(b.windows, window)
+	b.waits++
+	b.mu.Unlock()
+	// Honour the window exactly as the real client does: bound the wait and
+	// report our own expiry as ErrTimeout ("no interaction").
+	ctxW, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	select {
+	case <-time.After(20 * time.Second):
+		return oast.Hit{}, oast.ErrTimeout
+	case <-ctxW.Done():
+		return oast.Hit{}, oast.ErrTimeout
+	}
+}
+
+// E3/E7 (OOB half): the out-of-band items are capped and every wait uses the
+// sweep's short window, so the phase's wall clock is bounded.
+func TestRunInjectionSweep_BoundsTheOutOfBandPhase(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("<html>ok</html>"))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+
+	// Shrink the bounds so the test is fast; the assertions below compare against
+	// these same values.
+	origWindow, origMax := sweepOOBWindow, sweepMaxOOBItems
+	sweepOOBWindow, sweepMaxOOBItems = 50*time.Millisecond, 3
+	t.Cleanup(func() { sweepOOBWindow, sweepMaxOOBItems = origWindow, origMax })
+
+	col := &blockingCollaborator{}
+	var items []plan.Item
+	for i := 0; i < 30; i++ {
+		items = append(items, plan.Item{
+			ID:       strconv.Itoa(i),
+			Class:    "ssrf",
+			Target:   fmt.Sprintf("%s/x%d?url=1", srv.URL, i),
+			Param:    "url",
+			Status:   plan.StatusApproved,
+			Mutating: false,
+		})
+	}
+	eng := httpengine.New(nil, sweepTestPolicy(u.Hostname()), 500)
+	store := finding.NewStore()
+	cov := report.SweepCoverage{}
+	start := time.Now()
+	runInjectionSweep(context.Background(), items, eng, col, store, &cov)
+	elapsed := time.Since(start)
+
+	col.mu.Lock()
+	waits, windows := col.waits, append([]time.Duration(nil), col.windows...)
+	col.mu.Unlock()
+
+	assert.LessOrEqual(t, waits, sweepMaxOOBItems, "the out-of-band items are capped")
+	for _, w := range windows {
+		assert.Equal(t, sweepOOBWindow, w, "every out-of-band wait uses the sweep window, not the configured one")
+	}
+	assert.Less(t, elapsed, time.Duration(sweepMaxOOBItems)*sweepOOBWindow+5*time.Second,
+		"the out-of-band phase must be bounded by items x window")
+	assert.Positive(t, hits, "the probes are still actually sent")
 }
