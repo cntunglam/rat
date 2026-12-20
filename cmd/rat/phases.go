@@ -1707,6 +1707,24 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 		}
 		return fmt.Errorf("recon: %w", err)
 	}
+	// Authenticated crawl: an app behind a login serves a different surface to a
+	// signed-in caller, so crawl again as the primary account and merge what only
+	// that identity can see. Those endpoints are auth-gated BY CONSTRUCTION, so
+	// they are recorded in Surface.AuthRequired (which makes the injection sweep
+	// plan them as the authenticated variant) and added to the surface. Additive
+	// and budget-capped exactly like the anonymous crawl; a failure degrades to the
+	// anonymous surface instead of failing the phase.
+	if len(cfg.Accounts) > 0 && cfg.Accounts[0].ID != "" {
+		authSurface, aerr := recon.DiscoverAs(ctx, eng, cfg.Targets, cfg.APISpecPath, cfg.Accounts[0].ID)
+		if aerr != nil {
+			fmt.Fprintf(stderr, "NOTE: authenticated crawl as %q stopped: %s; continuing with the anonymous surface.\n", cfg.Accounts[0].ID, llm.Redact(aerr.Error()))
+			auditWarn(ctx, "authenticated crawl failed; anonymous surface kept")
+		} else {
+			authOnly := recon.AuthOnlyEndpoints(surface, authSurface)
+			surface = browserrecon.MergeSurface(surface, authSurface)
+			surface.AuthRequired = append(surface.AuthRequired, authOnly...)
+		}
+	}
 	// Opt-in browser-recon pass. Default OFF. It runs only when the
 	// operator enabled it AND a Chrome binary is available (an explicit
 	// chrome_path or a discovered binary). It is strictly ADDITIVE: browser-

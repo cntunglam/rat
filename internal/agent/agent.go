@@ -932,7 +932,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			if !realUsage {
 				tokens += estimateTokens(out)
 			}
-			msgs = append(msgs, llm.Message{Role: "tool", Text: out, ToolCallID: tc.ID})
+			// Cap what enters the transcript: every tool result is re-sent on all
+			// later turns, so one oversized body is paid for repeatedly.
+			msgs = append(msgs, llm.Message{Role: "tool", Text: capToolOutput(out), ToolCallID: tc.ID})
 			if dupStreak >= stallStopThreshold || unproductiveStreak >= stallStopThreshold {
 				a.outcome = OutcomeStalled
 				return nil
