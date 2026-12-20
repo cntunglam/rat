@@ -53,6 +53,12 @@ import (
 // the wait window elapsed with polls succeeding but no hit for any of the
 // requested markers. It is NOT a transport failure — the oracles read it as
 // "no signal" (zero finding), while any other error fails closed.
+// ErrEncryptedEnvelope is returned when the collaborator answered with its
+// RSA/AES interaction envelope instead of plaintext interactions. The OOB
+// oracles treat it as "no provable interaction" (fail closed); the operator sees
+// a clear reason rather than a silent clean result.
+var ErrEncryptedEnvelope = errors.New("oast: collaborator returned an encrypted interaction envelope this build cannot decode; use a server configured to return plaintext interactions")
+
 var ErrTimeout = errors.New("oast: no collaborator interaction within the wait window")
 
 // Defaults applied when Config leaves them zero. They mirror the config-layer
@@ -147,15 +153,29 @@ type registration struct {
 	CorrelationID string `json:"correlation-id"`
 }
 
+// registrationResponse accepts every /register reply shape seen in the wild:
+// the reference servers answer {"message":"registration successful"} only (the
+// client already generated the correlation id and secret key), while simple and
+// self-hosted servers echo both back (optionally with the secret RSA-encrypted).
 type registrationResponse struct {
 	Status        bool   `json:"status"`
+	Message       string `json:"message"`
 	CorrelationID string `json:"correlation-id"`
 	SecretKey     string `json:"secret-key"`
+	// Aliases: some deployments answer with id/secret.
+	ID     string `json:"id"`
+	Secret string `json:"secret"`
 }
 
 // pollResponse mirrors the interactsh /poll wire message. Only the fields the
 // oracles need are decoded; unknown fields are ignored.
 type pollResponse struct {
+	// Data/AESKey carry the reference servers' encrypted interaction envelope
+	// (AES ciphertext + RSA-wrapped key). This build does not decrypt it; seeing
+	// Data without plaintext interactions yields ErrEncryptedEnvelope.
+	Data   string `json:"data"`
+	AESKey string `json:"aes_key"`
+
 	DNS []struct {
 		Type      string `json:"type"`
 		Subdomain string `json:"subdomain"`
@@ -212,7 +232,7 @@ func Register(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(registration{PublicKey: pubPEM, SecretKey: secret, CorrelationID: cid})
+	body, err := json.Marshal(registration{PublicKey: base64.StdEncoding.EncodeToString([]byte(pubPEM)), SecretKey: secret, CorrelationID: cid})
 	if err != nil {
 		return nil, fmt.Errorf("oast: encode registration: %w", err)
 	}
@@ -239,9 +259,28 @@ func Register(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("oast: register at %s: server returned status %d", c.serverURL, resp.StatusCode)
 	}
 	var rr registrationResponse
-	if err := json.Unmarshal(raw, &rr); err != nil || rr.CorrelationID == "" || rr.SecretKey == "" {
+	if err := json.Unmarshal(raw, &rr); err != nil {
 		c.log(ctx, "register", "error")
 		return nil, fmt.Errorf("oast: register at %s: malformed registration response", c.serverURL)
+	}
+	if rr.CorrelationID == "" {
+		rr.CorrelationID = rr.ID
+	}
+	if rr.SecretKey == "" {
+		rr.SecretKey = rr.Secret
+	}
+	// A reply that echoes neither value must be an explicit success message:
+	// the reference interactsh servers answer {"message":"registration
+	// successful"} and expect the client to keep the id/secret it generated.
+	echoed := rr.CorrelationID != "" && rr.SecretKey != ""
+	successMessage := strings.Contains(strings.ToLower(rr.Message), "success") || rr.Status
+	if !echoed && !successMessage {
+		c.log(ctx, "register", "error")
+		return nil, fmt.Errorf("oast: register at %s: malformed registration response", c.serverURL)
+	}
+	if !echoed {
+		c.log(ctx, "register", "ok")
+		return c, nil
 	}
 	// The real interactsh servers return the secret key RSA-encrypted (base64)
 	// with the public key submitted above; simple/self-hosted servers echo it in
@@ -338,8 +377,10 @@ func (c *Client) WaitForHits(ctx context.Context, markers []string) (Hit, error)
 // The secret key rides as a query parameter, so transport errors are sanitized
 // before they can reach an error string.
 func (c *Client) poll(ctx context.Context) ([]Hit, error) {
-	pollURL := c.serverURL + "/poll?correlation-id=" + url.QueryEscape(c.correlationID) +
-		"&secret-key=" + url.QueryEscape(c.secretKey)
+	// Reference interactsh polls with ?id=<correlation-id>&secret=<secret-key>
+	// (verified live: correlation-id/secret-key answers 400 "no id specified").
+	pollURL := c.serverURL + "/poll?id=" + url.QueryEscape(c.correlationID) +
+		"&secret=" + url.QueryEscape(c.secretKey)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
 	if err != nil {
 		c.log(ctx, "poll", "error")
@@ -366,6 +407,15 @@ func (c *Client) poll(ctx context.Context) ([]Hit, error) {
 	if err := json.Unmarshal(raw, &pr); err != nil {
 		c.log(ctx, "poll", "error")
 		return nil, fmt.Errorf("oast: poll %s: malformed response", c.serverURL)
+	}
+	if pr.Data != "" && len(pr.DNS) == 0 && len(pr.HTTP) == 0 && len(pr.SMTP) == 0 {
+		// The reference servers wrap interactions in an RSA-protected envelope
+		// ({"data":...,"aes_key":...}) instead of the plaintext dns/http/smtp
+		// arrays. Reporting zero hits here would read as "no interaction", so
+		// surface the limitation explicitly: an OOB proof cannot be established
+		// from this server, and the caller fails closed (concern, not finding).
+		c.log(ctx, "poll", "error")
+		return nil, ErrEncryptedEnvelope
 	}
 	var hits []Hit
 	for _, d := range pr.DNS {
@@ -495,7 +545,9 @@ func randomToken(n int) (string, error) {
 }
 
 // rsaKeyPair generates the 2048-bit registration key pair and returns the
-// public key as a PEM PKIX block (the wire form interactsh expects).
+// public key as a PEM PKIX block. The wire form is base64(PEM): interactsh
+// base64-decodes the "public-key" field and then PEM-parses the result, so a
+// raw PEM block is rejected ("illegal base64 data at input byte 0").
 func rsaKeyPair() (pubPEM string, priv *rsa.PrivateKey, err error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

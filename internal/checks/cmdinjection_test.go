@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -49,7 +50,7 @@ func TestCheckCommandInjection_OOBHitSeparatorVariant(t *testing.T) {
 	assert.Contains(t, f.Evidence[0].Note, "curl")
 	assert.Regexp(t, `marker m\d{7}`, f.Evidence[0].Note)
 	// Family sizes are deterministic: 4 in-band echo probes + 12 OOB probes.
-	assert.Equal(t, 16, probes)
+	assert.Equal(t, 17, probes, "one metacharacter-free control probe + the 16 OOB probes")
 	require.Len(t, col.waitCalls, 1)
 	assert.Len(t, col.waitCalls[0], 12, "one wait window covers all 12 OOB markers")
 }
@@ -97,7 +98,7 @@ func TestCheckCommandInjection_InBandExactNonceEcho(t *testing.T) {
 	require.Equal(t, ClassCommandInjection, f.Class)
 	assert.Equal(t, "critical", f.Severity)
 	assert.Contains(t, f.Evidence[0].Note, "exact nonce")
-	assert.Equal(t, 3, probes, "the $(echo) syntax is the third variant: it returns as soon as it proves")
+	assert.Equal(t, 4, probes, "one no-metacharacter control probe, then the $(echo) syntax (third variant) proves and returns")
 	assert.Equal(t, 0, col.waits(), "an in-band proof never waits on the collaborator")
 }
 
@@ -250,4 +251,65 @@ func TestCheckCommandInjection_AccountProbeCarriesCredentials(t *testing.T) {
 	require.Equal(t, ClassCommandInjection, f.Class)
 	assert.Equal(t, "Bearer b", auth)
 	assert.Contains(t, f.Evidence[0].Note, `probe sent as account "bob"`)
+}
+
+// P1 regression (OAST gate): a server that percent-encodes the reflected input
+// makes the nonce visible while the payload literal is not — the old in-band
+// proof fired a critical finding on a non-vulnerable endpoint. The control
+// probe (no metacharacters) reveals this and family 1 stays inconclusive.
+func TestCheckCommandInjection_InBandPercentEncodedReflectionNoFinding(t *testing.T) {
+	col := newFakeCollaborator()
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		// Reflected, but URL-encoded: "abc123" survives, "; echo abc123" does not.
+		fmt.Fprintf(w, "<p>%s</p>", url.QueryEscape(r.URL.Query().Get("q")))
+	})
+	f, err := CheckCommandInjection(context.Background(), eng, col, base+"/search?q=ls", "q", "")
+	require.NoError(t, err)
+	assert.Equal(t, "", f.Class, "percent-encoded reflection must never be read as command execution")
+	assert.Empty(t, f.Evidence)
+}
+
+// P1 regression: the same trap with metacharacters stripped instead of encoded
+// (the nonce is alphanumeric, so it survives; the separators do not).
+func TestCheckCommandInjection_InBandStrippedMetacharsNoFinding(t *testing.T) {
+	col := newFakeCollaborator()
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query().Get("q")
+		kept := strings.Map(func(rr rune) rune {
+			if (rr >= 'a' && rr <= 'z') || (rr >= 'A' && rr <= 'Z') || (rr >= '0' && rr <= '9') || rr == ' ' {
+				return rr
+			}
+			return -1
+		}, v)
+		fmt.Fprintf(w, "<p>%s</p>", kept)
+	})
+	f, err := CheckCommandInjection(context.Background(), eng, col, base+"/search?q=ls", "q", "")
+	require.NoError(t, err)
+	assert.Equal(t, "", f.Class, "metacharacter stripping must never be read as command execution")
+	assert.Empty(t, f.Evidence)
+}
+
+// The control probe costs exactly one request on the in-band path, and a
+// genuine executing endpoint still proves afterward.
+func TestCheckCommandInjection_InBandControlProbePrecedesProof(t *testing.T) {
+	col := newFakeCollaborator()
+	echoRe := regexp.MustCompile(`\$\(echo ([0-9a-f]{16})\)`)
+	var controlSeen bool
+	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query().Get("q")
+		if v == "ls" {
+			return
+		}
+		if !strings.ContainsAny(v, ";|`$") {
+			controlSeen = true // the metacharacter-free control arrives first
+			return
+		}
+		if m := echoRe.FindStringSubmatch(v); m != nil {
+			fmt.Fprintf(w, "out: %s\n", m[1])
+		}
+	})
+	f, err := CheckCommandInjection(context.Background(), eng, col, base+"/ping?q=ls", "q", "")
+	require.NoError(t, err)
+	assert.True(t, controlSeen, "the control probe must be sent before the metacharacter variants")
+	require.Equal(t, ClassCommandInjection, f.Class, "a genuinely executing endpoint still proves")
 }

@@ -239,3 +239,34 @@ func TestSSRFParamNames(t *testing.T) {
 // The compile-time contract: the production client satisfies the same seam the
 // oracles consume.
 var _ oast.Collaborator = (*fakeCollaborator)(nil)
+
+// P2 regression (OAST gate): permissive address spellings must be refused as
+// payload hosts — decimal, octal, hex, short forms and "::" all resolve to
+// internal addresses on real stacks, and an OOB payload must never carry an
+// address literal at all (the collaborator is addressed by DNS name).
+func TestRefusedPayloadHost_PermissiveEncodings(t *testing.T) {
+	for _, host := range []string{
+		"2130706433",      // decimal 127.0.0.1
+		"0177.0.0.1",      // octal
+		"0x7f000001",      // hex
+		"0x7f.0.0.1",      // mixed hex labels
+		"127.1",           // short form
+		"10.1",            // short form
+		"169.254.169.254", // metadata
+		"::",              // unspecified
+		"::1",             // loopback
+		"[::]",            // bracketed unspecified
+		"0",               // "this" network
+		"0.0.0.0",
+	} {
+		assert.NotEmpty(t, refusedPayloadHost(host), "host %q must be refused as a payload host", host)
+	}
+	// DNS names (the real collaborator shape) stay allowed.
+	for _, host := range []string{
+		"abc123.oast.pro",
+		"c1a2b3.oast.fun",
+		"xyz78.interact.sh",
+	} {
+		assert.Empty(t, refusedPayloadHost(host), "DNS collaborator host %q must be allowed", host)
+	}
+}

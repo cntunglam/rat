@@ -140,32 +140,50 @@ func checkCommandInjectionAt(ctx context.Context, eng *httpengine.Engine, col oa
 	}
 
 	if isGETLocation(method) {
-		// Family 1 — in-band exact-nonce echo (read class, no collaborator wait).
-		for _, syn := range cmdiSyntaxes {
-			nonce, nerr := cmdiNonce()
-			if nerr != nil {
-				return finding.Finding{}, nerr
-			}
-			payload := syn.apply(base, "echo "+nonce)
-			ev, _, ok, err := sendChecked(payload)
-			if err != nil {
-				return finding.Finding{}, err
-			}
-			if !ok {
-				continue
-			}
-			body := ev.Response.Body
-			// Proof: the exact nonce appears WITHOUT the injected payload literal
-			// — a server echoing the input reflects the literal (which embeds the
-			// nonce) and is never flagged.
-			if strings.Contains(body, nonce) && !strings.Contains(body, payload) {
-				ev.Note = appendNote(ev.Note, fmt.Sprintf(
-					"the injected %s variant executed `echo %s` server-side: the response carries the exact nonce without the payload literal",
-					syn.name, nonce))
-				f := cmdiFinding(rawURL, param, method, "critical", ev,
-					fmt.Sprintf("the %s variant produced the exact-nonce echo of %s", syn.name, nonce))
-				noteAccountIdentity(&f, accountID)
-				return f, nil
+		// Control probe FIRST: send `echo <nonce>` with NO shell metacharacters.
+		// If that nonce comes back at all, the endpoint demonstrably surfaces text
+		// we supply in a non-executed way (reflection, percent-encoded reflection,
+		// metacharacter stripping, echo-side sanitizing), so an in-band nonce hit
+		// cannot be attributed to server-side command execution. Family 1 is then
+		// inconclusive and is skipped entirely.
+		ctlNonce, cerr := cmdiNonce()
+		if cerr != nil {
+			return finding.Finding{}, cerr
+		}
+		ctlPayload := "echo " + ctlNonce
+		ctlEv, _, ctlOK, err := sendChecked(ctlPayload)
+		if err != nil {
+			return finding.Finding{}, err
+		}
+		inBandAttributable := ctlOK && !strings.Contains(ctlEv.Response.Body, ctlNonce)
+		if isGETLocation(method) && inBandAttributable {
+			// Family 1 — in-band exact-nonce echo (read class, no collaborator wait).
+			for _, syn := range cmdiSyntaxes {
+				nonce, nerr := cmdiNonce()
+				if nerr != nil {
+					return finding.Finding{}, nerr
+				}
+				payload := syn.apply(base, "echo "+nonce)
+				ev, _, ok, err := sendChecked(payload)
+				if err != nil {
+					return finding.Finding{}, err
+				}
+				if !ok {
+					continue
+				}
+				body := ev.Response.Body
+				// Proof: the exact nonce appears WITHOUT the injected payload literal
+				// — a server echoing the input reflects the literal (which embeds the
+				// nonce) and is never flagged.
+				if strings.Contains(body, nonce) && !strings.Contains(body, payload) {
+					ev.Note = appendNote(ev.Note, fmt.Sprintf(
+						"the injected %s variant executed `echo %s` server-side: the response carries the exact nonce without the payload literal",
+						syn.name, nonce))
+					f := cmdiFinding(rawURL, param, method, "critical", ev,
+						fmt.Sprintf("the %s variant produced the exact-nonce echo of %s", syn.name, nonce))
+					noteAccountIdentity(&f, accountID)
+					return f, nil
+				}
 			}
 		}
 	}

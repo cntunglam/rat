@@ -93,6 +93,9 @@ func refusedPayloadHost(host string) string {
 	} else if strings.Count(h, ":") == 1 {
 		h = h[:strings.Index(h, ":")]
 	}
+	if reason := refusedPayloadHostOpaque(h); reason != "" {
+		return reason
+	}
 	for _, suffix := range hostSuffixes(h) {
 		if refusedPayloadHostnames[suffix] {
 			return "metadata/loopback hostname " + suffix
@@ -231,4 +234,72 @@ func ssrfFinding(rawURL, param string, ev finding.Evidence, hit oast.Hit) findin
 		Evidence:    []finding.Evidence{ev},
 		Unverified:  false, // backed by the deterministic collaborator interaction
 	}
+}
+
+// refusedPayloadHostOpaque reports whether host is an ADDRESS LITERAL written
+// in a permissive spelling (decimal 2130706433, octal 0177.0.0.1, hex
+// 0x7f000001, short forms 127.1 / 10.1, or the unspecified ::). Real resolvers
+// accept those spellings, so each can denote an internal address that the
+// canonical range walk would never see. A host is allowed when it is a DNS name
+// with at least one non-numeric label, or a canonical address literal (whose
+// ranges the caller's chain then judges); anything else is refused.
+func refusedPayloadHostOpaque(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return "empty host"
+	}
+	if strings.HasPrefix(h, "[") {
+		if i := strings.Index(h, "]"); i > 0 {
+			h = h[1:i]
+		}
+	} else if i := strings.LastIndex(h, ":"); i > 0 && strings.Count(h, ":") == 1 {
+		h = h[:i]
+	}
+	if h == "::" {
+		return "unspecified IPv6 address"
+	}
+	hasNonNumeric := false
+	for _, l := range strings.Split(strings.Trim(h, "."), ".") {
+		if l == "" {
+			continue
+		}
+		if !isPermissiveNumericLabel(l) {
+			hasNonNumeric = true
+			break
+		}
+	}
+	if hasNonNumeric {
+		return "" // a DNS name: the hostname and range walk judge it
+	}
+	// Every label is numeric-ish. A canonical literal is fine here — the caller
+	// still walks the refused ranges — but a permissive spelling is not, because
+	// it denotes an address the range walk cannot see.
+	if _, err := netip.ParseAddr(h); err == nil {
+		return ""
+	}
+	return "address literal refused (collaborator payloads must use a canonical public IP or a DNS name)"
+}
+
+// isPermissiveNumericLabel reports whether one host label is a purely numeric
+// spelling: decimal, 0x-prefixed hex, or 0-prefixed octal.
+func isPermissiveNumericLabel(l string) bool {
+	body := l
+	if strings.HasPrefix(body, "0x") {
+		body = body[2:]
+		if body == "" {
+			return false
+		}
+		for _, r := range body {
+			if !strings.ContainsRune("0123456789abcdef", r) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, r := range body {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return body != ""
 }

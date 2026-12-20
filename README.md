@@ -245,6 +245,17 @@ oast:
   the payload builder. Probes that actively address internal ranges (the
   timing-differential family) are never sent; that signal stays concern-only.
 
+> **Interaction envelope (known limitation).** Reference interactsh servers
+> answer `/poll` with an RSA/AES envelope (`data` + `aes_key`) rather than the
+> plaintext `dns`/`http`/`smtp` arrays. Registration and polling are verified
+> live against the reference protocol (`/register` takes `base64(PEM)`,
+> `/poll` takes `?id=&secret=`); this build decodes the **plaintext** form only,
+> so against an envelope-returning server an out-of-band proof cannot be
+> established: the client surfaces `ErrEncryptedEnvelope` and the check fails
+> closed (a concern, never a finding). Use a server configured to return
+> plaintext interactions, or wait for the envelope decoder (tracked in
+> `docs/BACKLOG.md`).
+
 > **Collaborator trust caveat.** The collaborator sees every interaction your
 > target performs (and the unique markers of your probes), and your probes
 > embed its hostname. Use a server you trust — a self-hosted interactsh or

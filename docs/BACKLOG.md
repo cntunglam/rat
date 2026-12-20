@@ -55,6 +55,30 @@ Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login
 - **Deepen the basic SQLi/XSS further:** more sink/context coverage for reflected/DOM XSS.
 - **Deterministic risk-ranked injection sweep** (surface-driven floor across ALL read classes — incl. ssrf/command-injection when the collaborator is configured, budget-reserved, per-class capped): lands in PR-5 of this wave. *(Raised 2026-11-28; core shipped 2026-11-29/12-01; OAST oracles + payload families shipped in the Offensive-Capability wave.)*
 
+### OAST collaborator — interaction envelope decode (follow-up)
+Registration and polling are live-verified against reference interactsh servers
+(`/register` takes `base64(PEM)`; `/poll` takes `?id=<correlation-id>&secret=<secret-key>`).
+Those servers return interactions in an RSA/AES envelope (`{"data":...,"aes_key":...}`)
+instead of the plaintext `dns`/`http`/`smtp` arrays this build decodes, so against
+them an out-of-band proof cannot be established — `ErrEncryptedEnvelope` is surfaced
+and the check fails closed. Next step: decrypt `aes_key` with the registration RSA
+private key, then decrypt/decompress `data` (AES + gzip) into the same `pollResponse`
+shape. Until then, use a server that returns plaintext interactions.
+
+### Engine — first-hop Location capture for redirect payload variants
+`\/\/marker` and literal-tab open-redirect payloads cannot be proven through
+`httpengine`: Go resolves `\/\/marker` to a same-host path (in scope, so the engine
+follows it and the 3xx `Location` is lost), and a literal-tab `Location` fails Go's
+header parse. Inferring the hit from the final URL is ambiguous with the hardened
+`Location: "/" + next` pattern, so it is deliberately not reported. Next step: capture
+the FIRST-HOP `Location` in the engine even when the redirect is in-scope and followed,
+which makes both variants provable under the existing host==marker oracle.
+
+### OAST probe cost — budget reservation
+GET command-injection sends up to 16 target probes plus one full `wait` window per
+item, and up to 20 promoted items per class, with no budget reservation (the sweep in
+the same wave reserves budget; the per-item OOB cost is still unbounded across items).
+
 ### Product / operational (not vuln classes)
 - **Finding dedup / correlation across sources:** nuclei + native checks + browser could report the same issue three ways; no cross-source merge/correlation today.
 - **Consistent severity / CVSS** scoring across the sources.

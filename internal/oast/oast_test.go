@@ -82,9 +82,11 @@ func (f *fakeInteractsh) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.registered = append(f.registered, reg)
-		if block, _ := pem.Decode([]byte(reg.PublicKey)); block != nil {
-			if pub, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
-				f.registeredKeys[reg.CorrelationID] = pub.(*rsa.PublicKey)
+		if raw, derr := base64.StdEncoding.DecodeString(reg.PublicKey); derr == nil {
+			if block, _ := pem.Decode(raw); block != nil {
+				if pub, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+					f.registeredKeys[reg.CorrelationID] = pub.(*rsa.PublicKey)
+				}
 			}
 		}
 		status := f.registerStatus
@@ -199,7 +201,9 @@ func TestRegister_ParsesCorrelationAndSecret(t *testing.T) {
 	require.Len(t, regs, 1)
 	assert.NotEmpty(t, regs[0].CorrelationID)
 	assert.NotEmpty(t, regs[0].SecretKey)
-	assert.Contains(t, regs[0].PublicKey, "BEGIN PUBLIC KEY")
+	decoded, derr := base64.StdEncoding.DecodeString(regs[0].PublicKey)
+	require.NoError(t, derr, "the public key field must be base64 (interactsh decodes then PEM-parses)")
+	assert.Contains(t, string(decoded), "BEGIN PUBLIC KEY")
 	assert.Equal(t, regs[0].CorrelationID, c.CorrelationID())
 	// The plaintext-echo server: the client keeps the submitted secret.
 	assert.Equal(t, regs[0].SecretKey, c.secretKey)
@@ -249,7 +253,8 @@ func TestRegister_FailClosedOn5xx(t *testing.T) {
 
 func TestRegister_FailClosedOnMalformedResponse(t *testing.T) {
 	f, srv := newFakeInteractsh(t)
-	f.registerBody = `{"status":true}` // missing correlation-id/secret-key
+	// Neither an echo nor an explicit success: a broken/unknown reply shape.
+	f.registerBody = `{"foo":"bar"}`
 	c, err := Register(context.Background(), testConfig(srv.URL))
 	assert.Nil(t, c)
 	require.Error(t, err)
@@ -452,4 +457,52 @@ func TestPayloadURLAndCallbackHost(t *testing.T) {
 	assert.Error(t, err)
 	_, err = c.CallbackHost("")
 	assert.Error(t, err)
+}
+
+// The reference interactsh servers answer {"message":"registration successful"}
+// only — no correlation-id/secret-key echo. The client keeps the values it
+// generated and treats the reply as success (verified live against oast.pro).
+func TestRegister_AcceptsReferenceMessageOnlyReply(t *testing.T) {
+	f, srv := newFakeInteractsh(t)
+	f.registerBody = `{"message":"registration successful"}`
+	c, err := Register(context.Background(), testConfig(srv.URL))
+	require.NoError(t, err)
+	require.NotNil(t, c)
+	// The id/secret the client generated are used for polling.
+	assert.NotEmpty(t, c.CorrelationID())
+	assert.NotEmpty(t, c.secretKey)
+}
+
+// A bare success status (no message, no echo) is also accepted.
+func TestRegister_AcceptsStatusOnlyReply(t *testing.T) {
+	f, srv := newFakeInteractsh(t)
+	f.registerBody = `{"status":true}`
+	c, err := Register(context.Background(), testConfig(srv.URL))
+	require.NoError(t, err)
+	assert.NotNil(t, c)
+}
+
+// The poll query parameters are id/secret (reference interactsh), verified live
+// against oast.pro: correlation-id/secret-key answers 400 "no id specified".
+func TestPoll_UsesIdAndSecretQueryParameters(t *testing.T) {
+	f, srv := newFakeInteractsh(t)
+	c, err := Register(context.Background(), testConfig(srv.URL))
+	require.NoError(t, err)
+	_, err = c.WaitForHits(context.Background(), []string{"abc123"})
+	require.ErrorIs(t, err, ErrTimeout)
+	require.NotEmpty(t, f.pollQueries)
+	q := f.pollQueries[0]
+	assert.NotEmpty(t, q["id"], "poll must send id=<correlation-id>")
+	assert.NotEmpty(t, q["secret"], "poll must send secret=<secret-key>")
+}
+
+// A reply carrying the reference servers' encrypted envelope (data + aes_key)
+// must surface ErrEncryptedEnvelope instead of reading as "no interaction".
+func TestPoll_EncryptedEnvelopeIsReportedNotSilent(t *testing.T) {
+	f, srv := newFakeInteractsh(t)
+	f.pollBody = `{"data":"Zm9v","extra":null,"aes_key":"YmFy"}`
+	c, err := Register(context.Background(), testConfig(srv.URL))
+	require.NoError(t, err)
+	_, err = c.WaitForHits(context.Background(), []string{"abc123"})
+	require.ErrorIs(t, err, ErrEncryptedEnvelope)
 }
