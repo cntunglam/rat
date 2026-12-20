@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/cntunglam/rat/internal/llm"
@@ -177,7 +178,7 @@ func (m ModelVerifier) ReviewPlan(ctx context.Context, w *workspace.Workspace) (
 		return Decision{}, err
 	}
 	var v planVerdict
-	if err := parseJSONObject(resp.Text, &v); err != nil {
+	if err := parseGateReply(ctx, m.P, resp, planGateSystem, b.String(), &v); err != nil {
 		// Fail closed: an unparseable gate reply approves nothing.
 		return Decision{}, fmt.Errorf("model verifier: cannot parse plan verdict: %w", err)
 	}
@@ -278,7 +279,7 @@ func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace
 		return Decision{}, err
 	}
 	var d Decision
-	if err := parseJSONObject(resp.Text, &d); err != nil {
+	if err := parseGateReply(ctx, m.P, resp, resultsGateSystem, b.String(), &d); err != nil {
 		// Fail closed: an unparseable gate reply must not advance into verified.
 		return Decision{}, fmt.Errorf("%w: %v", ErrUnparseableResults, err)
 	}
@@ -323,9 +324,66 @@ func redactURL(raw string) string {
 	return llm.Redact(s)
 }
 
-// parseJSONObject extracts the first {...} object from s and unmarshals it into
-// v, tolerating surrounding prose the model may emit around the JSON.
+// jsonOnlyNudge is appended as a final user turn when a gate reply fails to
+// parse: reasoning models occasionally spend their whole output budget on
+// chain-of-thought and return empty or prose-only content, and one strict
+// reminder is enough in practice to get the JSON decision.
+const jsonOnlyNudge = "Your previous reply could not be parsed as a JSON object " +
+	"(it was empty, truncated, or wrapped in prose). Reply again with ONLY one " +
+	"JSON object matching the required schema — no prose, no code fences, no commentary."
+
+// parseGateReply decodes a gate decision from resp, retrying the exchange once
+// with jsonOnlyNudge when the first reply does not parse. It fails closed: the
+// decision is only ever returned from a successfully parsed reply.
+func parseGateReply(ctx context.Context, p llm.Provider, resp llm.Response, system, user string, v any) error {
+	if err := parseJSONObject(resp.Text, v); err == nil {
+		return nil
+	}
+	msgs := []llm.Message{
+		{Role: "system", Text: system},
+		{Role: "user", Text: user},
+	}
+	// Echo the failed reply so the model can correct itself; skip the turn when
+	// it was empty (an empty assistant message is rejected by some providers).
+	if strings.TrimSpace(resp.Text) != "" {
+		msgs = append(msgs, llm.Message{Role: "assistant", Text: resp.Text})
+	}
+	msgs = append(msgs, llm.Message{Role: "user", Text: jsonOnlyNudge})
+	retry, err := p.Chat(ctx, msgs, nil)
+	if err != nil {
+		return err
+	}
+	return parseJSONObject(retry.Text, v)
+}
+
+// fenceJSONRe matches a fenced code block whose content starts with '{' (the
+// model's intended JSON payload when it wraps the decision in markdown).
+var fenceJSONRe = regexp.MustCompile("(?s)```[a-zA-Z]*\\s*(\\{.*?\\})\\s*```")
+
+// parseJSONObject extracts a JSON object from s and unmarshals it into v,
+// tolerating the shapes gate replies arrive in: a markdown-fenced block, an
+// object embedded in surrounding prose (including prose with stray braces
+// after it), and the plain first-'{'-to-last-'}' span.
 func parseJSONObject(s string, v any) error {
+	if m := fenceJSONRe.FindStringSubmatch(s); len(m) == 2 {
+		if err := json.Unmarshal([]byte(m[1]), v); err == nil {
+			return nil
+		}
+	}
+	// Decode from each '{' candidate: json.Decoder stops at the end of the first
+	// complete value, so trailing prose (even containing '}') cannot corrupt it.
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' {
+			continue
+		}
+		var raw json.RawMessage
+		if err := json.NewDecoder(strings.NewReader(s[i:])).Decode(&raw); err != nil {
+			continue
+		}
+		if err := json.Unmarshal(raw, v); err == nil {
+			return nil
+		}
+	}
 	start := strings.IndexByte(s, '{')
 	end := strings.LastIndexByte(s, '}')
 	if start < 0 || end < start {

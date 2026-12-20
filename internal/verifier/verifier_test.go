@@ -307,3 +307,92 @@ func TestFakeVerifier_PopsScriptedDecisions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "advance", d.Action)
 }
+
+// A gate reply that fails to parse gets exactly one retry with a strict
+// JSON-only reminder; a decision parsed from the retry is honored.
+func TestParseGateReply_RetriesOnceThenSucceeds(t *testing.T) {
+	fake := llm.NewFake(
+		llm.Response{Text: ""}, // reasoning model spent its budget on invisible CoT
+		llm.Response{Text: `{"action":"advance"}`},
+	)
+	v := ModelVerifier{P: fake}
+	w := resultsWS(t, finding.Finding{Title: "t", Class: "broken-access-control", Endpoint: "http://h/a"})
+
+	dec, err := v.ReviewResults(context.Background(), w)
+	require.NoError(t, err)
+	assert.Equal(t, "advance", dec.Action)
+
+	require.Len(t, fake.Calls, 2, "exactly one retry")
+	retry := fake.Calls[1].Msgs
+	// The empty first reply is not echoed as an assistant turn (some providers
+	// reject an empty assistant message), so: system, user, nudge.
+	require.Len(t, retry, 3)
+	assert.Contains(t, retry[2].Text, "ONLY one JSON object")
+}
+
+// A non-empty failed reply is echoed back as an assistant turn so the model can
+// correct itself, and the plan gate honors the retried verdict.
+func TestParseGateReply_PlanGateRetriesWithAssistantEcho(t *testing.T) {
+	fake := llm.NewFake(
+		llm.Response{Text: "I have considered the items and my verdict follows below in prose."},
+		llm.Response{Text: `{"items":[{"id":"safe1","approve":true}]}`},
+	)
+	v := ModelVerifier{P: fake}
+	w := planWS(t, []plan.Item{{ID: "safe1", Class: "sql-injection", Status: plan.StatusProposed}})
+
+	dec, err := v.ReviewPlan(context.Background(), w)
+	require.NoError(t, err)
+	assert.Equal(t, "advance", dec.Action)
+
+	require.Len(t, fake.Calls, 2)
+	retry := fake.Calls[1].Msgs
+	require.Len(t, retry, 4, "system, user, assistant echo, nudge")
+	assert.Equal(t, "assistant", retry[2].Role)
+	assert.Contains(t, retry[2].Text, "verdict follows below")
+	assert.Contains(t, retry[3].Text, "ONLY one JSON object")
+	assert.Equal(t, plan.StatusApproved, loadPlanByID(t, w)["safe1"].Status)
+}
+
+// Fail closed holds through the retry: when the second reply is also garbage,
+// the gate errors and never advances.
+func TestParseGateReply_FailsClosedWhenRetryAlsoGarbage(t *testing.T) {
+	fake := llm.NewFake(
+		llm.Response{Text: "prose without json"},
+		llm.Response{Text: "still prose, still no json"},
+	)
+	v := ModelVerifier{P: fake}
+	w := resultsWS(t, finding.Finding{Title: "t", Class: "broken-access-control", Endpoint: "http://h/a", Active: true})
+
+	dec, err := v.ReviewResults(context.Background(), w)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnparseableResults)
+	assert.NotEqual(t, "advance", dec.Action)
+	assert.Len(t, fake.Calls, 2, "no third attempt")
+}
+
+// parseJSONObject tolerates the shapes gate replies arrive in.
+func TestParseJSONObject_Shapes(t *testing.T) {
+	t.Run("fenced block", func(t *testing.T) {
+		var d Decision
+		require.NoError(t, parseJSONObject("Here you go:\n```json\n{\"action\":\"advance\"}\n```\nHope that helps!", &d))
+		assert.Equal(t, "advance", d.Action)
+	})
+	t.Run("json followed by prose with stray braces", func(t *testing.T) {
+		var d Decision
+		require.NoError(t, parseJSONObject(`{"action":"loop","to":"execute"} — done. Note: the config had a stray } here.`, &d))
+		assert.Equal(t, Decision{Action: "loop", To: "execute"}, d)
+	})
+	t.Run("prose before json", func(t *testing.T) {
+		var d Decision
+		require.NoError(t, parseJSONObject(`verdict: {"action":"advance"}`, &d))
+		assert.Equal(t, "advance", d.Action)
+	})
+	t.Run("no braces", func(t *testing.T) {
+		var d Decision
+		require.Error(t, parseJSONObject("no json at all", &d))
+	})
+	t.Run("empty", func(t *testing.T) {
+		var d Decision
+		require.Error(t, parseJSONObject("", &d))
+	})
+}
