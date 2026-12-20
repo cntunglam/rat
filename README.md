@@ -51,7 +51,9 @@ rat ships deterministic checks across the common web-app risk classes:
 
 - **Access control / IDOR** — cross-account object reads, missing authorization.
 - **Injection** — SQL (including login bypass), NoSQL, SSTI, CRLF, open
-  redirect, plus command-injection/XXE *concerns*.
+  redirect; **proven SSRF, command-injection and XXE** via the opt-in [OAST
+  collaborator](#oast-collaborator-out-of-band-checks) (passive *concerns*
+  when it is not configured).
 - **Auth & session** — JWT inspection and forgery (alg confusion, HS256 crack),
   session lifecycle, rate-limit / anti-automation gaps (login, password reset,
   registration).
@@ -206,6 +208,56 @@ Caveats: verify tool-calling actually works on the specific model/quantization
 and serving stack you run, and vet the provenance of uncensored offensive
 fine-tunes before using them. A prompted-JSON fallback for models without
 tool-calling is not implemented.
+
+## OAST collaborator (out-of-band checks)
+
+The proven **SSRF**, **command-injection** and **XXE** oracles need an
+out-of-band proof channel: an OAST collaborator speaking the **interactsh**
+wire protocol (a public `oast.*` server or a self-hosted interactsh instance).
+It is **opt-in** — with no `oast` block rat behaves exactly as before: no
+out-of-band check is proposed or run, and injection candidates keep surfacing
+as passive *concerns*.
+
+```yaml
+oast:
+  server_url: https://oast.example.com  # enables the feature; must be an absolute https:// URL
+  api_token_env: RAT_OAST_TOKEN         # optional: NAME of the env var holding the server API token
+  poll_interval: 2s                     # how often the collaborator is polled (default 2s)
+  wait: 60s                             # how long one check waits for its interaction (default 60s)
+```
+
+- The token is read **from the environment only**, like LLM API keys: a
+  `token:` key inside the config file is rejected at load, and the token value
+  never appears in logs, errors or audit events (the registration secret key
+  never does either).
+- Collaborator traffic is **tooling infra**: it does not go through the target
+  HTTP engine and does not count against `budgets.max_requests` (like nuclei),
+  but every register/poll/hit is audit-logged.
+- **Fail-closed**: if registration or a poll fails, the out-of-band checks
+  simply do not run — nothing is guessed and nothing is reported; the in-band
+  checks (SQLi/XSS/SSTI/…) are unaffected.
+- With `oast` configured, nuclei's interactsh-backed templates are enabled
+  against YOUR collaborator (`-interactsh-url <server_url>` instead of the
+  unconditional `-no-interactsh`).
+- Payload safety: collaborator callback payloads **never** address
+  internal/link-local/metadata hosts (`169.254.*`, `10.*`, `127.*`, `::1`,
+  `192.168.*`, `172.16/12`, metadata hostnames) — a hardcoded refusal list in
+  the payload builder. Probes that actively address internal ranges (the
+  timing-differential family) are never sent; that signal stays concern-only.
+
+> **Collaborator trust caveat.** The collaborator sees every interaction your
+> target performs (and the unique markers of your probes), and your probes
+> embed its hostname. Use a server you trust — a self-hosted interactsh or
+> your own account on a public `oast.*` service. A malicious or compromised
+> collaborator could observe your testing activity and serve crafted
+> responses; never point `server_url` at a host you do not control.
+
+Gating recap: the GET SSRF / command-injection probes are read-class (the
+callback is the proof channel), so `approve --all-safe` may accept them — but
+they are only ever *proposed* when the collaborator is configured. The
+command-injection body/sleep-timing variants and every XXE probe are mutating
+and destructive-gated (`allow_destructive` + an explicitly approved mutating
+item), like the other body injections.
 
 ## MCP server mode
 
