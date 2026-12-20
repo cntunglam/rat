@@ -1,0 +1,17 @@
+name: oast-engagement
+targets:
+  - https://staging.example.com
+scope:
+  in_scope:
+    - staging.example.com
+accounts:
+  - { id: alice, role: user, bearer_token: token-alice }
+  - { id: bob, role: user, bearer_token: token-bob }
+budgets:
+  max_requests: 500
+authorization_ack: true
+oast:
+  server_url: https://oast.example.com
+  api_token_env: RAT_OAST_TOKEN
+  poll_interval: 5s
+  wait: 90s

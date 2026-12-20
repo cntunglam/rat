@@ -136,6 +136,14 @@ type Engagement struct {
 	// configured key source; the check then relies only on the JWKS it can mine in
 	// scope. It holds a PUBLIC key (no secret), so it is not masked.
 	JWTPublicKey string `yaml:"jwt_public_key,omitempty"`
+	// OAST configures the opt-in out-of-band (OAST) collaborator that powers the
+	// proven SSRF / command-injection / XXE oracles and nuclei's interactsh
+	// templates. It is DISABLED unless server_url is set: with no collaborator,
+	// no out-of-band check is proposed or run (the passive concern surfacer and
+	// every in-band check are unaffected). Collaborator traffic is tooling infra:
+	// it never goes through the HTTP engine or the target request budget, but
+	// every registration/poll/hit is audit-logged.
+	OAST OASTConfig `yaml:"oast,omitempty"`
 }
 
 // VerifierHuman and VerifierModel are the accepted values for Engagement.Verifier.
@@ -155,6 +163,69 @@ const DefaultInjectionConcernFloor = 0.5
 // DefaultRateLimitAttempts is the number of failed-login attempts the execute-phase
 // test_rate_limit check replays when rate_limit_attempts is unset (or zero).
 const DefaultRateLimitAttempts = 12
+
+// OASTConfig is the opt-in out-of-band collaborator (interactsh wire protocol)
+// block. It is enabled iff ServerURL is set; the API token is read ONLY from
+// the environment variable named by APITokenEnv (a token must never live in the
+// config file — the decoder's KnownFields(true) rejects an oast.token key —
+// and is never logged).
+type OASTConfig struct {
+	// ServerURL is the absolute https:// base URL of the interactsh server
+	// (a public oast.* server or a self-hosted instance).
+	ServerURL string `yaml:"server_url"`
+	// APITokenEnv names the environment variable holding the server's API
+	// token (empty = no token). The value itself is never stored or logged.
+	APITokenEnv string `yaml:"api_token_env,omitempty"`
+	// PollInterval is how often the collaborator is polled while waiting for an
+	// interaction (default DefaultOASTPollInterval).
+	PollInterval time.Duration `yaml:"poll_interval,omitempty"`
+	// Wait is how long one out-of-band check waits for its interaction before
+	// reporting no signal (default DefaultOASTWait).
+	Wait time.Duration `yaml:"wait,omitempty"`
+}
+
+// Defaults for the oast block, applied in applyDefaults when it is enabled.
+const (
+	DefaultOASTPollInterval = 2 * time.Second
+	DefaultOASTWait         = 60 * time.Second
+)
+
+// Enabled reports whether the OAST collaborator is configured: iff server_url
+// is set. Everything out-of-band (the ssrf / command-injection / XXE oracles,
+// nuclei's interactsh wiring) is gated on this.
+func (o OASTConfig) Enabled() bool { return strings.TrimSpace(o.ServerURL) != "" }
+
+// APIToken resolves the collaborator API token from the environment variable
+// named by api_token_env. An empty APITokenEnv yields no token (anonymous
+// server). A named-but-unset/empty variable is an error naming the VARIABLE
+// (never a value): the caller fails closed and registers without leaking.
+func (o OASTConfig) APIToken() (string, error) {
+	name := strings.TrimSpace(o.APITokenEnv)
+	if name == "" {
+		return "", nil
+	}
+	if v := os.Getenv(name); v != "" {
+		return v, nil
+	}
+	return "", fmt.Errorf("oast.api_token_env names %q but it is unset or empty", name)
+}
+
+// validateOAST checks the oast block when it is enabled: the collaborator
+// receives interaction data (and possibly an API token), so its URL must be
+// absolute and https:// — never plaintext http.
+func validateOAST(o OASTConfig) error {
+	if !o.Enabled() {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(o.ServerURL))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("invalid oast.server_url %q: must be an absolute https:// URL", o.ServerURL)
+	}
+	if o.PollInterval < 0 || o.Wait < 0 {
+		return errors.New("oast.poll_interval and oast.wait must not be negative")
+	}
+	return nil
+}
 
 // Scope lists host or host/path* glob patterns.
 type Scope struct {
@@ -363,6 +434,14 @@ func (e *Engagement) applyDefaults() {
 	if e.RateLimitAttempts == 0 {
 		e.RateLimitAttempts = DefaultRateLimitAttempts
 	}
+	if e.OAST.Enabled() {
+		if e.OAST.PollInterval <= 0 {
+			e.OAST.PollInterval = DefaultOASTPollInterval
+		}
+		if e.OAST.Wait <= 0 {
+			e.OAST.Wait = DefaultOASTWait
+		}
+	}
 }
 
 func (e *Engagement) validate() error {
@@ -418,6 +497,9 @@ func (e *Engagement) validate() error {
 		if _, err := ParsePublicKeyPEM(e.JWTPublicKey); err != nil {
 			return fmt.Errorf("jwt_public_key is not usable: %w", err)
 		}
+	}
+	if err := validateOAST(e.OAST); err != nil {
+		return err
 	}
 	return nil
 }
