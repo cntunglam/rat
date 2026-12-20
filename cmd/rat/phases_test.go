@@ -1482,7 +1482,7 @@ func phasesSignHS256(t *testing.T, payload map[string]any, secret string) string
 func jwtWeakSecretOracleServer(t *testing.T, secret string) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex
-	usedJTI := map[string]bool{}
+	usedJTI := map[string]string{} // jti -> the signature that first claimed it
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/html")
@@ -1515,8 +1515,10 @@ func jwtWeakSecretOracleServer(t *testing.T, secret string) *httptest.Server {
 			reject()
 			return
 		}
-		// Enforce single-use jti: the authed probe consumes the real token's jti,
-		// so any resigned forgery that reuses it is rejected.
+		// Enforce single-use jti per SIGNATURE: the real token may be replayed as
+		// often as the crawler likes (the authenticated crawl legitimately does),
+		// but a RESIGNED token reusing the same jti is rejected — which is the
+		// property the weak-secret concern depends on.
 		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 		if err != nil {
 			reject()
@@ -1527,11 +1529,19 @@ func jwtWeakSecretOracleServer(t *testing.T, secret string) *httptest.Server {
 		jti, _ := claims["jti"].(string)
 		mu.Lock()
 		defer mu.Unlock()
-		if jti == "" || usedJTI[jti] {
+		if jti == "" {
 			reject()
 			return
 		}
-		usedJTI[jti] = true
+		sig := parts[2]
+		if first, ok := usedJTI[jti]; ok {
+			if first != sig {
+				reject() // a DIFFERENT token reusing this jti: a forgery
+				return
+			}
+		} else {
+			usedJTI[jti] = sig // first use: remember which token claimed the jti
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("TOP SECRET DASHBOARD DATA for the signed-in user"))
 	}))
