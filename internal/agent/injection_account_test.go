@@ -168,7 +168,11 @@ func TestDispatch_NoAuthRetryWhenAnonymousSucceeds(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "no finding")
 	assert.Equal(t, int32(0), atomic.LoadInt32(&authed), "no probe may carry credentials when the anonymous run succeeds")
-	assert.Equal(t, int32(5), atomic.LoadInt32(&total), "the plain anonymous sequence: baseline, quote, baseline2, AND-true, AND-false")
+	// The plain anonymous sequence, pinned exactly by the golden in
+	// internal/checks: baseline, quote, baseline2, the numeric family (arithmetic
+	// control, AND-true, AND-false), the string family (AND-true, AND-false) and
+	// the 16-probe UNION column ramp. A retry would double it.
+	assert.Equal(t, int32(24), atomic.LoadInt32(&total), "no retry: only the anonymous read-class sequence")
 	assert.Empty(t, ag.candidates)
 }
 

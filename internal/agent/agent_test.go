@@ -1404,7 +1404,9 @@ func TestMutatingInjectionPerToolGate(t *testing.T) {
 		t.Run(c.tool, func(t *testing.T) {
 			approved := plan.Item{Class: c.class, Target: target, Param: "user", Mutating: true, Status: plan.StatusApproved}
 			newAgent := func(allow bool) *Agent {
-				return New(nil, httpengine.New(nil, pol, 20), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
+				// The budget must cover a full inconclusive SQLi probe (all read-class
+				// families incl. the UNION ramp); the gate wiring is what this pins.
+				return New(nil, httpengine.New(nil, pol, 100), finding.NewStore(), recon.Surface{}, nil, config.Budgets{}, pol,
 					[]string{srv.URL}, "", nil, NetworkOptions{},
 					PhaseOptions{Phase: "execute", Plan: []plan.Item{approved}, AllowDestructive: allow})
 			}

@@ -2,6 +2,8 @@ package checks
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,9 +46,11 @@ func sqlErrorSignature(body string) string {
 }
 
 // CheckSQLi probes the query parameter param of rawURL for SQL injection using
-// a baseline fetch plus two non-destructive, GET-only probe families:
-// error-based (a lone quote) and boolean-based (AND-true / AND-false
-// conditions). Time-based and numeric-context injection are not covered.
+// a baseline fetch plus three non-destructive, GET-only probe families:
+// error-based (a lone quote), boolean-based (AND-true / AND-false conditions in
+// a quoted string context AND in an unquoted numeric context) and UNION-based (a
+// column-count ramp carrying a unique run marker). Time-based injection is a
+// separate, destructive-capable oracle: see CheckSQLiTime.
 //
 // A finding is returned only on a clear signal (conservative by design):
 //   - Error-based: the quote probe's body contains a known SQL error signature
@@ -54,16 +58,24 @@ func sqlErrorSignature(body string) string {
 //   - Boolean-based: the baseline is stable (two fetches equal); the TRUE
 //     probe equals the baseline (same status, same body) while the FALSE probe
 //     differs from both (status or body) and is itself stable (two fetches
-//     equal). Bodies are compared after (a) un-reflecting the probe value (any
-//     raw/HTML/URL/JSON-escaped copy of the probe value is replaced by the
-//     original value, so input echoes do not register) and (b) whitespace
-//     collapsing. Any residual per-request noise (timestamps, nonces) makes
+//     equal). The numeric family additionally requires an arithmetic control
+//     (orig+0 equivalent to the baseline) before its differential counts, which
+//     is what proves the value is interpreted as a number rather than passed
+//     through as text. Any residual per-request noise (timestamps, nonces) makes
 //     the baseline or true probe unequal, so noisy endpoints yield no finding.
 //     The baseline must be 2xx so error pages are never read as a differential.
 //     A FALSE probe answered with 429/502/503/504 is treated as throttling, not
 //     a signal, and the baseline is re-fetched after the probes: if it no
 //     longer equals the original baseline the content shifted mid-run and the
 //     differential is not attributable to the injected condition.
+//   - UNION-based: a UNION SELECT payload's unique run marker appears in a
+//     response body from which every reflected copy of the probe was removed and
+//     in which no residual UNION SELECT text remains.
+//
+// Bodies are compared after (a) un-reflecting the probe value (any
+// raw/HTML/URL/JSON-escaped copy of the probe value is replaced by the
+// original value, so input echoes do not register) and (b) whitespace
+// collapsing.
 //
 // accountID selects the acting identity for every probe: empty sends them all
 // anonymously (eng.DoAnonymous — byte-identical to the historical anonymous-only
@@ -156,12 +168,10 @@ func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		}
 	}
 
-	// Boolean-based.
+	// Boolean-based: two payload families run through the SAME stability oracle.
 	if base.Response.Status < 200 || base.Response.Status >= 300 {
 		return nil, nil
 	}
-	trueVal := orig + "' AND '1'='1"
-	falseVal := orig + "' AND '1'='2"
 	norm := func(ev finding.Evidence, probe string) string {
 		return normalizeProbeBody(ev.Response.Body, probe, orig)
 	}
@@ -176,45 +186,235 @@ func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 	if !ok || !same(base, orig, base2, orig) {
 		return nil, nil // unstable baseline: noisy endpoint
 	}
-	tev, ok, err := send(trueVal)
+
+	// runBooleanFamily runs one AND-true/AND-false payload family through that
+	// oracle. It returns the proven finding; otherwise next reports whether the
+	// NEXT family may still be trusted (true) or whether the endpoint itself is
+	// unusable — an auth failure, throttling, a non-reproducible differential or a
+	// mid-run content shift — and no further probe of it can prove anything.
+	runBooleanFamily := func(fam booleanFamily) (*finding.Finding, bool, error) {
+		// The arithmetic control (numeric family only) must be equivalent to the
+		// baseline: without it an AND-condition differential on a value the query
+		// treats as TEXT (a search engine returning fewer results for "…AND 1=2")
+		// would be misread as SQL.
+		var control []finding.Evidence
+		if fam.control != "" {
+			cev, ok, err := send(fam.control)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, nil
+			}
+			if !same(base, orig, cev, fam.control) {
+				return nil, true, nil // not interpreted as a number: this family cannot apply
+			}
+			cev.Note = appendNote(cev.Note, fmt.Sprintf(
+				"arithmetic control %q: response equivalent to the baseline, so the parameter value is interpreted as a number by the query",
+				fam.control))
+			control = append(control, cev)
+		}
+		tev, ok, err := send(fam.trueVal)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			return nil, false, nil
+		}
+		if !same(base, orig, tev, fam.trueVal) {
+			return nil, true, nil
+		}
+		fev, ok, err := send(fam.falseVal)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			return nil, false, nil
+		}
+		if same(base, orig, fev, fam.falseVal) {
+			return nil, true, nil
+		}
+		switch fev.Response.Status {
+		case 429, 502, 503, 504:
+			return nil, false, nil // throttling / upstream failure, not a boolean signal
+		}
+		fev2, ok, err := send(fam.falseVal)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			return nil, false, nil
+		}
+		if !same(fev, fam.falseVal, fev2, fam.falseVal) {
+			return nil, false, nil // false response not reproducible
+		}
+		// Bracket: the baseline must be unchanged after the false probes.
+		base3, ok, err := send(orig)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok || !same(base, orig, base3, orig) {
+			return nil, false, nil // baseline shifted mid-run: differential not attributable
+		}
+		baseEv := base // a copy: the note belongs to this finding, not to later families
+		baseEv.Note = appendNote(baseEv.Note, "baseline request with the original parameter value")
+		tev.Note = appendNote(tev.Note, fam.trueLabel+": response equivalent to the baseline")
+		fev.Note = appendNote(fev.Note, fam.falseLabel+": response differs materially from the baseline (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)")
+		evs := append([]finding.Evidence{baseEv}, control...)
+		evs = append(evs, tev, fev)
+		f := sqliFinding(rawURL, param, fam.kind, evs...)
+		noteAccountIdentity(f, accountID)
+		return f, false, nil
+	}
+
+	// A numeric original value probes the unquoted numeric context first (the
+	// likely one); otherwise the numeric family is the fallback for an
+	// inconclusive string family.
+	families := []booleanFamily{stringBooleanFamily(orig), numericBooleanFamily(orig)}
+	if isNumericLiteral(orig) {
+		families = []booleanFamily{numericBooleanFamily(orig), stringBooleanFamily(orig)}
+	}
+	for _, fam := range families {
+		f, next, err := runBooleanFamily(fam)
+		if err != nil {
+			return nil, err
+		}
+		if f != nil {
+			return f, nil
+		}
+		if !next {
+			return nil, nil
+		}
+	}
+
+	// UNION-based: a column-count ramp (1..maxUnionColumns) carrying a unique run
+	// marker in its first selected column. Proof is the marker appearing in a
+	// response body from which every reflected copy of the probe was removed, so
+	// an endpoint that echoes the payload back — in any of the raw/HTML/URL/JSON
+	// encodings normalizeProbeBody covers — never counts.
+	marker, err := sqliUnionMarker()
 	if err != nil {
 		return nil, err
 	}
-	if !ok || !same(base, orig, tev, trueVal) {
-		return nil, nil
+	if strings.Contains(normalize(base.Response.Body), marker) {
+		return nil, nil // impossible for a random marker; guards against echo-everything oracles
 	}
-	fev, ok, err := send(falseVal)
-	if err != nil {
-		return nil, err
+	// The quoted shape closes a string context; the bare shape injects into an
+	// unquoted (numeric) one. A numeric original value tries the bare shape first.
+	shapes := []string{orig + "'", orig}
+	if isNumericLiteral(orig) {
+		shapes = []string{orig, orig + "'"}
 	}
-	if !ok || same(base, orig, fev, falseVal) {
-		return nil, nil
+	for columns := 1; columns <= maxUnionColumns; columns++ {
+		cols := make([]string, columns)
+		cols[0] = "'" + marker + "'"
+		for i := 1; i < columns; i++ {
+			cols[i] = "NULL"
+		}
+		selectList := strings.Join(cols, ",")
+		for _, shape := range shapes {
+			payload := shape + " UNION SELECT " + selectList + " -- "
+			ev, ok, err := send(payload)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, nil
+			}
+			body := normalizeProbeBody(ev.Response.Body, payload, orig)
+			// The marker must survive the un-reflection AND no payload text may: a
+			// server that echoes the probe in a form normalizeProbeBody does not
+			// cover (re-spaced, differently escaped) still shows the injected
+			// "UNION SELECT" text, which a rendered result row never contains.
+			if !strings.Contains(body, marker) || unionSelectRe.MatchString(body) {
+				continue
+			}
+			baseEv := base
+			baseEv.Note = appendNote(baseEv.Note, "baseline request with the original parameter value")
+			ev.Note = appendNote(ev.Note, fmt.Sprintf(
+				"a UNION SELECT with %d column(s) injected into %q returned the unique run marker %q in the response body; "+
+					"the marker is not a reflection of the probe (every raw, HTML-, URL- and JSON-escaped copy of the payload was removed before the match, and no residual UNION SELECT text remains)",
+				columns, param, marker))
+			f := sqliFinding(rawURL, param, "union-based", baseEv, ev)
+			noteAccountIdentity(f, accountID)
+			return f, nil
+		}
 	}
-	switch fev.Response.Status {
-	case 429, 502, 503, 504:
-		return nil, nil // throttling / upstream failure, not a boolean signal
+	return nil, nil
+}
+
+// booleanFamily is one AND-true/AND-false payload pair, plus the optional
+// arithmetic control that must hold before its differential counts. The
+// stability oracle that runs a family (runBooleanFamily) is shared and identical
+// for every family; only the payloads, the finding's injection kind and the
+// evidence labels differ.
+type booleanFamily struct {
+	kind       string // the finding's injection kind
+	control    string // arithmetic control payload ("" = none required)
+	trueVal    string
+	falseVal   string
+	trueLabel  string // evidence label of the TRUE probe
+	falseLabel string // evidence label of the FALSE probe
+}
+
+// stringBooleanFamily is the quoted-string-context boolean family: it closes an
+// open string literal and flips an AND condition inside the query.
+func stringBooleanFamily(orig string) booleanFamily {
+	return booleanFamily{
+		kind:       "boolean-based",
+		trueVal:    orig + "' AND '1'='1",
+		falseVal:   orig + "' AND '1'='2",
+		trueLabel:  "AND-true condition",
+		falseLabel: "AND-false condition",
 	}
-	fev2, ok, err := send(falseVal)
-	if err != nil {
-		return nil, err
+}
+
+// numericBooleanFamily is the unquoted numeric-context boolean family: AND
+// conditions appended to a bare value. Its arithmetic control (orig+0) must be
+// equivalent to the baseline, which is what proves the parameter is interpreted
+// as a number — so a text search that merely returns different results for
+// "…AND 1=2" is never read as SQL.
+func numericBooleanFamily(orig string) booleanFamily {
+	return booleanFamily{
+		kind:       "numeric boolean-based",
+		control:    orig + "+0",
+		trueVal:    orig + " AND 1=1",
+		falseVal:   orig + " AND 1=2",
+		trueLabel:  "AND-true condition (unquoted numeric context)",
+		falseLabel: "AND-false condition (unquoted numeric context)",
 	}
-	if !ok || !same(fev, falseVal, fev2, falseVal) {
-		return nil, nil // false response not reproducible
+}
+
+// numericLiteralRe matches a plain numeric literal (optional sign, digits, an
+// optional fraction and exponent): the value shape that makes an unquoted
+// numeric SQL context the likely one. It deliberately does not accept the
+// "NaN"/"Inf" spellings strconv.ParseFloat would.
+var numericLiteralRe = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
+// isNumericLiteral reports whether s is a plain numeric literal.
+func isNumericLiteral(s string) bool {
+	return numericLiteralRe.MatchString(strings.TrimSpace(s))
+}
+
+// maxUnionColumns caps the UNION-based family's column-count ramp. Each column
+// count costs one probe per context shape (quoted, bare), so the family is
+// bounded at 2*maxUnionColumns probes and stops at the first marker hit.
+const maxUnionColumns = 8
+
+// unionSelectRe matches residual injected payload text. A body that still shows
+// "UNION SELECT" after un-reflection is echoing the probe in a form
+// normalizeProbeBody does not cover, not rendering a result row.
+var unionSelectRe = regexp.MustCompile(`(?i)union\s+select`)
+
+// sqliUnionMarker returns a unique run marker for the UNION-based family: a
+// fixed prefix plus 64 bits of hex, so it cannot occur in a page by chance and
+// is inert inside a SQL string literal.
+func sqliUnionMarker() (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate SQLi union marker: %w", err)
 	}
-	// Bracket: the baseline must be unchanged after the false probes.
-	base3, ok, err := send(orig)
-	if err != nil {
-		return nil, err
-	}
-	if !ok || !same(base, orig, base3, orig) {
-		return nil, nil // baseline shifted mid-run: differential not attributable
-	}
-	base.Note = appendNote(base.Note, "baseline request with the original parameter value")
-	tev.Note = appendNote(tev.Note, "AND-true condition: response equivalent to the baseline")
-	fev.Note = appendNote(fev.Note, "AND-false condition: response differs materially from the baseline (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)")
-	f := sqliFinding(rawURL, param, "boolean-based", base, tev, fev)
-	noteAccountIdentity(f, accountID)
-	return f, nil
+	return "ratunion" + hex.EncodeToString(b), nil
 }
 
 // normalizeProbeBody un-reflects the probe value (replacing every raw, HTML-,
