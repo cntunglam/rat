@@ -6,7 +6,7 @@
 
 {{end}}{{if gt .OutOfScopeBlocked 0}}> ⚠ **{{.OutOfScopeBlocked}} request(s) were blocked as out of scope.** No findings here does NOT mean the target is clean — confirm the scope covers the hosts actually under test, then re-run.
 
-{{end}}{{if .InjectionSweep}}**Injection coverage:** {{.InjectionSweep}}.
+{{end}}{{if .InjectionSweep}}{{.InjectionSweep}}.
 
 {{end}}{{if .Findings}}{{range .Findings}}### {{.ID}}: {{.Title}}{{if .Unverified}} [UNVERIFIED]{{end}}
 
