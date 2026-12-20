@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -310,4 +312,41 @@ func TestCheckSQLiTime_UsageAndEngineErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Nil(t, f)
+}
+
+// The finding's notes must report MEASURED latencies: the two baseline notes
+// carry the baseline durations (below the threshold) and the reproduction note
+// carries the REPRODUCTION latency — not a baseline, and not the first probe's.
+func TestCheckSQLiTime_NotesReportMeasuredDurations(t *testing.T) {
+	ps := &pauseServer{pause: 2200 * time.Millisecond, dialects: allDialects()}
+	eng, base := engineFor(t, ps.handler())
+	opts := TimeSQLiOptions{Delay: 100 * time.Millisecond, Margin: 2 * time.Second}
+
+	f, err := CheckSQLiTime(context.Background(), eng, base+"/item?id=1", "id", "GET", "", opts)
+	require.NoError(t, err)
+	require.NotNil(t, f)
+	require.Len(t, f.Evidence, 4)
+
+	parse := func(note string) time.Duration {
+		m := regexp.MustCompile(`(\d+(?:\.\d+)?)(ms|s)`).FindAllStringSubmatch(note, -1)
+		require.NotEmpty(t, m, "note must state a duration: %q", note)
+		last := m[len(m)-1]
+		v, err := strconv.ParseFloat(last[1], 64)
+		require.NoError(t, err)
+		if last[2] == "s" {
+			return time.Duration(v * float64(time.Second))
+		}
+		return time.Duration(v * float64(time.Millisecond))
+	}
+
+	// Both baselines are fast: their stated durations are below the threshold.
+	for i := 0; i < 2; i++ {
+		d := parse(f.Evidence[i].Note)
+		assert.Less(t, d, 100*time.Millisecond+2*time.Second, "baseline note %d must state a sub-threshold duration", i)
+	}
+	// The reproduction note states a REPRODUCTION latency, i.e. over the pause.
+	repro := f.Evidence[3].Note
+	assert.Contains(t, repro, "reproduced on a repeat request")
+	d := parse(strings.Split(repro, "reproduced on a repeat request")[1])
+	assert.GreaterOrEqual(t, d, 2200*time.Millisecond, "the reproduction note must state the measured repeat latency")
 }

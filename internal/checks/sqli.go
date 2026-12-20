@@ -661,20 +661,20 @@ func CheckSQLiTime(ctx context.Context, eng *httpengine.Engine, rawURL, param, m
 			continue
 		}
 		// Reproduce once: a single slow response proves nothing.
-		ev2, d2, ok, err := send(p.value)
+		ev2, dRepro, ok, err := send(p.value)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
 			return nil, nil
 		}
-		if d2 < threshold {
+		if dRepro < threshold {
 			continue
 		}
 		proof := fmt.Sprintf("%s pause probe %q took %s, over the %s threshold (configured delay %s + margin %s), against timing baselines of %s and %s",
 			p.dialect, p.value, round(d), round(threshold), round(opts.Delay), round(opts.Margin), round(d1), round(d2))
 		ev.Note = appendNote(ev.Note, proof)
-		ev2.Note = appendNote(ev2.Note, proof+"; reproduced on a repeat request ("+round(d2).String()+")")
+		ev2.Note = appendNote(ev2.Note, proof+"; reproduced on a repeat request ("+round(dRepro).String()+")")
 		f := sqliTimeFinding(rawURL, param, p.dialect, b1, b2, ev, ev2)
 		noteAccountIdentity(f, accountID)
 		return f, nil

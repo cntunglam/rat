@@ -127,15 +127,13 @@ func TestCheckSQLi_NoFindingWhenBaselineAlreadyHasErrorText(t *testing.T) {
 }
 
 func TestCheckSQLi_NoFalsePositiveOnThrottle(t *testing.T) {
-	var mu sync.Mutex
-	n := 0
+	// Keyed on the PAYLOAD VALUE, not a request index: the AND-false probe is
+	// throttled (503), so the FALSE!=baseline differential must not be trusted and
+	// no finding may fire.
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		n++
-		c := n
-		mu.Unlock()
-		if c >= 5 { // the false probe is the 5th request
-			w.WriteHeader(503)
+		v := r.URL.Query().Get("id")
+		if strings.Contains(v, "1'='2") || strings.Contains(v, "1=2") {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte("busy"))
 			return
 		}
@@ -147,15 +145,20 @@ func TestCheckSQLi_NoFalsePositiveOnThrottle(t *testing.T) {
 }
 
 func TestCheckSQLi_NoFalsePositiveOnContentShift(t *testing.T) {
+	// Keyed on the payload value: once an AND-true probe has been seen the page
+	// changes for good (a redeploy mid-run), so the post-run baseline re-fetch no
+	// longer matches and the differential is discarded.
 	var mu sync.Mutex
-	n := 0
+	shifted := false
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query().Get("id")
 		mu.Lock()
-		n++
-		c := n
+		if strings.Contains(v, "1'='1") || strings.Contains(v, "1=1") {
+			shifted = true
+		}
+		changed := shifted
 		mu.Unlock()
-		// requests: base, quote, base2, true (4th) then content changes for good
-		if c > 4 {
+		if changed {
 			_, _ = w.Write([]byte("redeployed page"))
 			return
 		}

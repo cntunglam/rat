@@ -3,6 +3,7 @@ package checks
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -351,8 +352,13 @@ func TestCheckSQLi_UnionFamilyNoFindingOnEchoedPayload(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {
 		v := r.URL.Query().Get("id")
 		escaped, _ := url.QueryUnescape(v)
-		body := fmt.Sprintf(`<p>You searched for: %s</p><pre>%s</pre><a href="/s?q=%s">link</a><script>var q="%s";</script>`,
-			escaped, escaped, url.QueryEscape(escaped), escaped)
+		// Every reflection shape the un-reflection must cover: raw, HTML-escaped,
+		// URL-encoded, and JSON-quoted (strconv.Quote emits a JSON-valid string).
+		body := fmt.Sprintf(`<p>You searched for: %s</p>
+<pre>%s</pre>
+<a href="/s?q=%s">link</a>
+<script>var raw = %s; var htmlEsc = "%s";</script>`,
+			escaped, escaped, url.QueryEscape(escaped), strconv.Quote(escaped), html.EscapeString(escaped))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(body))
 	})
