@@ -289,10 +289,11 @@ func isAsymmetricAlg(alg string) bool {
 
 // rsaPublicKeyPEM rebuilds the PEM encoding (PKIX/SPKI DER in a "PUBLIC KEY"
 // block) of the RSA key described by the base64url JWK members n (modulus) and e
-// (exponent). Those are the exact bytes an RS256 verifier derives from a mined
-// JWKS entry, which is why the key-confusion forgery can use them as its HMAC
-// key: a verifier that mistakes its public key for a shared secret computes the
-// same HMAC over the same bytes.
+// (exponent). A verifier that mistakes its public key for a shared secret and
+// normalizes it the same canonical way (PEM bytes as-is) computes the same HMAC
+// over these bytes, which is what the key-confusion forgery exploits. Verifiers
+// that key on other normalizations (raw DER, headerless base64, CRLF variants)
+// are not attempted; those shapes stay a concern, not a finding.
 func rsaPublicKeyPEM(nB64, eB64 string) ([]byte, error) {
 	nRaw, err := b64urlDecode(nB64)
 	if err != nil {

@@ -622,10 +622,13 @@ func TestKidInjectionAttemptsNoAsset(t *testing.T) {
 // unreadable asset yields nothing.
 func TestMineStaticAsset(t *testing.T) {
 	fetched := &counter{}
+	var servedMu sync.Mutex
 	var servedURL string
+	setServed := func(u string) { servedMu.Lock(); defer servedMu.Unlock(); servedURL = u }
+	getServed := func() string { servedMu.Lock(); defer servedMu.Unlock(); return servedURL }
 	eng, base := engineForServer(t, func(w http.ResponseWriter, r *http.Request) {
 		fetched.inc()
-		servedURL = r.URL.String()
+		setServed(r.URL.String())
 		if r.URL.Path == "/assets/app.js" {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("asset bytes"))
@@ -641,7 +644,7 @@ func TestMineStaticAsset(t *testing.T) {
 	assert.Equal(t, "/assets/app.js", asset.path)
 	assert.Equal(t, []byte("asset bytes"), asset.bytes)
 	assert.Equal(t, 1, fetched.get())
-	assert.Equal(t, "/assets/app.js", servedURL)
+	assert.Equal(t, "/assets/app.js", getServed())
 
 	// An off-origin reference is refused before any fetch.
 	asset, ok = mineStaticAsset(ctx, eng, base+"/api/me", []string{`<script src="https://cdn.example.com/a.js"></script>`})
@@ -655,4 +658,20 @@ func TestMineStaticAsset(t *testing.T) {
 	_, ok = mineStaticAsset(ctx, eng, base+"/api/me", []string{`<script src="/missing.js"></script>`})
 	assert.False(t, ok)
 	assert.Equal(t, 2, fetched.get())
+}
+
+// An asset whose body sits at the engine's 1 MiB evidence cap may be truncated;
+// truncated bytes can never match as known-key HMAC material, so the miner must
+// skip the candidate instead of building a guaranteed-failed forgery.
+func TestMineStaticAsset_SkipsAssetAtEvidenceCap(t *testing.T) {
+	fetched := &counter{}
+	eng, base := engineForServer(t, func(w http.ResponseWriter, r *http.Request) {
+		fetched.inc()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 1<<20)) // exactly at maxAssetBytes
+	})
+	asset, ok := mineStaticAsset(context.Background(), eng, base+"/api/me", []string{`<script src="/assets/big.js"></script>`})
+	assert.False(t, ok, "an asset at the evidence cap must be skipped")
+	assert.Empty(t, asset.bytes)
+	assert.Equal(t, 1, fetched.get(), "the candidate is fetched once, then rejected at the cap")
 }

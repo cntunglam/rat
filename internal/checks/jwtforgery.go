@@ -387,6 +387,11 @@ var staticAssetExts = []string{".js", ".mjs", ".css", ".map", ".png", ".jpg", ".
 const (
 	maxAssetRefs    = 8
 	maxAssetFetches = 2
+	// maxAssetBytes mirrors the httpengine evidence-body cap (1 MiB): a body at
+	// the cap may be truncated, and truncated bytes are useless as known-key
+	// HMAC material (the forgery could never match), so such candidates are
+	// skipped instead of producing a guaranteed-failed attempt.
+	maxAssetBytes = 1 << 20
 )
 
 // kidInjectionAttempts builds the "kid" injection forgeries: HS256 tokens whose
@@ -470,6 +475,9 @@ func mineStaticAsset(ctx context.Context, eng *httpengine.Engine, target string,
 			ev, err := probe(ctx, eng, abs.String(), nil)
 			if err != nil || ev.Response.Status != http.StatusOK || ev.Response.Body == "" {
 				continue
+			}
+			if len(ev.Response.Body) >= maxAssetBytes {
+				continue // at the engine evidence cap: possibly truncated, unusable as key bytes
 			}
 			return assetCandidate{path: abs.Path, bytes: []byte(ev.Response.Body)}, true
 		}
