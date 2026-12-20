@@ -30,6 +30,7 @@ import (
 	"github.com/cntunglam/rat/internal/httpengine"
 	"github.com/cntunglam/rat/internal/kb"
 	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/oast"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/policy"
 	"github.com/cntunglam/rat/internal/recon"
@@ -1178,6 +1179,69 @@ func registrationRateLimitProposals(cfg *config.Engagement, pol *policy.Engine, 
 	}}
 }
 
+// buildOAST registers the opt-in out-of-band collaborator (config oast block).
+// Collaborator traffic is TOOLING INFRA (like nuclei): it never goes through
+// httpengine and never counts against the target request budget, but every
+// register/poll/hit is audit-logged via the sink passed here. FAIL-CLOSED:
+// unconfigured, an unset token env var, or any registration error yields nil
+// with an operator note — the OOB oracles are then not proposed and their
+// tools skip with zero probes; in-band checks are unaffected.
+func buildOAST(ctx context.Context, cfg *config.Engagement, alog *audit.Log) oast.Collaborator {
+	if !cfg.OAST.Enabled() {
+		return nil
+	}
+	token, err := cfg.OAST.APIToken()
+	if err != nil {
+		fmt.Fprintf(stderr, "NOTE: %s; the OAST collaborator is disabled this run (ssrf/command-injection/xxe out-of-band checks are not proposed and their tools skip).\n", llm.Redact(err.Error()))
+		auditWarn(ctx, "oast disabled: api token env var unavailable")
+		return nil
+	}
+	client, err := oast.Register(ctx, oast.Config{
+		ServerURL:    cfg.OAST.ServerURL,
+		Token:        token,
+		PollInterval: cfg.OAST.PollInterval,
+		Wait:         cfg.OAST.Wait,
+		Audit:        oastSink(alog),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "NOTE: OAST collaborator registration failed (%s); the collaborator is disabled this run (ssrf/command-injection/xxe out-of-band checks are not proposed and their tools skip).\n", llm.Redact(err.Error()))
+		auditWarn(ctx, "oast collaborator registration failed")
+		return nil
+	}
+	return client
+}
+
+// oastSink converts the possibly-nil phase audit log into a nil-safe
+// audit.Sink for the collaborator client.
+func oastSink(alog *audit.Log) audit.Sink {
+	if alog == nil {
+		return nil
+	}
+	return alog
+}
+
+// oastProposals promotes the deterministic injection-risk candidates to
+// active-oracle plan items when the OAST collaborator registered
+// (oastEnabled): URL-ish params → ssrf, shell-ish params → command-injection
+// (both read-class GET probes, --all-safe-approvable) and XML-serving
+// endpoints/hosts → xxe (mutating: explicit approval + allow_destructive
+// only). Scope-filtered here like every other proposal source; plan.Merge
+// dedups. Without the collaborator this returns nil and the candidates keep
+// surfacing as passive concerns only (existing behavior, byte-identical).
+func oastProposals(surface recon.Surface, targets []string, pol *policy.Engine, oastEnabled bool) []plan.Item {
+	if !oastEnabled {
+		return nil
+	}
+	var out []plan.Item
+	for _, it := range checks.PromotedOracleItems(surface, targets, oastEnabled) {
+		if pol != nil && !pol.CheckScope(it.Target).Allowed {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 // signalsHostKey returns the host[:port] key recon uses for a target's signals
 // (the parsed URL's Host), so a profile can be matched back to its target URL.
 func signalsHostKey(target string) string {
@@ -1236,6 +1300,10 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	pol, eng, budgets, seedTokens := phaseEngine(cfg, w.State.Consumed)
 	span := audit.Span{ID: audit.NewSpanID(), Phase: "discover"}
 	ctx = audit.WithSpan(ctx, span)
+	// Opt-in OAST collaborator (config oast block): registered up front so the
+	// promotion proposals below and the execute-phase tools can rely on it.
+	// Fail-closed nil when unconfigured or unreachable.
+	oastClient := buildOAST(ctx, cfg, alog)
 	// phaseOutcome is the TRUE stop reason for the phase-complete event. agent.Run
 	// returns nil for a budget/stall/truncation stop as well as a clean finish, so
 	// the real reason is read from ag.Outcome() below. An error return (recon or an
@@ -1322,7 +1390,7 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	ag := agent.New(provider, eng, store, surface, cfg.Accounts, budgets, pol, cfg.Targets, cfg.SourceRepoPath, nil,
 		netOptionsFor(cfg),
 		agent.PhaseOptions{Phase: "discover", SeedTokens: seedTokens, SeedTranscript: seedTr,
-			TechProfiles: profiles, KB: k, AllowDestructive: cfg.AllowDestructive})
+			TechProfiles: profiles, KB: k, AllowDestructive: cfg.AllowDestructive, OAST: oastClient})
 	if alog != nil {
 		ag.SetAudit(alog)
 	}
@@ -1462,6 +1530,12 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// switch-gated keeps it out of the --all-safe sweep (approve --item only);
 	// plan.Merge dedups so a re-run never double-adds it.
 	merged = plan.Merge(merged, registrationRateLimitProposals(cfg, pol, browserRan))
+	// PR-3 OAST: when the collaborator registered, promote the deterministic
+	// injection-risk candidates to active-oracle items (URL-ish params → ssrf,
+	// shell-ish params → command-injection, XML endpoints → mutating xxe).
+	// Without it this is nil and the candidates stay concern-only; plan.Merge
+	// dedups so a re-run never double-adds an item.
+	merged = plan.Merge(merged, oastProposals(surface, cfg.Targets, pol, oastClient != nil))
 	if err := w.SavePlan(merged); err != nil {
 		return err
 	}
@@ -1557,6 +1631,10 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	if alog != nil {
 		eng.SetAudit(alog)
 	}
+	// Opt-in OAST collaborator (config oast block), registered only once the
+	// plan gate has advanced so a paused execute never registers. Fail-closed
+	// nil when unconfigured or unreachable: the OOB tools then skip.
+	oastClient := buildOAST(ctx, cfg, alog)
 	// Opt-in execute browser for the gated DOM-XSS native check. nil when
 	// browser-recon is off or Chrome is absent, so run_dom_xss is simply not
 	// offered and execute proceeds without it. The browser shares the
@@ -1620,7 +1698,7 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 		netOptionsFor(cfg),
 		agent.PhaseOptions{Phase: "execute", Plan: approved, SeedTokens: seedTokens, SeedTranscript: seedTr,
 			TechProfiles: profiles, Browser: execBrowser, LoginSpec: cfg.BrowserLogin, ResetFlow: cfg.PasswordResetFlow, RegistrationFlow: cfg.RegistrationFlow, AllowDestructive: cfg.AllowDestructive,
-			RateLimitN: cfg.RateLimitAttempts,
+			RateLimitN: cfg.RateLimitAttempts, OAST: oastClient,
 			// test_session's login+logout clobbers the shared execute browser's
 			// identity; restore it afterwards via the same auth path used to first
 			// authenticate the browser, so a later run_dom_xss runs authenticated.
