@@ -39,21 +39,45 @@ Prioritised by value-per-effort. (Every deterministic check runs as a surface-dr
 Shipped as deterministic gated native checks: **security headers** (HSTS/CSP/X-Frame-Options/X-Content-Type-Options/Referrer-Policy), **cookie flags** (`Secure`/`HttpOnly`/`SameSite`, anon + authenticated), **CORS misconfiguration** — with the v1.1 residuals listed under "posture pack" below.
 - **TLS/transport (shipped 2026-12-02):** `transport-security` registered posture check — `weak-tls-version` (handshake ≤ TLS 1.1), `tls-cert-expired`/`tls-cert-not-yet-valid` (leaf validity window), and `missing-https-redirect` (is_production-gated). Residuals: cipher-suite grading, hostname/chain validation, OCSP/CRL, preload eligibility, multi-hop redirect chains, non-standard-port discovery. Design `docs/superpowers/specs/2026-12-02-tls-transport-posture-design.md`.
 
-### SSRF — A10 (whole category absent)
-Server-Side Request Forgery: a top-10 class with zero coverage. Needs safety care (SSRF probes can reach internal hosts — scope-gate the callback/target hard, use a controlled collaborator/marker, non-destructive proof only). *(Raised 2026-11-28.)*
+### SSRF — A10 (SHIPPED — Offensive-Capability wave, PR-3)
+Shipped as a **proven, collaborator-backed oracle**: `checks.CheckSSRF` (`internal/checks/ssrf.go`) injects a uniquely-marked OAST collaborator URL into URL-ish query params (url|uri|src|redirect|next|dest|host|domain|callback|return|image|feed|proxy|target|path) on discovered endpoints; proof = a DNS or HTTP interaction recorded for that exact marker → verified High. Opt-in via the `oast` config block (interactsh wire protocol, `internal/oast`); no collaborator → zero ssrf proposals (the candidates stay concern-only). Hard safety: the payload builder NEVER emits internal/link-local/metadata addresses (169.254.*, 10.*, 127.*, ::1, 192.168.*, 172.16/12, metadata hostnames — hardcoded refusal list, exhaustively tested); the internal-address timing differential stays concern-only. *(Raised 2026-11-28; shipped this wave.)*
 
 ### Authentication / session / JWT depth — A07 (core shipped; depth remains)
-Shipped: JWT forgery-replay (v1a — `alg:none`/weak-HS256/claim-tamper), session fixation + invalidation (v1b), rate-limiting login/reset/registration (v1.1a/b/c), cookie-security (posture pack). **Still open:** JWT depth (RS256→HS256 key-confusion, `kid` injection, `jti`/replay, JWKS spoofing — see the v1.1 bullet under A07 v1a below), predictable / again-valid token analysis, and OTP/MFA-verify rate-limiting (designed, needs a human safety decision — see v1.1c-OTP below). *(Raised 2026-11-28; core shipped 2026-11-29/30.)*
+Shipped: JWT forgery-replay (v1a — `alg:none`/weak-HS256/claim-tamper), session fixation + invalidation (v1b), rate-limiting login/reset/registration (v1.1a/b/c), cookie-security (posture pack), and — this wave — **RS256→HS256 key-confusion + `kid` injection** (JWT lane, PR-4). **Still open:** JWT depth (`jti`/replay, JWKS spoofing — see the v1.1 bullet under A07 v1a below), predictable / again-valid token analysis, and OTP/MFA-verify rate-limiting (designed, needs a human safety decision — see v1.1c-OTP below). *(Raised 2026-11-28; core shipped 2026-11-29/30; key-confusion + kid shipped in the Offensive-Capability wave.)*
 
 ### CSRF — state-changing forms (SHIPPED)
 `checks.CheckCSRF` + `csrfProposals` (`cmd/aipentest/phases.go`): one switch-gated, mutating active cross-origin replay proof per discovered form, with deny-by-presence token detection (`internal/checks/csrf.go`, never inspects token values) and a passive `csrfConcerns` surfacer for the browser-ran path (SameSite=None session cookie + no token). On `main`. *(Raised 2026-11-28; shipped — this entry was stale.)*
 
-### Injection breadth — A03 (partially shipped)
-Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login-bypass SQLi + DOM-XSS fragment sink (2026-12-01); a passive command-injection/XXE concern surfacer. **Still open:**
-- **Command injection — ACTIVE proof:** today only the passive concern surfacer exists; an active out-of-band canary check (needs a collaborator capability — overlaps A08 deserialization below) is the gap.
+### Injection breadth — A03 (mostly shipped)
+Shipped: SSTI, open-redirect, CRLF, NoSQL (GET active checks, 2026-11-29); login-bypass SQLi + DOM-XSS fragment sink (2026-12-01); a passive command-injection/XXE concern surfacer; and in the Offensive-Capability wave: **ACTIVE command-injection + XXE oracles** (PR-3: `checks.CheckCommandInjection`/`CheckXXE` — unique-nonce out-of-band collaborator callbacks, an exact-nonce in-band echo, in-band file-entity resolution; GET cmdi probes read-class, body/sleep-timing + all XXE mutating and destructive-gated; concern candidates promote to the active oracles when the `oast` collaborator is configured) and — same wave, PR-2 — **stored XSS + numeric/time-based/UNION SQLi families**. **Still open:**
 - **LDAP injection** (no coverage).
 - **GraphQL-specific:** introspection enabled, field-suggestion leakage — when targets use GraphQL.
-- **Deepen the basic SQLi/XSS:** error-based SQLi → boolean/time-based/UNION; reflected/DOM XSS → more sink/context coverage. *(Raised 2026-11-28; core shipped 2026-11-29/12-01.)*
+- **Deepen the basic SQLi/XSS further:** more sink/context coverage for reflected/DOM XSS.
+- **Deterministic risk-ranked injection sweep** (surface-driven floor across ALL read classes — incl. ssrf/command-injection when the collaborator is configured, budget-reserved, per-class capped): lands in PR-5 of this wave. *(Raised 2026-11-28; core shipped 2026-11-29/12-01; OAST oracles + payload families shipped in the Offensive-Capability wave.)*
+
+### OAST collaborator — interaction envelope decode (follow-up)
+Registration and polling are live-verified against reference interactsh servers
+(`/register` takes `base64(PEM)`; `/poll` takes `?id=<correlation-id>&secret=<secret-key>`).
+Those servers return interactions in an RSA/AES envelope (`{"data":...,"aes_key":...}`)
+instead of the plaintext `dns`/`http`/`smtp` arrays this build decodes, so against
+them an out-of-band proof cannot be established — `ErrEncryptedEnvelope` is surfaced
+and the check fails closed. Next step: decrypt `aes_key` with the registration RSA
+private key, then decrypt/decompress `data` (AES + gzip) into the same `pollResponse`
+shape. Until then, use a server that returns plaintext interactions.
+
+### Engine — first-hop Location capture for redirect payload variants
+`\/\/marker` and literal-tab open-redirect payloads cannot be proven through
+`httpengine`: Go resolves `\/\/marker` to a same-host path (in scope, so the engine
+follows it and the 3xx `Location` is lost), and a literal-tab `Location` fails Go's
+header parse. Inferring the hit from the final URL is ambiguous with the hardened
+`Location: "/" + next` pattern, so it is deliberately not reported. Next step: capture
+the FIRST-HOP `Location` in the engine even when the redirect is in-scope and followed,
+which makes both variants provable under the existing host==marker oracle.
+
+### OAST probe cost — budget reservation
+GET command-injection sends up to 16 target probes plus one full `wait` window per
+item, and up to 20 promoted items per class, with no budget reservation (the sweep in
+the same wave reserves budget; the per-item OOB cost is still unbounded across items).
 
 ### Product / operational (not vuln classes)
 - **Finding dedup / correlation across sources:** nuclei + native checks + browser could report the same issue three ways; no cross-source merge/correlation today.
@@ -94,7 +118,7 @@ v1a ships **JWT forgery-replay**: a hand-rolled JWT codec (alg:none / weak-HS256
 
 - **v1a limitation — only the first JWT account is tested.** Discover proposes ONE `jwt-forgery` item and `actingJWT` replays the first JWT account's credential; multiple JWT accounts aren't each tested. v1.1 if multi-identity JWT coverage is wanted.
 - **v1a micro — double URL parse** in `jwtForgeryTarget`/`resolveEndpoint` (negligible; discover-phase only).
-- **v1.1 — JWT depth:** RS256→HS256 key-confusion (needs the RSA public key), `kid` injection, `jti`/replay, JWKS spoofing; replay a JWT carried in a cookie as well as the header where both are in use.
+- **v1.1 — JWT depth:** ~~RS256→HS256 key-confusion (needs the RSA public key), `kid` injection~~ — **SHIPPED in the Offensive-Capability wave (PR-4, `jwt_public_key` config + JWKS-mined key confusion + `kid`→/dev/null and in-scope-asset resign)**; still open: `jti`/replay, JWKS spoofing; replay a JWT carried in a cookie as well as the header where both are in use.
 
 ### A07 v1b — Session-lifecycle (own spec, next)
 Session **fixation** + **invalidation** on a new browser **login-replay primitive** (reuse `browserrecon.Login`; add pre-login capture + logout). Gated as ordinary execute tools needing an approved plan item but **NOT** `allow_destructive`; allowed on production (benign authorized login with the engagement's own creds). Session-cookie flags stay posture's job (identify the session cookie via anonymous set-diff). Design: `docs/superpowers/specs/2026-11-29-a07-auth-design.md`.

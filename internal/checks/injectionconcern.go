@@ -12,13 +12,17 @@ import (
 
 	"github.com/cntunglam/rat/internal/finding"
 	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/recon"
 )
 
-// Concern classes. These are PASSIVE, concern-only classes: their active proof
-// would mean executing code (command injection) or disclosing files (XXE), so
-// the engine never sends a payload for them. They are NOT in plan.readClasses
-// and have no active test tool — the surfacer only flags review candidates.
+// Concern classes. These are PASSIVE, concern-only classes BY DEFAULT: the
+// surfacer never sends a payload for them, it only flags review candidates.
+// Since the OAST wave an active, deterministic oracle exists for both
+// (CheckCommandInjection / CheckXXE, plus CheckSSRF for the URL-ish parameter
+// signals); PromotedOracleItems routes candidates to those oracles ONLY when
+// the collaborator prerequisite exists, and unprovable variants keep surfacing
+// as concerns exactly as before.
 const (
 	// ClassCommandInjection marks a command-injection review candidate.
 	ClassCommandInjection = "command-injection"
@@ -128,13 +132,7 @@ func InjectionConcernCandidates(surface recon.Surface) []ConcernCandidate {
 
 	// XXE: a host whose captured response Content-Type is XML/SOAP (not HTML).
 	for host, sig := range surface.Signals {
-		ctRaw, _ := headerValue(sig.Headers, "Content-Type")
-		ct := strings.ToLower(ctRaw)
-		media := strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])
-		if media == "" || strings.Contains(media, "html") { // excludes text/html and application/xhtml+xml
-			continue
-		}
-		if strings.Contains(media, "xml") || strings.Contains(media, "soap") {
+		if media := xmlContentTypeMedia(sig); media != "" {
 			add(host, ClassXXE, "content-type="+media)
 		}
 	}
@@ -377,4 +375,152 @@ func capLen(s string, n int) string {
 		return string(r[:n])
 	}
 	return s
+}
+
+// ---- concern -> oracle promotion (PR-3 OAST wave) ----
+
+// maxPromotedPerClass caps how many plan items one promoted class contributes
+// per run, mirroring the deterministic-sweep per-class cap. The endpoints are
+// visited in sorted order, so which candidates make the cap is deterministic.
+const maxPromotedPerClass = 20
+
+// PromotedOracleItems routes the deterministic injection-risk candidates to
+// ACTIVE oracle plan items when the wave's prerequisite exists: the OAST
+// collaborator is configured (oastEnabled). It returns nil otherwise, so with
+// no collaborator the same candidates keep surfacing as passive concerns only —
+// SurfaceInjectionConcerns and InjectionConcernCandidates are untouched by the
+// promotion and stay byte-identical.
+//
+// Promotion is per-family:
+//   - ssrf: one item per URL-ish query parameter (ssrfParamNames) on a
+//     discovered endpoint — proven out-of-band via the collaborator.
+//   - command-injection: one item per shell-ish query parameter
+//     (cmdiParamNames) on a discovered endpoint — proven via unique-nonce
+//     collaborator callbacks or the exact-nonce echo.
+//   - xxe: one MUTATING item per endpoint observed serving/accepting XML
+//     (.xml extension, ?wsdl, a soap path token — content-type mining) and
+//     per configured target whose captured response Content-Type is XML/SOAP.
+//     Being mutating, an xxe item is never auto-approved: it runs only under
+//     allow_destructive with an explicit approval.
+//
+// Items are proposed (StatusProposed), carry fresh IDs, and are deduped on
+// (class, canonical target, param) before plan.Merge sees them.
+func PromotedOracleItems(surface recon.Surface, targets []string, oastEnabled bool) []plan.Item {
+	if !oastEnabled {
+		return nil
+	}
+	bases := make([]*url.URL, 0, len(targets))
+	for _, t := range targets {
+		if b := parseBase(t); b != nil {
+			bases = append(bases, b)
+		}
+	}
+
+	var items []plan.Item
+	counts := map[string]int{}
+	seen := map[string]bool{}
+	add := func(class, target, param, rationale string) {
+		key := plan.CanonClass(class) + "\x00" + plan.CanonTarget(target) + "\x00" + param
+		if seen[key] || counts[class] >= maxPromotedPerClass {
+			return
+		}
+		seen[key] = true
+		counts[class]++
+		items = append(items, plan.Item{
+			ID:        plan.NewID(),
+			Class:     class,
+			Target:    target,
+			Param:     param,
+			Rationale: rationale,
+			Mutating:  plan.Classify(class, "GET"), // xxe stays mutating; ssrf/command-injection are read classes
+			Status:    plan.StatusProposed,
+		})
+	}
+
+	// Endpoint-shaped candidates, visited in sorted order for determinism.
+	endpoints := append([]string(nil), surface.Endpoints...)
+	sort.Strings(endpoints)
+	seenAbs := map[string]bool{}
+	for _, ep := range endpoints {
+		u := parseEndpoint(ep)
+		var absolutes []*url.URL
+		if u.Scheme != "" && u.Host != "" {
+			absolutes = append(absolutes, u)
+		} else {
+			for _, base := range bases {
+				absolutes = append(absolutes, base.ResolveReference(u))
+			}
+		}
+		for _, au := range absolutes {
+			abs := au.String()
+			if seenAbs[abs] {
+				continue
+			}
+			seenAbs[abs] = true
+
+			names := sortedQueryNames(au)
+			for _, name := range names {
+				if SSRFParamNames(name) {
+					add(ClassSSRF, abs, name, fmt.Sprintf("URL-ish parameter %q on a discovered endpoint: server-side fetch is provable out-of-band via the configured OAST collaborator", name))
+				}
+				if cmdiParamNames[strings.ToLower(name)] {
+					add(ClassCommandInjection, abs, name, fmt.Sprintf("parameter %q commonly feeds an OS command: provable via unique-nonce collaborator callbacks or an exact-nonce echo", name))
+				}
+			}
+			// XXE endpoint shapes: .xml extension, ?wsdl, or a soap path token.
+			if strings.ToLower(path.Ext(au.Path)) == ".xml" || au.Query().Has("wsdl") || hasPathToken(au.Path, "soap") {
+				add(ClassXXE, abs, "", "endpoint observed serving/accepting XML: provable via file-entity resolution or a collaborator DTD fetch")
+			}
+		}
+	}
+
+	// Content-type mining: a host whose captured response Content-Type is
+	// XML/SOAP promotes the configured target(s) on that host.
+	hosts := make([]string, 0, len(surface.Signals))
+	for host := range surface.Signals {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+	for _, host := range hosts {
+		media := xmlContentTypeMedia(surface.Signals[host])
+		if media == "" {
+			continue
+		}
+		for _, t := range targets {
+			tu := parseEndpoint(t)
+			if !strings.EqualFold(tu.Host, host) {
+				continue
+			}
+			add(ClassXXE, t, "", fmt.Sprintf("host observed serving %s responses: XML endpoints on it are provable via file-entity resolution or a collaborator DTD fetch", media))
+		}
+	}
+	return items
+}
+
+// hasPathToken reports whether p contains tok as a whole path token (same
+// tokenization as the concern miner, so /shipping never trips soap-look-alikes).
+func hasPathToken(p, tok string) bool {
+	for _, t := range pathTokens(strings.ToLower(p)) {
+		if t == tok {
+			return true
+		}
+	}
+	return false
+}
+
+// xmlContentTypeMedia returns the XML/SOAP media type of a host signal's
+// captured Content-Type header ("" when absent, HTML — which excludes
+// application/xhtml+xml — or non-XML). Shared by the concern miner and the
+// promotion so both read the signal identically.
+func xmlContentTypeMedia(sig recon.HostSignals) string {
+	ctRaw, _ := headerValue(sig.Headers, "Content-Type")
+	ct := strings.ToLower(ctRaw)
+	media := strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])
+	if media == "" || strings.Contains(media, "html") {
+		return ""
+	}
+	if strings.Contains(media, "xml") || strings.Contains(media, "soap") {
+		return media
+	}
+	return ""
 }
