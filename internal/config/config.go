@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -125,6 +127,15 @@ type Engagement struct {
 	// a missing rate limit / anti-automation brake. Zero (or unset) resolves to
 	// DefaultRateLimitAttempts in applyDefaults.
 	RateLimitAttempts int `yaml:"rate_limit_attempts"`
+
+	// JWTPublicKey optionally supplies the target's public key to the
+	// switch-gated jwt-forgery check for its RS256->HS256 key-confusion forgery:
+	// either inline PEM text or a `file://` path to a PEM file. It is resolved and
+	// validated at Load (see ParsePublicKeyPEM) so a typo is a clear config error
+	// instead of a silently skipped forgery. Empty (the default) means no
+	// configured key source; the check then relies only on the JWKS it can mine in
+	// scope. It holds a PUBLIC key (no secret), so it is not masked.
+	JWTPublicKey string `yaml:"jwt_public_key,omitempty"`
 }
 
 // VerifierHuman and VerifierModel are the accepted values for Engagement.Verifier.
@@ -400,8 +411,60 @@ func (e *Engagement) validate() error {
 	if err := validateBrowserLogin(e.BrowserLogin); err != nil {
 		return err
 	}
+	// jwt_public_key is optional, but when set it must resolve to a public key
+	// NOW: an unusable key would otherwise cost the key-confusion forgery its
+	// only configured key source at execute time, with no error anywhere.
+	if strings.TrimSpace(e.JWTPublicKey) != "" {
+		if _, err := ParsePublicKeyPEM(e.JWTPublicKey); err != nil {
+			return fmt.Errorf("jwt_public_key is not usable: %w", err)
+		}
+	}
 	return nil
 }
+
+// ParsePublicKeyPEM resolves raw — inline PEM text, or a `file://` path to a PEM
+// file — into the PEM bytes of a public key, checking that they really are one.
+// The bytes are returned VERBATIM (a `file://` source yields the file's exact
+// bytes, an inline source the config value's exact bytes): the JWT key-confusion
+// forgery signs with them as an HMAC key, so re-encoding or trimming them here
+// would make the forgery differ from what a verifier reads.
+//
+// It reports a clear error for an empty value, a `file://` reference with no
+// path or an unreadable file, text holding no PEM block, and a PEM block that is
+// neither a PKIX ("PUBLIC KEY", any algorithm) nor a PKCS#1 ("RSA PUBLIC KEY")
+// public key — so a pasted private key or certificate is refused by name.
+func ParsePublicKeyPEM(raw string) ([]byte, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, errors.New("no key given: expected inline PEM text or a file:// path to a PEM file")
+	}
+	pemBytes := []byte(raw)
+	if ref, ok := strings.CutPrefix(strings.TrimSpace(raw), fileScheme); ok {
+		path := strings.TrimSpace(ref)
+		if path == "" {
+			return nil, errors.New(`file:// reference has no path: expected e.g. file:///etc/keys/jwt.pem`)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read key file %q: %w", path, err)
+		}
+		pemBytes = b
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, errors.New(`no PEM block found: expected a "-----BEGIN PUBLIC KEY-----" (or "RSA PUBLIC KEY") block, or a file:// path to one`)
+	}
+	if _, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+		return pemBytes, nil
+	}
+	if _, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
+		return pemBytes, nil
+	}
+	return nil, fmt.Errorf("PEM block %q is not a public key: expected a PKIX (\"PUBLIC KEY\") or PKCS#1 (\"RSA PUBLIC KEY\") block", block.Type)
+}
+
+// fileScheme is the URL scheme ParsePublicKeyPEM accepts for a key held in a
+// file rather than inline in the config.
+const fileScheme = "file://"
 
 // validateBrowserLogin checks the structural completeness of the browser login
 // flow. An empty method defaults to password and needs nothing new; otp requires

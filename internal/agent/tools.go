@@ -1078,7 +1078,7 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if ref := a.executeGate(jwtForgeryClass, args.Target, ""); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckJWTForgery(ctx, a.eng, args.Target, realToken, loc)
+		f, err := checks.CheckJWTForgery(ctx, a.eng, args.Target, realToken, loc, checks.PublicKeyRef(a.jwtPublicKey))
 		if err != nil {
 			return "", err
 		}

@@ -1620,7 +1620,7 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 		netOptionsFor(cfg),
 		agent.PhaseOptions{Phase: "execute", Plan: approved, SeedTokens: seedTokens, SeedTranscript: seedTr,
 			TechProfiles: profiles, Browser: execBrowser, LoginSpec: cfg.BrowserLogin, ResetFlow: cfg.PasswordResetFlow, RegistrationFlow: cfg.RegistrationFlow, AllowDestructive: cfg.AllowDestructive,
-			RateLimitN: cfg.RateLimitAttempts,
+			RateLimitN: cfg.RateLimitAttempts, JWTPublicKey: cfg.JWTPublicKey,
 			// test_session's login+logout clobbers the shared execute browser's
 			// identity; restore it afterwards via the same auth path used to first
 			// authenticate the browser, so a later run_dom_xss runs authenticated.

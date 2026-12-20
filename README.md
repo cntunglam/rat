@@ -52,9 +52,9 @@ rat ships deterministic checks across the common web-app risk classes:
 - **Access control / IDOR** — cross-account object reads, missing authorization.
 - **Injection** — SQL (including login bypass), NoSQL, SSTI, CRLF, open
   redirect, plus command-injection/XXE *concerns*.
-- **Auth & session** — JWT inspection and forgery (alg confusion, HS256 crack),
-  session lifecycle, rate-limit / anti-automation gaps (login, password reset,
-  registration).
+- **Auth & session** — JWT inspection and forgery (alg:none, HS256 crack,
+  RS256→HS256 key confusion, `kid` injection), session lifecycle, rate-limit /
+  anti-automation gaps (login, password reset, registration).
 - **Client-side** — reflected / stored / DOM XSS, CSRF, Subresource Integrity.
 - **Exposure** — exposed admin/debug/metrics endpoints, `.git` / `.env` leaks,
   secrets in frontend JavaScript and in source.

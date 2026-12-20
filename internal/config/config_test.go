@@ -1,6 +1,12 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -426,4 +432,155 @@ func TestLoginSpec_PasswordlessNeverPrintsCredentials(t *testing.T) {
 		require.Contains(t, s, "magic_link")
 		require.Contains(t, s, "{code}")
 	}
+}
+
+// --- jwt_public_key (JWT key-confusion key source) ---------------------------
+
+// testPublicKeyPEM returns a PKIX ("PUBLIC KEY") PEM encoding of a fresh RSA
+// public key: the form an operator pastes into jwt_public_key.
+func testPublicKeyPEM(t *testing.T) []byte {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+}
+
+// writeJWTPublicKeyEngagement writes an otherwise-valid engagement whose
+// jwt_public_key is value (rendered as a YAML double-quoted scalar, so a
+// multi-line PEM keeps its newlines) and returns the config path.
+func writeJWTPublicKeyEngagement(t *testing.T, value string) string {
+	t.Helper()
+	body := "name: jwt-key-test\ntargets:\n  - https://app.example.com" +
+		"\nscope:\n  in_scope:\n    - app.example.com" +
+		"\naccounts:\n  - {id: a, role: user, bearer_token: x}\n  - {id: b, role: user, bearer_token: y}" +
+		"\nauthorization_ack: true\nbudgets:\n  max_requests: 10\n" +
+		"jwt_public_key: " + fmt.Sprintf("%q", value) + "\n"
+	p := filepath.Join(t.TempDir(), "e.yaml")
+	require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+	return p
+}
+
+// jwt_public_key is optional: omitted (or blank) is valid and means "no
+// configured key source" for the key-confusion forgery.
+func TestConfig_JWTPublicKeyOptional(t *testing.T) {
+	require.NoError(t, targetsBase("https://app.example.com").validate())
+
+	e, err := Load("testdata/valid.yaml")
+	require.NoError(t, err)
+	require.Empty(t, e.JWTPublicKey, "an omitted jwt_public_key must stay empty")
+
+	blank := targetsBase("https://app.example.com")
+	blank.JWTPublicKey = "   "
+	require.NoError(t, blank.validate(), "a blank value is the same as unset")
+}
+
+// An inline PEM is accepted at Load and its bytes are returned VERBATIM: the
+// key-confusion forgery signs with exactly these bytes, so any re-encoding here
+// would make the forgery differ from what a verifier reads.
+func TestConfig_JWTPublicKeyInlinePEM(t *testing.T) {
+	pemBytes := testPublicKeyPEM(t)
+	e := targetsBase("https://app.example.com")
+	e.JWTPublicKey = string(pemBytes)
+	require.NoError(t, e.validate())
+
+	loaded, err := Load(writeJWTPublicKeyEngagement(t, string(pemBytes)))
+	require.NoError(t, err)
+	require.Equal(t, string(pemBytes), loaded.JWTPublicKey, "the value must survive Load unchanged")
+
+	got, err := ParsePublicKeyPEM(loaded.JWTPublicKey)
+	require.NoError(t, err)
+	require.Equal(t, pemBytes, got, "the PEM bytes must be returned verbatim")
+}
+
+// A file:// reference is read at Load, and the FILE's exact bytes (trailing
+// newline included) are what the check forges with.
+func TestConfig_JWTPublicKeyFileRef(t *testing.T) {
+	pemBytes := testPublicKeyPEM(t)
+	path := filepath.Join(t.TempDir(), "jwt.pem")
+	require.NoError(t, os.WriteFile(path, pemBytes, 0o600))
+
+	loaded, err := Load(writeJWTPublicKeyEngagement(t, "file://"+path))
+	require.NoError(t, err)
+	require.Equal(t, "file://"+path, loaded.JWTPublicKey, "Load keeps the reference; the check resolves it")
+
+	got, err := ParsePublicKeyPEM(loaded.JWTPublicKey)
+	require.NoError(t, err)
+	require.Equal(t, pemBytes, got)
+}
+
+// A malformed key is a CLEAR config error at Load — naming jwt_public_key and
+// what is wrong with it — never a silent no-op at execute time.
+func TestConfig_JWTPublicKeyMalformedRejected(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+	privatePEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	garbagePEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("not a DER public key")})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")})
+
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "not PEM", value: "ssh-rsa AAAAB3NzaC1yc2E", want: "no PEM block"},
+		{name: "private key", value: string(privatePEM), want: "not a public key"},
+		{name: "garbage DER", value: string(garbagePEM), want: "not a public key"},
+		{name: "certificate", value: string(certPEM), want: "not a public key"},
+		{name: "missing file", value: "file:///nonexistent-rat-test/jwt.pem", want: "read key file"},
+		{name: "pathless file ref", value: "file://", want: "no path"},
+		{name: "directory as file", value: "file://" + t.TempDir(), want: "read key file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := targetsBase("https://app.example.com")
+			e.JWTPublicKey = tc.value
+			require.ErrorContains(t, e.validate(), "jwt_public_key")
+			require.ErrorContains(t, e.validate(), tc.want)
+
+			_, err := Load(writeJWTPublicKeyEngagement(t, tc.value))
+			require.ErrorContains(t, err, "jwt_public_key")
+		})
+	}
+}
+
+// ParsePublicKeyPEM accepts the public-key forms a JWKS-less target may hand
+// out — PKIX ("PUBLIC KEY", any algorithm) and PKCS#1 ("RSA PUBLIC KEY") — and
+// refuses everything else by name.
+func TestParsePublicKeyPEM(t *testing.T) {
+	pkix := testPublicKeyPEM(t)
+	got, err := ParsePublicKeyPEM(string(pkix))
+	require.NoError(t, err)
+	require.Equal(t, pkix, got)
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	pkcs1 := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(&priv.PublicKey)})
+	got, err = ParsePublicKeyPEM(string(pkcs1))
+	require.NoError(t, err, "a PKCS#1 RSA PUBLIC KEY block is a public key")
+	require.Equal(t, pkcs1, got)
+
+	// PKIX covers non-RSA keys too: the key-confusion forgery only needs the
+	// bytes, not the algorithm.
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ecDER, err := x509.MarshalPKIXPublicKey(&ec.PublicKey)
+	require.NoError(t, err)
+	_, err = ParsePublicKeyPEM(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecDER})))
+	require.NoError(t, err)
+
+	// Surrounding whitespace is part of the value and is returned as-is: a key
+	// file's trailing newline is exactly what a verifier reading that file HMACs
+	// with, so normalising it here would break the forgery.
+	padded := string(pkix) + "\n\n"
+	got, err = ParsePublicKeyPEM(padded)
+	require.NoError(t, err)
+	require.Equal(t, []byte(padded), got, "the bytes are returned verbatim, never normalised")
+
+	_, err = ParsePublicKeyPEM("")
+	require.ErrorContains(t, err, "no key given")
+	_, err = ParsePublicKeyPEM("   ")
+	require.ErrorContains(t, err, "no key given")
 }
