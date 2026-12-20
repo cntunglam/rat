@@ -23,7 +23,14 @@ import (
 // (the injected `<marker>` became a real element). Escaped reflection, non-reflection and non-HTML content types yield
 // nil, nil. A baseline fetch of the original value confirms the marker is not
 // already present. Engine errors are returned to the caller.
-func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
+//
+// accountID selects the acting identity for every probe: empty sends them all
+// anonymously (eng.DoAnonymous — byte-identical to the historical anonymous-only
+// behavior); a non-empty id sends them all as that configured account (eng.Do).
+// The oracle never picks a fallback identity and never retries across
+// identities: the 401-retry with the primary account lives in the tool dispatch
+// layer (internal/agent).
+func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, param, accountID string) (*finding.Finding, error) {
 	if param == "" {
 		return nil, errors.New("CheckReflectedXSS requires a non-empty param")
 	}
@@ -43,7 +50,7 @@ func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, para
 		q.Set(param, value)
 		pu := *u
 		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
+		ev, err := injectDo(ctx, eng, accountID, httpengine.Request{Method: "GET", URL: pu.String()})
 		if err != nil {
 			return ev, fmt.Errorf("probe %s on %s: %w", param, rawURL, err)
 		}
@@ -68,7 +75,7 @@ func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, para
 		return nil, nil
 	}
 	ev.Note = appendNote(ev.Note, "HTML tokenization of the response shows the injected <marker> became a real start tag (un-escaped reflection in element context)")
-	return &finding.Finding{
+	f := &finding.Finding{
 		Title:       fmt.Sprintf("Reflected XSS in parameter %q", param),
 		Class:       "reflected-xss",
 		Severity:    "medium",
@@ -76,7 +83,9 @@ func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, para
 		Consequence: fmt.Sprintf("Input in the %q parameter is reflected into an HTML response without escaping, so an attacker can craft a link that runs script in a victim's browser session.", param),
 		Remediation: "Contextually HTML-encode all user-controlled output (or use an auto-escaping template engine), validate input, and add a restrictive Content-Security-Policy.",
 		Evidence:    []finding.Evidence{ev},
-	}, nil
+	}
+	noteAccountIdentity(f, accountID)
+	return f, nil
 }
 
 // hasMarkerStartTag reports whether body tokenizes to a start tag whose name

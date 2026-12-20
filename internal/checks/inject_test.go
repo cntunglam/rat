@@ -36,7 +36,7 @@ func TestSSTI_BodyFieldInjection(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "<p>Hello %s</p>", tmpl)
 	})
 
-	f, err := CheckSSTIBody(context.Background(), eng, base+"/search", "q", "POST")
+	f, err := CheckSSTIBody(context.Background(), eng, base+"/search", "q", "POST", "")
 	require.NoError(t, err)
 	assert.Equal(t, "ssti", f.Class)
 	assert.Equal(t, "high", f.Severity)
@@ -75,7 +75,7 @@ func TestNoSQLi_BodyFieldInjection(t *testing.T) {
 		_, _ = w.Write([]byte("<p>Invalid credentials</p>"))
 	})
 
-	f, err := CheckNoSQLiBody(context.Background(), eng, base+"/session", "user", "POST")
+	f, err := CheckNoSQLiBody(context.Background(), eng, base+"/session", "user", "POST", "")
 	require.NoError(t, err)
 	assert.Equal(t, "nosql-injection", f.Class)
 	assert.Equal(t, "high", f.Severity)
@@ -111,7 +111,7 @@ func TestSQLi_BodyFieldInjection(t *testing.T) {
 		_, _ = w.Write([]byte("<p>Login form</p>"))
 	})
 
-	f, err := CheckSQLiBody(context.Background(), eng, base+"/session", "user", "POST")
+	f, err := CheckSQLiBody(context.Background(), eng, base+"/session", "user", "POST", "")
 	require.NoError(t, err)
 	require.NotNil(t, f)
 	assert.Equal(t, "sql-injection", f.Class)
@@ -145,20 +145,20 @@ func TestBodyInjection_AuthGatedBaselineWarnsAndRedacts(t *testing.T) {
 	}
 
 	// NoSQLi body: warns, names the endpoint, and redacts the token.
-	outN := capture(func() { _, _ = CheckNoSQLiBody(context.Background(), eng, rawURL, "user", "POST") })
+	outN := capture(func() { _, _ = CheckNoSQLiBody(context.Background(), eng, rawURL, "user", "POST", "") })
 	assert.Contains(t, outN, "body injection:", "the NoSQLi body variant must emit the visibility warning")
 	assert.Contains(t, outN, "NOT tested")
 	assert.NotContains(t, outN, "supersecret", "the warning must not leak the query token")
 
 	// SQLi body: same warning.
-	outS := capture(func() { _, _ = CheckSQLiBody(context.Background(), eng, rawURL, "user", "POST") })
+	outS := capture(func() { _, _ = CheckSQLiBody(context.Background(), eng, rawURL, "user", "POST", "") })
 	assert.Contains(t, outS, "body injection:", "the SQLi body variant must emit the visibility warning")
 	assert.NotContains(t, outS, "supersecret")
 
 	// GET variants stay silent (their baseline is not the stated login surface).
-	outGetN := capture(func() { _, _ = CheckNoSQLi(context.Background(), eng, rawURL, "user") })
+	outGetN := capture(func() { _, _ = CheckNoSQLi(context.Background(), eng, rawURL, "user", "") })
 	assert.NotContains(t, outGetN, "body injection:", "the NoSQLi GET variant must stay silent")
-	outGetS := capture(func() { _, _ = CheckSQLi(context.Background(), eng, rawURL, "user") })
+	outGetS := capture(func() { _, _ = CheckSQLi(context.Background(), eng, rawURL, "user", "") })
 	assert.NotContains(t, outGetS, "body injection:", "the SQLi GET variant must stay silent")
 }
 
@@ -173,7 +173,7 @@ func TestNoSQLiBody_SingleCleanField(t *testing.T) {
 		_, _ = w.Write([]byte("<p>ok</p>"))
 	})
 	// The URL carries extra query params that must NOT bleed into the POST body.
-	_, _ = CheckNoSQLiBody(context.Background(), eng, base+"/session?returnTo=/admin&lang=en", "user", "POST")
+	_, _ = CheckNoSQLiBody(context.Background(), eng, base+"/session?returnTo=/admin&lang=en", "user", "POST", "")
 
 	require.NotEmpty(t, bodies)
 	for _, b := range bodies {

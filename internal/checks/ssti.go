@@ -31,28 +31,35 @@ import (
 // Either delimiter firing counts.
 //
 // The returned Finding's zero value (Class=="") means no hit. A non-nil error is
-// an engine/transport failure only; an auth failure on the baseline or a probe
-// is treated as no signal, not an error.
-func CheckSSTI(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
-	return checkSSTIAt(ctx, eng, rawURL, param, "GET")
+// an engine/transport failure, or an auth failure on the baseline probe returned
+// wrapped as httpengine.ErrAuthFailed so the tool dispatch layer can decide to
+// retry as a configured account; an auth failure on a later probe is treated as
+// no signal, not an error.
+//
+// accountID selects the acting identity for every probe: empty sends them all
+// anonymously (eng.DoAnonymous — byte-identical to the historical anonymous-only
+// behavior); a non-empty id sends them all as that configured account (eng.Do).
+// The oracle never picks a fallback identity and never retries across identities.
+func CheckSSTI(ctx context.Context, eng *httpengine.Engine, rawURL, param, accountID string) (finding.Finding, error) {
+	return checkSSTIAt(ctx, eng, rawURL, param, "GET", accountID)
 }
 
 // CheckSSTIBody probes a BODY form field (field) of rawURL for server-side
 // template injection, submitting the canary as an application/x-www-form-
 // urlencoded body with the given method (the login/search POST case). It runs
 // the exact same arithmetic-evaluation detector as CheckSSTI; only the injection
-// location differs. Because it issues a non-GET request it is destructive-capable
-// and must only be called behind the allow_destructive gate with an approved
-// mutating plan item.
-func CheckSSTIBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method string) (finding.Finding, error) {
-	return checkSSTIAt(ctx, eng, rawURL, field, method)
+// location differs. accountID selects the acting identity exactly as in CheckSSTI.
+// Because it issues a non-GET request it is destructive-capable and must only be
+// called behind the allow_destructive gate with an approved mutating plan item.
+func CheckSSTIBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method, accountID string) (finding.Finding, error) {
+	return checkSSTIAt(ctx, eng, rawURL, field, method, accountID)
 }
 
 // checkSSTIAt is the shared SSTI core. method selects the injection location:
 // GET (empty/"GET") injects param into the query string; any other method
-// injects it into a urlencoded body (see inject.go). The detector below is
-// identical for both.
-func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method string) (finding.Finding, error) {
+// injects it into a urlencoded body (see inject.go). accountID selects the
+// acting identity (see CheckSSTI). The detector below is identical for both.
+func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method, accountID string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckSSTI requires a non-empty param")
 	}
@@ -78,7 +85,7 @@ func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		} else {
 			fields = url.Values{param: {value}}
 		}
-		ev, err := eng.DoAnonymous(ctx, injectProbe(u, method, fields))
+		ev, err := injectDo(ctx, eng, accountID, injectProbe(u, method, fields))
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil
@@ -93,7 +100,10 @@ func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		return finding.Finding{}, err
 	}
 	if !ok {
-		return finding.Finding{}, nil // baseline auth failure: no signal
+		// Surface the baseline auth failure (wrapped) so the tool dispatch layer
+		// can retry the probe as a configured account; dispatch degrades a
+		// residual auth failure back to "no signal".
+		return finding.Finding{}, fmt.Errorf("baseline fetch of %s failed authentication: %w", rawURL, httpengine.ErrAuthFailed)
 	}
 	// If the product already appears in the baseline, an evaluated product cannot
 	// be attributed to the injection — bail out conservatively.
@@ -117,7 +127,9 @@ func checkSSTIAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 			ev.Note = appendNote(ev.Note, fmt.Sprintf(
 				"the template expression %s was evaluated server-side to its product %s (absent from the baseline; the literal expression was not reflected)",
 				payload, product))
-			return sstiFinding(rawURL, param, ev), nil
+			f := sstiFinding(rawURL, param, ev)
+			noteAccountIdentity(&f, accountID)
+			return f, nil
 		}
 	}
 	return finding.Finding{}, nil

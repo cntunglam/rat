@@ -27,12 +27,29 @@ import (
 // (test_sqli / test_ssti / test_nosqli). Beyond the GET query-param path (url +
 // param) it exposes an OPTIONAL body/mutating injection location: a non-GET
 // method plus a form field. A non-GET method is destructive-capable and is gated
-// on allow_destructive plus an approved mutating plan item in dispatch.
+// on allow_destructive plus an approved mutating plan item in dispatch. It also
+// exposes the OPTIONAL authenticated-injection account argument (accountArgSchema).
 const injectionSchema = `{"type":"object","properties":{` +
 	`"url":{"type":"string"},` +
 	`"param":{"type":"string","description":"Query-parameter name to inject (GET path)."},` +
 	`"method":{"type":"string","description":"HTTP method. Omit or GET for the non-destructive query-param probe. A non-GET method (e.g. POST) injects into a form BODY field and is destructive-capable: it runs only when allow_destructive is enabled AND an approved mutating plan item covers it."},` +
-	`"field":{"type":"string","description":"Body form-field name to inject when method is non-GET (defaults to param)."}` +
+	`"field":{"type":"string","description":"Body form-field name to inject when method is non-GET (defaults to param)."},` +
+	accountArgSchema +
+	`},"required":["url","param"]}`
+
+// accountArgSchema is the optional authenticated-injection argument shared by
+// the injection tool schemas (test_sqli / test_reflected_xss / test_ssti /
+// test_open_redirect / test_crlf / test_nosqli). The id must name a configured
+// account: dispatch refuses an unknown id with a tool error naming the
+// configured ids and never falls back to a guess. Omitting it keeps the
+// anonymous default.
+const accountArgSchema = `"account":{"type":"string","description":"Configured account id to send the probes as (authenticated injection); omit for the anonymous default. An unknown id is refused with the list of configured account ids, never guessed."}`
+
+// paramOnlySchema is the JSON schema of the GET-only injection tools
+// (test_reflected_xss / test_open_redirect / test_crlf): a url plus the query
+// parameter to inject, and the optional account argument.
+const paramOnlySchema = `{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"},` +
+	accountArgSchema +
 	`},"required":["url","param"]}`
 
 func toolDefs() []llm.ToolDef {
@@ -46,17 +63,17 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(`{"type":"object","properties":{"owner_id":{"type":"string"},"other_id":{"type":"string"},"url":{"type":"string"}},"required":["owner_id","other_id","url"]}`)},
 		{Name: "test_unauthenticated_access", Description: "Fetch a resource with no credentials; reports a finding if it is served.",
 			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`)},
-		{Name: "test_sqli", Description: "Test an injection point for SQL injection. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login/search body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
+		{Name: "test_sqli", Description: "Test an injection point for SQL injection. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login/search body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
 			Schema: obj(injectionSchema)},
-		{Name: "test_reflected_xss", Description: "Test a URL query parameter for reflected XSS (non-destructive, GET-only).",
-			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
-		{Name: "test_ssti", Description: "Test an injection point for server-side template injection. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
+		{Name: "test_reflected_xss", Description: "Test a URL query parameter for reflected XSS (non-destructive, GET-only). Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(paramOnlySchema)},
+		{Name: "test_ssti", Description: "Test an injection point for server-side template injection. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
 			Schema: obj(injectionSchema)},
-		{Name: "test_open_redirect", Description: "Test a URL query parameter for an open redirect (non-destructive, GET-only; the injected off-scope target is never followed).",
-			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
-		{Name: "test_crlf", Description: "Test a URL query parameter for CRLF injection / HTTP response splitting (non-destructive, GET-only).",
-			Schema: obj(`{"type":"object","properties":{"url":{"type":"string"},"param":{"type":"string"}},"required":["url","param"]}`)},
-		{Name: "test_nosqli", Description: "Test an injection point for NoSQL (operator) injection; the location is sent as a Mongo-style $ne operator object. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it.",
+		{Name: "test_open_redirect", Description: "Test a URL query parameter for an open redirect (non-destructive, GET-only; the injected off-scope target is never followed). Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(paramOnlySchema)},
+		{Name: "test_crlf", Description: "Test a URL query parameter for CRLF injection / HTTP response splitting (non-destructive, GET-only). Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(paramOnlySchema)},
+		{Name: "test_nosqli", Description: "Test an injection point for NoSQL (operator) injection; the location is sent as a Mongo-style $ne operator object. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
 			Schema: obj(injectionSchema)},
 		{Name: "test_jwt", Description: "Test whether the target accepts a FORGED JWT (authentication bypass / privilege escalation). It sends only safe GET probes, using the acting account's own JWT credential as the oracle. DESTRUCTIVE-CAPABLE: it runs only when allow_destructive is enabled AND an approved jwt-forgery plan item covers the target; the vulnerability class is fixed to jwt-forgery regardless of any class/method argument.",
 			Schema: obj(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}`)},
@@ -505,6 +522,70 @@ func injectLocation(param, field, method string) (loc string, body bool) {
 	return loc, !isIdempotentMethod(method)
 }
 
+// injectionAccount validates the optional account argument of the injection
+// tools: empty means anonymous (the historical default); a non-empty id must
+// name one of the configured accounts. An unknown id is a tool error naming the
+// configured ids, so dispatch never guesses a fallback identity and never sends
+// a probe on an unresolvable account.
+func (a *Agent) injectionAccount(id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	ids := make([]string, 0, len(a.accounts))
+	for _, ac := range a.accounts {
+		if ac.ID == id {
+			return id, nil
+		}
+		ids = append(ids, ac.ID)
+	}
+	if len(ids) == 0 {
+		return "", fmt.Errorf("unknown account %q: no accounts are configured", id)
+	}
+	return "", fmt.Errorf("unknown account %q: configured accounts: %s", id, strings.Join(ids, ", "))
+}
+
+// primaryAccountID returns the id of the primary account — the FIRST configured
+// account, matching the primary-account convention elsewhere (cmd/rat posture
+// checks) — or "" when no accounts are configured. The dispatch-level 401 retry
+// acts as this identity.
+func (a *Agent) primaryAccountID() string {
+	if len(a.accounts) == 0 {
+		return ""
+	}
+	return a.accounts[0].ID
+}
+
+// injectionWithAuthRetry runs one injection check under the validated account
+// and owns the dispatch-level 401 retry: an ANONYMOUS run that failed
+// authentication (httpengine.ErrAuthFailed) is retried exactly once as the
+// primary account. The retry lives here, in the tool dispatch layer, never
+// inside the oracles — an oracle only ever sees one identity. An explicit
+// non-empty account is never retried (the model chose that identity). On a
+// residual auth failure (no account configured, or the primary also failed
+// auth), authFailedIsNoSignal selects the family's historical anonymous
+// contract: the value-returning oracles (SSTI/NoSQLi/CRLF/open-redirect)
+// reported a baseline auth failure as "no signal" (zero Finding, nil error),
+// while the pointer-returning oracles (SQLi/XSS) surface it as a tool error.
+func injectionWithAuthRetry[T any](a *Agent, account string, authFailedIsNoSignal bool, run func(accountID string) (T, error)) (T, error) {
+	f, err := run(account)
+	if account != "" || !errors.Is(err, httpengine.ErrAuthFailed) {
+		return f, err
+	}
+	var zero T
+	if authFailedIsNoSignal {
+		f, err = zero, nil
+	}
+	p := a.primaryAccountID()
+	if p == "" {
+		return f, err
+	}
+	f, err = run(p)
+	if authFailedIsNoSignal && errors.Is(err, httpengine.ErrAuthFailed) {
+		f, err = zero, nil
+	}
+	return f, err
+}
+
 // injectionGate enforces the gate for one active injection check that may target
 // either a GET query parameter or a mutating BODY field. A GET/idempotent
 // injection is non-destructive and uses the ordinary executeGate (plan approval
@@ -640,6 +721,7 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 		URL     string `json:"url"`
 		Target  string `json:"target"`
 		Param   string `json:"param"`
+		Account string `json:"account"`
 		CheckID string `json:"check_id"`
 		OwnerID string `json:"owner_id"`
 		OtherID string `json:"other_id"`
@@ -649,7 +731,17 @@ func toolCallAudit(tc llm.ToolCall) (target, summary, detail string) {
 	case "http_request":
 		return p.URL, tc.Name + " " + safeMethod(p.Method) + " " + llm.RedactURL(p.URL), ""
 	case "test_sqli", "test_reflected_xss", "test_ssti", "test_open_redirect", "test_crlf", "test_nosqli":
-		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), paramDetail(p.Param)
+		// The chosen injection identity is part of the audit trail; the automatic
+		// anonymous->primary retry additionally leaves a trail in the finding's
+		// evidence Note ("probe sent as account ...").
+		detail := paramDetail(p.Param)
+		if p.Account != "" {
+			if detail != "" {
+				detail += " "
+			}
+			detail += "account=" + p.Account
+		}
+		return p.URL, tc.Name + " " + llm.RedactURL(p.URL), detail
 	case "test_jwt", "test_session":
 		return p.Target, tc.Name + " " + llm.RedactURL(p.Target), ""
 	case "test_rate_limit", "test_reset_rate_limit", "test_registration_rate_limit":
@@ -783,49 +875,65 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(f, err)
 	case "test_sqli":
 		var args struct {
-			URL    string `json:"url"`
-			Param  string `json:"param"`
-			Method string `json:"method"`
-			Field  string `json:"field"`
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Method  string `json:"method"`
+			Field   string `json:"field"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
 		}
 		loc, body := injectLocation(args.Param, args.Field, args.Method)
 		// A non-GET method takes the body path through the allow_destructive gate.
 		if ref := a.injectionGate("sql-injection", args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
-		var f *finding.Finding
-		var err error
-		if body {
-			f, err = checks.CheckSQLiBody(ctx, a.eng, args.URL, loc, args.Method)
-		} else {
-			f, err = checks.CheckSQLi(ctx, a.eng, args.URL, loc)
-		}
+		f, err := injectionWithAuthRetry(a, account, false, func(acct string) (*finding.Finding, error) {
+			if body {
+				return checks.CheckSQLiBody(ctx, a.eng, args.URL, loc, args.Method, acct)
+			}
+			return checks.CheckSQLi(ctx, a.eng, args.URL, loc, acct)
+		})
 		return a.checkResult(f, err)
 	case "test_reflected_xss":
 		var args struct {
-			URL   string `json:"url"`
-			Param string `json:"param"`
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
 		}
 		if ref := a.executeGate("reflected-xss", args.URL, args.Param); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckReflectedXSS(ctx, a.eng, args.URL, args.Param)
+		f, err := injectionWithAuthRetry(a, account, false, func(acct string) (*finding.Finding, error) {
+			return checks.CheckReflectedXSS(ctx, a.eng, args.URL, args.Param, acct)
+		})
 		return a.checkResult(f, err)
 	case "test_ssti":
 		var args struct {
-			URL    string `json:"url"`
-			Param  string `json:"param"`
-			Method string `json:"method"`
-			Field  string `json:"field"`
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Method  string `json:"method"`
+			Field   string `json:"field"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
 		}
 		loc, body := injectLocation(args.Param, args.Field, args.Method)
 		// The class is tool-derived ("ssti"), never from model args, so the model
@@ -834,13 +942,12 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if ref := a.injectionGate("ssti", args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
-		var f finding.Finding
-		var err error
-		if body {
-			f, err = checks.CheckSSTIBody(ctx, a.eng, args.URL, loc, args.Method)
-		} else {
-			f, err = checks.CheckSSTI(ctx, a.eng, args.URL, loc)
-		}
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			if body {
+				return checks.CheckSSTIBody(ctx, a.eng, args.URL, loc, args.Method, acct)
+			}
+			return checks.CheckSSTI(ctx, a.eng, args.URL, loc, acct)
+		})
 		if err != nil {
 			return "", err
 		}
@@ -851,18 +958,25 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(&f, nil)
 	case "test_open_redirect":
 		var args struct {
-			URL   string `json:"url"`
-			Param string `json:"param"`
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
 		}
 		// The class is tool-derived ("open-redirect"), never from model args, so
 		// the model cannot steer the gate or the recorded class.
 		if ref := a.executeGate("open-redirect", args.URL, args.Param); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckOpenRedirect(ctx, a.eng, args.URL, args.Param)
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			return checks.CheckOpenRedirect(ctx, a.eng, args.URL, args.Param, acct)
+		})
 		if err != nil {
 			return "", err
 		}
@@ -873,18 +987,25 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(&f, nil)
 	case "test_crlf":
 		var args struct {
-			URL   string `json:"url"`
-			Param string `json:"param"`
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
 		}
 		// The class is tool-derived ("crlf"), never from model args, so the model
 		// cannot steer the gate or the recorded class.
 		if ref := a.executeGate("crlf", args.URL, args.Param); ref != "" {
 			return ref, nil
 		}
-		f, err := checks.CheckCRLF(ctx, a.eng, args.URL, args.Param)
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			return checks.CheckCRLF(ctx, a.eng, args.URL, args.Param, acct)
+		})
 		if err != nil {
 			return "", err
 		}
@@ -895,13 +1016,18 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		return a.checkResult(&f, nil)
 	case "test_nosqli":
 		var args struct {
-			URL    string `json:"url"`
-			Param  string `json:"param"`
-			Method string `json:"method"`
-			Field  string `json:"field"`
+			URL     string `json:"url"`
+			Param   string `json:"param"`
+			Method  string `json:"method"`
+			Field   string `json:"field"`
+			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
 			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
 		}
 		loc, body := injectLocation(args.Param, args.Field, args.Method)
 		// The class is tool-derived ("nosql-injection"), never from model args, so
@@ -910,13 +1036,12 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if ref := a.injectionGate("nosql-injection", args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
-		var f finding.Finding
-		var err error
-		if body {
-			f, err = checks.CheckNoSQLiBody(ctx, a.eng, args.URL, loc, args.Method)
-		} else {
-			f, err = checks.CheckNoSQLi(ctx, a.eng, args.URL, loc)
-		}
+		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			if body {
+				return checks.CheckNoSQLiBody(ctx, a.eng, args.URL, loc, args.Method, acct)
+			}
+			return checks.CheckNoSQLi(ctx, a.eng, args.URL, loc, acct)
+		})
 		if err != nil {
 			return "", err
 		}

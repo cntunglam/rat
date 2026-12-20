@@ -33,8 +33,15 @@ const crlfHeaderName = "X-Aipentest-CRLF"
 // VALUE, is NOT a hit — only an actual new response header counts.
 //
 // The returned Finding's zero value (Class=="") means no hit. A non-nil error is
-// an engine/transport failure only; an auth failure on the baseline or the probe
-// is treated as no signal, not an error.
+// an engine/transport failure, or an auth failure on the baseline probe returned
+// wrapped as httpengine.ErrAuthFailed so the tool dispatch layer can decide to
+// retry as a configured account; an auth failure on the payload probe is treated
+// as no signal, not an error.
+//
+// accountID selects the acting identity for every probe: empty sends them all
+// anonymously (eng.DoAnonymous — byte-identical to the historical anonymous-only
+// behavior); a non-empty id sends them all as that configured account (eng.Do).
+// The oracle never picks a fallback identity and never retries across identities.
 //
 // GET-only by design (no body/mutating variant, unlike SSTI/SQLi/NoSQLi): CRLF
 // is a RESPONSE-HEADER-context bug. The payload must reach a reflected location
@@ -42,7 +49,7 @@ const crlfHeaderName = "X-Aipentest-CRLF"
 // built from a query parameter), and the signal is a split response header —
 // which a urlencoded form BODY field does not exercise. So there is nothing to
 // gain from a mutating body probe here; the GET query-parameter form is the check.
-func CheckCRLF(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (finding.Finding, error) {
+func CheckCRLF(ctx context.Context, eng *httpengine.Engine, rawURL, param, accountID string) (finding.Finding, error) {
 	if param == "" {
 		return finding.Finding{}, errors.New("CheckCRLF requires a non-empty param")
 	}
@@ -62,7 +69,7 @@ func CheckCRLF(ctx context.Context, eng *httpengine.Engine, rawURL, param string
 		q.Set(param, value)
 		pu := *u
 		pu.RawQuery = q.Encode()
-		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: pu.String()})
+		ev, err := injectDo(ctx, eng, accountID, httpengine.Request{Method: "GET", URL: pu.String()})
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil
@@ -78,7 +85,10 @@ func CheckCRLF(ctx context.Context, eng *httpengine.Engine, rawURL, param string
 		return finding.Finding{}, err
 	}
 	if !ok {
-		return finding.Finding{}, nil // baseline auth failure: no signal
+		// Surface the baseline auth failure (wrapped) so the tool dispatch layer
+		// can retry the probe as a configured account; dispatch degrades a
+		// residual auth failure back to "no signal".
+		return finding.Finding{}, fmt.Errorf("baseline fetch of %s failed authentication: %w", rawURL, httpengine.ErrAuthFailed)
 	}
 	// If the marker header already appears in the baseline, an injected header
 	// cannot be attributed to this probe — bail out conservatively.
@@ -104,7 +114,9 @@ func CheckCRLF(ctx context.Context, eng *httpengine.Engine, rawURL, param string
 		ev.Note = appendNote(ev.Note, fmt.Sprintf(
 			"the %q parameter injected a CRLF sequence that split off a new response header %s: %s (absent from the baseline)",
 			param, crlfHeaderName, nonce))
-		return crlfFinding(rawURL, param, ev), nil
+		f := crlfFinding(rawURL, param, ev)
+		noteAccountIdentity(&f, accountID)
+		return f, nil
 	}
 	return finding.Finding{}, nil
 }

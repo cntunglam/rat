@@ -65,28 +65,36 @@ func sqlErrorSignature(body string) string {
 //     longer equals the original baseline the content shifted mid-run and the
 //     differential is not attributable to the injected condition.
 //
+// accountID selects the acting identity for every probe: empty sends them all
+// anonymously (eng.DoAnonymous — byte-identical to the historical anonymous-only
+// behavior); a non-empty id sends them all as that configured account (eng.Do).
+// The oracle never picks a fallback identity and never retries across
+// identities: the 401-retry with the primary account lives in the tool dispatch
+// layer (internal/agent), which is the only place that knows the accounts.
+//
 // Engine errors (ErrBlocked, ErrBudget, transport) are returned to the caller.
 // An auth failure (401/403/login redirect) on the baseline is returned wrapped
 // as httpengine.ErrAuthFailed; on a probe it is treated as no signal.
-func CheckSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param string) (*finding.Finding, error) {
-	return checkSQLiAt(ctx, eng, rawURL, param, "GET")
+func CheckSQLi(ctx context.Context, eng *httpengine.Engine, rawURL, param, accountID string) (*finding.Finding, error) {
+	return checkSQLiAt(ctx, eng, rawURL, param, "GET", accountID)
 }
 
 // CheckSQLiBody probes a BODY form field (field) of rawURL for SQL injection,
 // submitting the probes as an application/x-www-form-urlencoded body with the
 // given method — the login/auth POST case. It runs the exact same error-based
 // and boolean-based detector as CheckSQLi; only the injection location differs.
-// Because it issues a non-GET request it is destructive-capable and must only be
-// called behind the allow_destructive gate with an approved mutating plan item.
-func CheckSQLiBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method string) (*finding.Finding, error) {
-	return checkSQLiAt(ctx, eng, rawURL, field, method)
+// accountID selects the acting identity exactly as in CheckSQLi. Because it
+// issues a non-GET request it is destructive-capable and must only be called
+// behind the allow_destructive gate with an approved mutating plan item.
+func CheckSQLiBody(ctx context.Context, eng *httpengine.Engine, rawURL, field, method, accountID string) (*finding.Finding, error) {
+	return checkSQLiAt(ctx, eng, rawURL, field, method, accountID)
 }
 
 // checkSQLiAt is the shared SQLi core. method selects the injection location:
 // GET (empty/"GET") injects param into the query string; any other method
-// injects it into a urlencoded body (see inject.go). The detector below is
-// identical for both.
-func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method string) (*finding.Finding, error) {
+// injects it into a urlencoded body (see inject.go). accountID selects the
+// acting identity (see CheckSQLi). The detector below is identical for both.
+func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, method, accountID string) (*finding.Finding, error) {
 	if param == "" {
 		return nil, errors.New("CheckSQLi requires a non-empty param")
 	}
@@ -107,7 +115,7 @@ func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		} else {
 			fields = url.Values{param: {value}}
 		}
-		ev, err := eng.DoAnonymous(ctx, injectProbe(u, method, fields))
+		ev, err := injectDo(ctx, eng, accountID, injectProbe(u, method, fields))
 		if err != nil {
 			if errors.Is(err, httpengine.ErrAuthFailed) {
 				return ev, false, nil
@@ -142,7 +150,9 @@ func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 		if sig := sqlErrorSignature(qev.Response.Body); sig != "" && sqlErrorSignature(base.Response.Body) == "" {
 			base.Note = appendNote(base.Note, "baseline request with the original parameter value")
 			qev.Note = appendNote(qev.Note, fmt.Sprintf("appending a single quote produced a SQL error (%q) absent from the baseline", sig))
-			return sqliFinding(rawURL, param, "error-based", base, qev), nil
+			f := sqliFinding(rawURL, param, "error-based", base, qev)
+			noteAccountIdentity(f, accountID)
+			return f, nil
 		}
 	}
 
@@ -202,7 +212,9 @@ func checkSQLiAt(ctx context.Context, eng *httpengine.Engine, rawURL, param, met
 	base.Note = appendNote(base.Note, "baseline request with the original parameter value")
 	tev.Note = appendNote(tev.Note, "AND-true condition: response equivalent to the baseline")
 	fev.Note = appendNote(fev.Note, "AND-false condition: response differs materially from the baseline (reproduced on a repeat request; baseline re-fetched afterwards and unchanged)")
-	return sqliFinding(rawURL, param, "boolean-based", base, tev, fev), nil
+	f := sqliFinding(rawURL, param, "boolean-based", base, tev, fev)
+	noteAccountIdentity(f, accountID)
+	return f, nil
 }
 
 // normalizeProbeBody un-reflects the probe value (replacing every raw, HTML-,
@@ -246,4 +258,30 @@ func appendNote(existing, add string) string {
 		return add
 	}
 	return existing + "; " + add
+}
+
+// injectDo sends one injection probe under the acting identity: anonymously when
+// accountID is empty (the byte-identical historical path), or as the named
+// configured account. Identity choice and the 401-retry with the primary
+// account are tool-dispatch decisions; an oracle only ever sends under the one
+// identity it was handed.
+func injectDo(ctx context.Context, eng *httpengine.Engine, accountID string, req httpengine.Request) (finding.Evidence, error) {
+	if accountID == "" {
+		return eng.DoAnonymous(ctx, req)
+	}
+	return eng.Do(ctx, accountID, req)
+}
+
+// noteAccountIdentity annotates every evidence note of f with the acting
+// identity (`probe sent as account "a"`) when accountID is set, so a finding
+// from an authenticated probe records who acted. Only the annotation names the
+// identity; the captured request/response bytes stay raw. Anonymous probes are
+// not annotated.
+func noteAccountIdentity(f *finding.Finding, accountID string) {
+	if f == nil || accountID == "" {
+		return
+	}
+	for i := range f.Evidence {
+		f.Evidence[i].Note = appendNote(f.Evidence[i].Note, fmt.Sprintf("probe sent as account %q", accountID))
+	}
 }

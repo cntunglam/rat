@@ -36,7 +36,7 @@ func TestCRLF_HeaderSplit(t *testing.T) {
 		splitInjectedHeaders(w, r.URL.Query().Get("lang"))
 		_, _ = w.Write([]byte("ok"))
 	})
-	f, err := CheckCRLF(context.Background(), eng, base+"/page?lang=en", "lang")
+	f, err := CheckCRLF(context.Background(), eng, base+"/page?lang=en", "lang", "")
 	require.NoError(t, err)
 	assert.Equal(t, "crlf", f.Class)
 	assert.Equal(t, "medium", f.Severity)
@@ -58,7 +58,7 @@ func TestCRLF_BodyEchoNoFinding(t *testing.T) {
 		// Pure body reflection of the decoded value — no header splitting.
 		_, _ = w.Write([]byte("you chose: " + r.URL.Query().Get("lang")))
 	})
-	f, err := CheckCRLF(context.Background(), eng, base+"/page?lang=en", "lang")
+	f, err := CheckCRLF(context.Background(), eng, base+"/page?lang=en", "lang", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class, "a body echo of the payload must not be a finding")
 	assert.Empty(t, f.Evidence)
@@ -72,7 +72,7 @@ func TestCRLF_HeaderValueEchoNoFinding(t *testing.T) {
 		w.Header().Set("X-Echo", r.URL.Query().Get("lang"))
 		_, _ = w.Write([]byte("ok"))
 	})
-	f, err := CheckCRLF(context.Background(), eng, base+"/page?lang=en", "lang")
+	f, err := CheckCRLF(context.Background(), eng, base+"/page?lang=en", "lang", "")
 	require.NoError(t, err)
 	assert.Equal(t, "", f.Class, "reflection into a header value is not a split")
 	assert.Empty(t, f.Evidence)
@@ -81,7 +81,7 @@ func TestCRLF_HeaderValueEchoNoFinding(t *testing.T) {
 // TestCRLF_RequiresParam: an empty param is a usage error.
 func TestCRLF_RequiresParam(t *testing.T) {
 	eng, base := engineFor(t, func(w http.ResponseWriter, r *http.Request) {})
-	_, err := CheckCRLF(context.Background(), eng, base+"/p?lang=en", "")
+	_, err := CheckCRLF(context.Background(), eng, base+"/p?lang=en", "", "")
 	require.Error(t, err)
 }
 
@@ -90,7 +90,7 @@ func TestCRLF_RequiresParam(t *testing.T) {
 func TestCRLF_PropagatesEngineError(t *testing.T) {
 	pol := policy.New(config.Scope{InScope: []string{"127.0.0.1"}}, config.PolicyConfig{})
 	eng := httpengine.New(nil, pol, 100)
-	f, err := CheckCRLF(context.Background(), eng, "http://example.com/p?lang=en", "lang")
+	f, err := CheckCRLF(context.Background(), eng, "http://example.com/p?lang=en", "lang", "")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, httpengine.ErrBlocked)
 	assert.Equal(t, "", f.Class)
