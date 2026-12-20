@@ -2,6 +2,7 @@ package checks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -26,9 +27,39 @@ var ssrfParamNames = map[string]bool{
 	"image": true, "feed": true, "proxy": true, "target": true, "path": true,
 }
 
+// ssrfNameTokens are the substrings that make a parameter name URL-ish even when
+// it is not an exact list entry: real APIs name the field imageUrl, callback_url,
+// webhookUrl, redirectUri, avatarURL, feedURL — the exact-match list alone would
+// miss all of them. The tokens are chosen so ordinary names (username, hashtag,
+// filepath, hostname) stay excluded.
+var ssrfNameTokens = []string{"callback", "webhook", "imageurl", "avatarurl", "redirecturl", "feedurl", "remoteurl"}
+
 // SSRFParamNames reports whether name is a URL-ish parameter the SSRF proposal
-// miner targets. Exported for the promotion miner and tests.
-func SSRFParamNames(name string) bool { return ssrfParamNames[strings.ToLower(name)] }
+// miner targets: an exact list entry, a name ending in url/uri/link (imageUrl,
+// redirectUri), or one carrying an explicit callback/webhook token.
+func SSRFParamNames(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	if ssrfParamNames[n] {
+		return true
+	}
+	for _, suffix := range []string{"url", "uri"} {
+		if strings.HasSuffix(n, suffix) && len(n) > len(suffix) {
+			return true
+		}
+	}
+	if strings.HasSuffix(n, "link") && len(n) > len("link") {
+		return true
+	}
+	for _, tok := range ssrfNameTokens {
+		if strings.Contains(n, tok) {
+			return true
+		}
+	}
+	return false
+}
 
 // ---- hard payload safety ----
 //
@@ -302,4 +333,113 @@ func isPermissiveNumericLabel(l string) bool {
 		}
 	}
 	return body != ""
+}
+
+// SSRFBodyEncodings are the request-body shapes CheckSSRFBody tries for one
+// field: form-urlencoded (classic HTML API) and JSON (the modern API shape).
+// Both are sent before a single wait, so the cost is one probe each and one
+// window — not one window per encoding.
+var SSRFBodyEncodings = []string{"form", "json"}
+
+// CheckSSRFBody probes a BODY field for server-side request forgery: it sends
+// the same uniquely-marked collaborator URL the GET oracle uses, once
+// form-urlencoded and once as a JSON object carrying only the field (a captured
+// request template, where available, is stronger but not required), then waits
+// ONCE for either marker. Proof is identical to the GET oracle: a DNS or HTTP
+// interaction recorded for that exact marker, which can only happen if the server
+// fetched the injected URL.
+//
+// The method must be non-idempotent (a body implies a mutating request), so the
+// caller gates this on allow_destructive plus an approved mutating plan item —
+// the same contract as the other body-injection oracles. Payload safety is shared
+// with the GET path: the builder never emits an internal/link-local/metadata
+// address, including its permissive spellings.
+func CheckSSRFBody(ctx context.Context, eng *httpengine.Engine, col oast.Collaborator, rawURL, field, method, accountID string) (finding.Finding, error) {
+	if strings.TrimSpace(field) == "" {
+		return finding.Finding{}, errors.New("CheckSSRFBody requires a non-empty field")
+	}
+	if col == nil {
+		return finding.Finding{}, errors.New("CheckSSRFBody requires an OAST collaborator (oast.server_url)")
+	}
+	if isGETLocation(method) {
+		return finding.Finding{}, errors.New("CheckSSRFBody requires a non-idempotent method (a body probe mutates)")
+	}
+	if _, err := url.Parse(rawURL); err != nil {
+		return finding.Finding{}, fmt.Errorf("parse %q: %w", rawURL, err)
+	}
+
+	type sent struct {
+		marker string
+		enc    string
+		ev     finding.Evidence
+	}
+	var probes []sent
+	var markers []string
+	for _, enc := range SSRFBodyEncodings {
+		p, err := newOOBPayload(col)
+		if err != nil {
+			return finding.Finding{}, err
+		}
+		var req httpengine.Request
+		switch enc {
+		case "json":
+			body, merr := json.Marshal(map[string]string{field: p.url})
+			if merr != nil {
+				return finding.Finding{}, fmt.Errorf("build json body: %w", merr)
+			}
+			req = httpengine.Request{
+				Method:  method,
+				URL:     rawURL,
+				Headers: map[string]string{"Content-Type": "application/json"},
+				Body:    string(body),
+			}
+		default:
+			fields := url.Values{field: {p.url}}
+			req = injectBody(method, rawURL, fields)
+		}
+		ev, err := injectDo(ctx, eng, accountID, req)
+		if err != nil {
+			if errors.Is(err, httpengine.ErrAuthFailed) {
+				return finding.Finding{}, fmt.Errorf("probe %s on %s failed authentication: %w", field, rawURL, err)
+			}
+			return finding.Finding{}, fmt.Errorf("probe %s on %s (%s body): %w", field, rawURL, enc, err)
+		}
+		probes = append(probes, sent{marker: p.marker, enc: enc, ev: ev})
+		markers = append(markers, p.marker)
+	}
+
+	hit, err := col.WaitForHits(ctx, markers)
+	if err != nil {
+		if errors.Is(err, oast.ErrTimeout) {
+			return finding.Finding{}, nil // no interaction: no signal, never a finding
+		}
+		return finding.Finding{}, fmt.Errorf("collaborator wait on %s: %w", rawURL, err)
+	}
+
+	var chosen sent
+	for _, pr := range probes {
+		if pr.marker == hit.Marker {
+			chosen = pr
+			break
+		}
+	}
+	chosen.ev.Note = appendNote(chosen.ev.Note, fmt.Sprintf(
+		"the collaborator recorded a %s interaction for marker %s (%s) after this probe injected the callback URL into the %q %s body field — the server fetched an attacker-supplied URL out-of-band",
+		hit.Type, hit.Marker, hit.Detail, field, chosen.enc))
+	f := ssrfBodyFinding(rawURL, field, chosen.enc, chosen.ev, hit)
+	noteAccountIdentity(&f, accountID)
+	return f, nil
+}
+
+func ssrfBodyFinding(rawURL, field, encoding string, ev finding.Evidence, hit oast.Hit) finding.Finding {
+	return finding.Finding{
+		Title:       fmt.Sprintf("Server-side request forgery (SSRF) in body field %q", field),
+		Class:       ClassSSRF,
+		Severity:    "high",
+		Endpoint:    rawURL,
+		Consequence: fmt.Sprintf("The %q request-body field makes the server fetch an attacker-supplied URL (proven by an out-of-band %s interaction with the test collaborator), so an attacker can pivot through the server into internal networks, reach cloud metadata services and scan internal hosts that are otherwise unreachable.", field, hit.Type),
+		Remediation: "Never build fetch targets from user input. Resolve destinations server-side against a fixed allow-list of hosts/schemes, deny private/link-local/metadata address ranges after DNS resolution (and pin the resolved IP used), and egress-filter server traffic.",
+		Evidence:    []finding.Evidence{ev},
+		Unverified:  false,
+	}
 }

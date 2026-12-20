@@ -1893,6 +1893,10 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// quote is a syntax error. Never auto-approved; capped, because every probe
 	// stalls the target for the configured delay.
 	merged = plan.Merge(merged, sqlInjectionTimeProposals(surface, cfg, pol))
+	// Body-field SSRF: for captured non-GET forms whose field names are URL-ish,
+	// and only when allow_destructive is on with an OAST collaborator configured,
+	// propose the mutating body probe (form-urlencoded + JSON). Never auto-approved.
+	merged = plan.Merge(merged, ssrfBodyProposals(rawBrowserForms, cfg, pol, oastClient != nil))
 	// A03 DOM-XSS: when the browser pass ran, propose a non-mutating DOM-XSS check
 	// for each hash-routed fragment sink discovered in the surface (falling back to
 	// the well-known #/search?q= seed when none was found) on every in-scope target.
@@ -2144,6 +2148,7 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 	}
 	runCSRFChecks(ctx, approved, execBrowser, eng, csrfCookies, store)
 	runStoredXSSChecks(ctx, approved, execBrowser, eng, store, cfg.Accounts, surface)
+	runSSRFBodyChecks(ctx, approved, eng, oastClient, store, cfg.Accounts)
 	runTimeSQLiChecks(ctx, approved, eng, store, cfg.Accounts)
 	runDOMXSSChecks(ctx, approved, execBrowser, store)
 	start := time.Now()
@@ -3228,6 +3233,93 @@ func runStoredXSSChecks(ctx context.Context, approved []plan.Item, b browserreco
 		}
 		if f != nil {
 			store.Add(ctx, *f)
+		}
+	}
+}
+
+// ssrfBodyProposals proposes the mutating body-field SSRF proof for every
+// captured NON-GET form that carries a URL-ish field name — the shape modern APIs
+// use for image/webhook/callback URLs, where a query-parameter probe can never
+// reach the sink.
+//
+// Every item is mutating (a body probe mutates) and needs the OAST collaborator
+// (the callback is the proof channel), so it is proposed only when
+// allow_destructive is on AND a collaborator is configured, it is never
+// auto-approvable, and it reaches execution only through an explicit
+// approve --item.
+func ssrfBodyProposals(forms []browserrecon.Form, cfg *config.Engagement, pol *policy.Engine, collaboratorConfigured bool) []plan.Item {
+	if !(cfg.AllowDestructive && collaboratorConfigured) {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []plan.Item
+	for _, form := range forms {
+		method := strings.ToUpper(strings.TrimSpace(form.Method))
+		if method == "" || method == "GET" || method == "HEAD" {
+			continue // a body probe needs a non-idempotent form
+		}
+		action := strings.TrimSpace(form.Action)
+		if action == "" {
+			action = strings.TrimSpace(form.PageURL)
+		}
+		action = resolveFormAction(action, form.PageURL)
+		if action == "" {
+			continue
+		}
+		if pol != nil && (!pol.CheckScope(action).Allowed || !pol.CheckScope(form.PageURL).Allowed) {
+			continue
+		}
+		fields := append([]string(nil), form.Fields...)
+		sort.Strings(fields)
+		for _, name := range fields {
+			if !checks.SSRFParamNames(name) {
+				continue
+			}
+			key := plan.CanonTarget(action) + "\x00" + name
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, plan.Item{
+				ID:        plan.NewID(),
+				Class:     checks.ClassSSRF,
+				Target:    action,
+				Param:     name,
+				Mutating:  true,
+				Status:    plan.StatusProposed,
+				Rationale: "a state-changing form carries a URL-ish field whose value likely feeds a server-side fetch; submit a uniquely-marked collaborator callback URL in that field (form-urlencoded and JSON) and prove SSRF out-of-band. Destructive (the request mutates): approve explicitly to run.",
+			})
+		}
+	}
+	return out
+}
+
+// runSSRFBodyChecks executes the approved body-field SSRF items in the execute
+// floor. Read-class ssrf items (query parameters) are executed by the injection
+// sweep or the agent tools; only the mutating body items land here.
+func runSSRFBodyChecks(ctx context.Context, approved []plan.Item, eng *httpengine.Engine, col oast.Collaborator, store *finding.Store, accounts []config.Account) {
+	if col == nil {
+		return
+	}
+	account := ""
+	if len(accounts) > 0 {
+		account = accounts[0].ID
+	}
+	for _, it := range approved {
+		if plan.CanonClass(it.Class) != "ssrf" || !it.Mutating {
+			continue
+		}
+		f, err := checks.CheckSSRFBody(ctx, eng, col, it.Target, it.Param, "POST", account)
+		if err != nil {
+			if errors.Is(err, httpengine.ErrAuthFailed) {
+				continue
+			}
+			log.Printf("WARNING: body SSRF on %q failed: %v", it.Target, llm.Redact(err.Error()))
+			auditWarn(ctx, "body SSRF check failed")
+			continue
+		}
+		if f.Class != "" {
+			store.Add(ctx, f)
 		}
 	}
 }
