@@ -90,7 +90,9 @@ func CheckReflectedXSS(ctx context.Context, eng *httpengine.Engine, rawURL, para
 
 // hasMarkerStartTag reports whether body tokenizes to a start tag whose name
 // begins with marker, i.e. the injected markup became a real element. Text,
-// attribute values and raw-text elements (script/style) never yield one.
+// attribute values and raw-text elements (script/style) never yield one. It is
+// the shared un-escaped-reflection proof: the stored-XSS oracle (storedxss.go)
+// grades the sinks it re-fetches with it too.
 func hasMarkerStartTag(body, marker string) bool {
 	z := xhtml.NewTokenizer(strings.NewReader(body))
 	for {

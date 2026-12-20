@@ -82,6 +82,9 @@ func recordRequests(lines *[]string) http.HandlerFunc {
 var goldenNormalize = []func(string) string{
 	func(s string) string { return regexp.MustCompile(`xss[0-9a-f]{16}`).ReplaceAllString(s, "xss{HEX}") },
 	func(s string) string {
+		return regexp.MustCompile(`ratunion[0-9a-f]{16}`).ReplaceAllString(s, "ratunion{HEX}")
+	},
+	func(s string) string {
 		return regexp.MustCompile(`(X-Aipentest-CRLF%3A\+)[0-9a-f]{16}`).ReplaceAllString(s, "${1}{HEX}")
 	},
 	func(s string) string {
@@ -98,17 +101,40 @@ func normalizeMarkers(s string) string {
 }
 
 // goldenAnonymousSequences pins the EXACT request sequence each check sends
-// when accountID == "" — recorded from the pre-account (main @ 9b6c3c1) code
-// against the same static-200 server, modulo the per-run random markers. Any
-// drift in the anonymous default (extra/missing probe, changed encoding,
-// changed method/body, a leaked credential header) fails this golden.
+// when accountID == "". Its identity-bearing shape was recorded from the
+// pre-account (main @ 9b6c3c1) code against the same static-200 server; the
+// payload families added since (the numeric boolean and UNION SQLi families, the
+// SSTI dialects, the open-redirect variants) EXTEND the sequences, and every
+// extension must keep the properties this golden protects: no credential header,
+// no cookie, the exact wire encoding, the same method and body shape — modulo the
+// per-run random markers. Any other drift in the anonymous default (a missing
+// probe, a changed encoding, a leaked credential) fails this golden.
 var goldenAnonymousSequences = map[string][]string{
 	"CheckSQLi": {
 		`GET /item?id=1 ct="" auth="" cookie="" body=""`,
 		`GET /item?id=1%27 ct="" auth="" cookie="" body=""`,
 		`GET /item?id=1 ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%2B0 ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+AND+1%3D1 ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+AND+1%3D2 ct="" auth="" cookie="" body=""`,
 		`GET /item?id=1%27+AND+%271%27%3D%271 ct="" auth="" cookie="" body=""`,
 		`GET /item?id=1%27+AND+%271%27%3D%272 ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
+		`GET /item?id=1%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+ ct="" auth="" cookie="" body=""`,
 	},
 	"CheckSQLiBody": {
 		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user="`,
@@ -116,6 +142,25 @@ var goldenAnonymousSequences = map[string][]string{
 		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user="`,
 		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+AND+%271%27%3D%271"`,
 		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+AND+%271%27%3D%272"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%2B0"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+AND+1%3D1"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+AND+1%3D2"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=%27+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
+		`POST /session ct="application/x-www-form-urlencoded" auth="" cookie="" body="user=+UNION+SELECT+%27ratunion{HEX}%27%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL%2CNULL+--+"`,
 	},
 	"CheckReflectedXSS": {
 		`GET /page?q=x ct="" auth="" cookie="" body=""`,
@@ -125,11 +170,21 @@ var goldenAnonymousSequences = map[string][]string{
 		`GET /greet?name=x ct="" auth="" cookie="" body=""`,
 		`GET /greet?name=%24%7BN%2AN%7D ct="" auth="" cookie="" body=""`,
 		`GET /greet?name=%7B%7BN%2AN%7D%7D ct="" auth="" cookie="" body=""`,
+		`GET /greet?name=%3C%25%3D+N%2AN+%25%3E ct="" auth="" cookie="" body=""`,
+		`GET /greet?name=%23%7BN%2AN%7D ct="" auth="" cookie="" body=""`,
+		`GET /greet?name=%7BN%2AN%7D ct="" auth="" cookie="" body=""`,
+		`GET /greet?name=%2A%7BN%2AN%7D ct="" auth="" cookie="" body=""`,
+		`GET /greet?name=%7B%7B7%2A%277%27%7D%7D ct="" auth="" cookie="" body=""`,
 	},
 	"CheckSSTIBody": {
 		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q="`,
 		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%24%7BN%2AN%7D"`,
 		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%7B%7BN%2AN%7D%7D"`,
+		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%3C%25%3D+N%2AN+%25%3E"`,
+		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%23%7BN%2AN%7D"`,
+		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%7BN%2AN%7D"`,
+		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%2A%7BN%2AN%7D"`,
+		`POST /search ct="application/x-www-form-urlencoded" auth="" cookie="" body="q=%7B%7B7%2A%277%27%7D%7D"`,
 	},
 	"CheckNoSQLi": {
 		`GET /users?id=1 ct="" auth="" cookie="" body=""`,
@@ -149,6 +204,9 @@ var goldenAnonymousSequences = map[string][]string{
 	},
 	"CheckOpenRedirect": {
 		`GET /go?url=https%3A%2F%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
+		`GET /go?url=%2F%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
+		`GET /go?url=https%3A%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
+		`GET /go?url=https%3A%5C%2F%5C%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
 	},
 }
 

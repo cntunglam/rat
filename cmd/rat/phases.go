@@ -1049,6 +1049,45 @@ func csrfProposals(forms []browserrecon.Form, cookies []*http.Cookie, cfg *confi
 	return out
 }
 
+// storedXSSProposals proposes ONE destructive-gated, mutating stored-XSS proof
+// per captured browser form that can carry a payload, only when the browser ran
+// and allow_destructive is on — mirroring csrfProposals: the item's Target is the
+// PAGE the form was rendered from and its Param is the form's document.forms
+// index, exactly the pair test_stored_xss gates on (it re-reads the form's live
+// values through the execute browser, submits the uniquely-marked payload and
+// re-fetches the sinks that render stored content). A form qualifies only when it
+// posts (a GET form persists nothing) and has at least one field that can carry
+// the payload — checks.StoredXSSField never picks an anti-CSRF token, a
+// credential or a file field. Both the page and the (already resolved) form
+// action must be in scope. Never auto-approvable: the target PERSISTS the
+// submitted payload, so the class is switch-gated and mutating (plan.Classify)
+// and the item reaches execution only via an explicit operator `approve --item`,
+// never the --all-safe sweep. plan.Merge dedups, so a re-run never double-adds it.
+func storedXSSProposals(forms []browserrecon.Form, cfg *config.Engagement, pol *policy.Engine, browserRan bool) []plan.Item {
+	if !(browserRan && cfg.AllowDestructive) {
+		return nil
+	}
+	var out []plan.Item
+	for _, form := range forms {
+		if strings.EqualFold(strings.TrimSpace(form.Method), "GET") || checks.StoredXSSField(form.Fields) == "" {
+			continue
+		}
+		if pol != nil && (!pol.Check("GET", form.PageURL).Allowed || !pol.Check("GET", form.Action).Allowed) {
+			continue
+		}
+		out = append(out, plan.Item{
+			ID:        plan.NewID(),
+			Class:     checks.StoredXSSClass,
+			Target:    form.PageURL,
+			Param:     strconv.Itoa(form.Index),
+			Rationale: "a state-changing form accepts user content; submit a uniquely-marked inert element payload through it and re-fetch the sinks that render stored content (anonymously and per account) to prove stored XSS. Destructive (the target persists the payload): approve explicitly to run.",
+			Mutating:  plan.Classify(checks.StoredXSSClass, form.Method),
+			Status:    plan.StatusProposed,
+		})
+	}
+	return out
+}
+
 // domXSSProposals deterministically proposes a non-mutating DOM-XSS check for each
 // hash-routed fragment sink on every in-scope target, but only when the discover
 // browser pass ran (browserRan) — the DOM-XSS check needs a real browser to render
@@ -1441,6 +1480,17 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// only when the browser ran AND allow_destructive is on, propose the
 	// switch-gated, mutating cross-origin replay. Never auto-approved.
 	merged = plan.Merge(merged, csrfProposals(rawBrowserForms, browserSession.Cookies, cfg, pol, browserRan))
+	// Stored XSS: for each captured form that can carry a payload, and only when
+	// the browser ran AND allow_destructive is on, propose the switch-gated,
+	// mutating stored-XSS proof (submit the marked payload, then re-fetch the
+	// sinks). Never auto-approved.
+	merged = plan.Merge(merged, storedXSSProposals(rawBrowserForms, cfg, pol, browserRan))
+	// Blind (time-based) SQL injection: for numeric-context and id-style query
+	// parameters, and only when allow_destructive is on, propose the switch-gated,
+	// mutating time-based probe — the only family that can prove injection where a
+	// quote is a syntax error. Never auto-approved; capped, because every probe
+	// stalls the target for the configured delay.
+	merged = plan.Merge(merged, sqlInjectionTimeProposals(surface, cfg, pol))
 	// A03 DOM-XSS: when the browser pass ran, propose a non-mutating DOM-XSS check
 	// for each hash-routed fragment sink discovered in the surface (falling back to
 	// the well-known #/search?q= seed when none was found) on every in-scope target.
@@ -1657,6 +1707,8 @@ func runExecute(ctx context.Context, w *workspace.Workspace, cfg *config.Engagem
 		csrfCookies = sess.Cookies
 	}
 	runCSRFChecks(ctx, approved, execBrowser, eng, csrfCookies, store)
+	runStoredXSSChecks(ctx, approved, execBrowser, eng, store, cfg.Accounts, surface)
+	runTimeSQLiChecks(ctx, approved, eng, store, cfg.Accounts)
 	runDOMXSSChecks(ctx, approved, execBrowser, store)
 	start := time.Now()
 	runErr := ag.Run(ctx)
@@ -2355,4 +2407,204 @@ func reportHandler(args []string) int {
 	}
 	fmt.Printf("report complete: written to %s\n", outDir)
 	return 0
+}
+
+// sqlInjectionTimeMaxProposals bounds how many blind-SQL candidates one
+// engagement proposes: every probe deliberately stalls the target for at least
+// the configured delay, so a wide fan-out would dominate the request budget and
+// the wall clock.
+const sqlInjectionTimeMaxProposals = 5
+
+// sqlInjectionTimeProposals deterministically proposes the switch-gated blind
+// SQL-injection probe for query parameters that are most likely interpreted
+// numerically — a numeric observed value, or a name from the id-signal set.
+// Numeric context is exactly where the read-class families cannot help (an
+// appended quote is a syntax error, and the boolean differential needs a
+// well-formed query), so the time-based oracle is the only family that can prove
+// those points.
+//
+// Every item is mutating and switch-gated: it is proposed only when
+// allow_destructive is on, it is never auto-approvable (plan.AutoApprovable
+// excludes it, so `approve --all-safe` and the default-safe model gate both
+// refuse it), and it must be armed by an explicit `approve --item`. Without an
+// approved item the oracle's gate refuses and sends no probe at all.
+func sqlInjectionTimeProposals(surface recon.Surface, cfg *config.Engagement, pol *policy.Engine) []plan.Item {
+	if !cfg.AllowDestructive {
+		return nil
+	}
+	// Deterministic order: sort the captured endpoints so the same surface always
+	// yields the same proposal set (plan.Merge dedups, but stable ordering keeps
+	// the run reproducible).
+	eps := append([]string(nil), surface.Endpoints...)
+	sort.Strings(eps)
+	seen := map[string]bool{}
+	var out []plan.Item
+	for _, ep := range eps {
+		var base *url.URL
+		for _, t := range cfg.Targets {
+			if b, err := url.Parse(strings.TrimSpace(t)); err == nil && b.Host != "" {
+				base = b
+				break
+			}
+		}
+		target := resolveEndpoint(base, ep)
+		if target == "" {
+			continue
+		}
+		u, err := url.Parse(target)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		if pol != nil && !pol.Check("GET", target).Allowed {
+			continue
+		}
+		params := make([]string, 0, len(u.Query()))
+		for name := range u.Query() {
+			params = append(params, name)
+		}
+		sort.Strings(params)
+		for _, name := range params {
+			if !blindSQLiCandidate(name, u.Query().Get(name)) {
+				continue
+			}
+			key := plan.CanonTarget(target) + "\x00" + name
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, plan.Item{
+				ID:        plan.NewID(),
+				Class:     checks.SQLiTimeClass,
+				Target:    target,
+				Param:     name,
+				Mutating:  plan.Classify(checks.SQLiTimeClass, "GET"),
+				Status:    plan.StatusProposed,
+				Rationale: "the parameter carries a numeric value or an id-style name, where the read-class SQL families cannot form a valid query; a blind time-based probe (injected database delay) is the only way to prove injection. Destructive: every probe stalls the target for the configured delay — approve explicitly to run.",
+			})
+			if len(out) >= sqlInjectionTimeMaxProposals {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// isNumericValue reports whether v is a plain numeric literal (an integer, a
+// decimal, or scientific notation) — the shape that puts a parameter into a
+// numeric SQL context.
+func isNumericValue(v string) bool {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return false
+	}
+	if _, err := strconv.ParseFloat(s, 64); err == nil {
+		return true
+	}
+	return false
+}
+
+// blindSQLiCandidate reports whether a parameter is worth a blind time-based
+// probe: a numeric observed value (numeric SQL context) or an id-style name.
+func blindSQLiCandidate(name, value string) bool {
+	if strings.TrimSpace(value) != "" && isNumericValue(strings.TrimSpace(value)) {
+		return true
+	}
+	lower := strings.ToLower(name)
+	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		switch strings.TrimRight(tok, "0123456789") {
+		case "id", "uid", "pid", "key", "num", "count", "page", "offset", "limit", "year", "month", "no":
+			return true
+		}
+	}
+	return false
+}
+
+// runTimeSQLiChecks runs the approved blind-SQL (time-based) items in the execute
+// floor. The class is switch-gated and mutating, so an item is only ever here
+// after an explicit operator approval; every probe deliberately stalls the target,
+// which is why the proposer caps how many exist.
+func runTimeSQLiChecks(ctx context.Context, approved []plan.Item, eng *httpengine.Engine, store *finding.Store, accounts []config.Account) {
+	for _, it := range approved {
+		if plan.CanonClass(it.Class) != checks.SQLiTimeClass {
+			continue
+		}
+		account := ""
+		if len(accounts) > 0 {
+			account = accounts[0].ID // the primary identity reaches the authenticated surface
+		}
+		f, err := checks.CheckSQLiTime(ctx, eng, it.Target, it.Param, "GET", account, checks.DefaultTimeSQLiOptions())
+		if err != nil {
+			if errors.Is(err, httpengine.ErrAuthFailed) {
+				continue // not testable as this identity: no signal, not a defect
+			}
+			log.Printf("WARNING: time-based SQLi on %q failed: %v", it.Target, llm.Redact(err.Error()))
+			auditWarn(ctx, "time-based SQLi check failed")
+			continue
+		}
+		if f != nil {
+			store.Add(ctx, *f)
+		}
+	}
+}
+
+// runStoredXSSChecks runs the approved stored-XSS items in the execute floor. The
+// captured form's field VALUES are re-read from the live page (like the CSRF
+// proof) instead of being persisted in the plan, so anti-CSRF tokens and hidden
+// ids are current and never stored. Best-effort: without a browser, or when the
+// form cannot be re-read, the item is skipped with a warning.
+func runStoredXSSChecks(ctx context.Context, approved []plan.Item, b browserrecon.Browser, eng *httpengine.Engine, store *finding.Store, accounts []config.Account, surface recon.Surface) {
+	if b == nil {
+		return
+	}
+	fr, ok := b.(browserrecon.FormReader)
+	if !ok {
+		return
+	}
+	submitter := ""
+	if len(accounts) > 0 {
+		submitter = accounts[0].ID
+	}
+	var accountIDs []string
+	for _, a := range accounts {
+		if a.ID != "" {
+			accountIDs = append(accountIDs, a.ID)
+		}
+	}
+	for _, it := range approved {
+		if plan.CanonClass(it.Class) != checks.StoredXSSClass {
+			continue
+		}
+		index, err := strconv.Atoi(it.Param)
+		if err != nil {
+			continue
+		}
+		fv, err := fr.ReadFormValues(ctx, it.Target, index)
+		if err != nil {
+			log.Printf("WARNING: stored-XSS form read on %q failed: %v", it.Target, llm.Redact(err.Error()))
+			auditWarn(ctx, "stored-XSS form read failed")
+			continue
+		}
+		action := resolveFormAction(fv.Action, it.Target)
+		f, err := checks.CheckStoredXSS(ctx, eng, checks.StoredXSSInput{
+			Form: checks.StoredXSSForm{
+				Action:  action,
+				Method:  fv.Method,
+				Fields:  fv.Fields,
+				PageURL: it.Target,
+			},
+			Account:  submitter,
+			Accounts: accountIDs,
+			Surface:  surface.Endpoints,
+		})
+		if err != nil {
+			log.Printf("WARNING: stored-XSS check on %q failed: %v", it.Target, llm.Redact(err.Error()))
+			auditWarn(ctx, "stored-XSS check failed")
+			continue
+		}
+		if f != nil {
+			store.Add(ctx, *f)
+		}
+	}
 }
