@@ -217,6 +217,27 @@ func (s *Store) MarkVerifiedUnset() {
 	}
 }
 
+// DemoteUnverifiedToConcerns marks every Unverified finding as a manual-review
+// concern and returns how many were demoted. The results gate uses it when a
+// re-verification round has already run: an unverified finding has no native
+// oracle that could ever prove it, so looping again cannot change the outcome —
+// demoting keeps it visible in the review tier while letting the engagement
+// conclude instead of burning the loop budget.
+func (s *Store) DemoteUnverifiedToConcerns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for i := range s.findings {
+		f := &s.findings[i]
+		if !f.Unverified || f.Verification == "concern" {
+			continue
+		}
+		f.Verification = "concern"
+		n++
+	}
+	return n
+}
+
 // ExportJSON writes all findings as an indented JSON array.
 func (s *Store) ExportJSON(w io.Writer) error {
 	enc := json.NewEncoder(w)

@@ -136,7 +136,7 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 	if err := os.Chmod(outDir, 0o700); err != nil {
 		return err
 	}
-	findings := RedactFindings(store.List())
+	findings := SoftenUnverified(RedactFindings(store.List()))
 	reported, unresolved := partition(findings)
 	data := reportData{Findings: reported, Unresolved: unresolved,
 		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome,

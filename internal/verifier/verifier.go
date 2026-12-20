@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/cntunglam/rat/internal/finding"
 	"github.com/cntunglam/rat/internal/llm"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/workspace"
@@ -251,6 +252,19 @@ func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace
 		store = nil
 	}
 
+	// A re-verification round has already run and still left findings unverified.
+	// Those have no native oracle that could ever prove them, so asking the target
+	// again cannot change the outcome — demote them to the manual-review tier and
+	// let the engagement conclude instead of looping until the cap.
+	if demoted, derr := demoteAfterRepeatVerification(w, store); derr != nil {
+		return Decision{}, derr
+	} else if demoted > 0 {
+		// Re-read so the gate sees the demoted tiers.
+		if st, lerr := w.LoadResults(); lerr == nil {
+			store = st
+		}
+	}
+
 	var b strings.Builder
 	b.WriteString("Findings:\n")
 	if store != nil {
@@ -293,6 +307,39 @@ func (m ModelVerifier) ReviewResults(ctx context.Context, w *workspace.Workspace
 		// recognised decision: fail closed and do not advance.
 		return Decision{}, fmt.Errorf("%w: unrecognised action %q (to=%q)", ErrUnparseableResults, d.Action, d.To)
 	}
+}
+
+// demoteAfterRepeatVerification demotes still-unverified findings to the
+// manual-review tier when the engagement has ALREADY looped back for
+// re-verification once. It returns how many findings were demoted (0 = nothing
+// to do, the normal first-pass behaviour).
+//
+// Rationale: an unverified finding is one no native oracle could prove. Ordering
+// another execute round can only re-observe it, not prove it, so the previous
+// behaviour looped until the engagement's loop cap and (in a measured live run)
+// consumed the whole token budget on an impossible order. One attempt is honoured;
+// after that the finding stays visible as a concern and the run proceeds.
+func demoteAfterRepeatVerification(w *workspace.Workspace, store *finding.Store) (int, error) {
+	if store == nil || w == nil {
+		return 0, nil
+	}
+	if w.State.Loopbacks <= 0 {
+		return 0, nil
+	}
+	// Only a loop-back recorded by the VERIFY gate counts: a plan-gate loop is a
+	// different situation entirely.
+	last := w.State.LoopHistory
+	if len(last) == 0 || last[len(last)-1].Gate != "verify" {
+		return 0, nil
+	}
+	n := store.DemoteUnverifiedToConcerns()
+	if n == 0 {
+		return 0, nil
+	}
+	if err := w.SaveResults(store); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // loadPlan returns the plan items, treating a missing plan file as empty.
