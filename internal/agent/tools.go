@@ -52,6 +52,20 @@ const paramOnlySchema = `{"type":"object","properties":{"url":{"type":"string"},
 	accountArgSchema +
 	`},"required":["url","param"]}`
 
+// storedXSSSchema is the JSON schema of test_stored_xss. The preferred submit
+// source is a CAPTURED BROWSER FORM (page + document.forms index) so the payload
+// rides the form's live values (an anti-CSRF token, hidden ids) and the target
+// accepts the submission; a direct POST endpoint (url) is the fallback. The
+// class and the gate are tool-derived — no class argument exists.
+const storedXSSSchema = `{"type":"object","properties":{` +
+	`"page":{"type":"string","description":"URL of the page the captured form was rendered from (its document.forms index selects the form). Required for the captured-form path."},` +
+	`"form":{"type":"integer","description":"document.forms index of the captured form on page."},` +
+	`"url":{"type":"string","description":"POST endpoint to submit through when no captured form is used (page+form take precedence)."},` +
+	`"field":{"type":"string","description":"Form field that carries the marked payload; omit to use the first plausible field (anti-CSRF token, password and file fields are never used)."},` +
+	`"method":{"type":"string","description":"Submit method for the url form; defaults to POST. A GET form is refused: it stores nothing."},` +
+	accountArgSchema +
+	`}}`
+
 func toolDefs() []llm.ToolDef {
 	obj := func(s string) json.RawMessage { return json.RawMessage(s) }
 	return []llm.ToolDef{
@@ -161,6 +175,21 @@ const resetRateLimitClass = "missing-rate-limit-reset"
 // model argument.
 const registrationRateLimitClass = "missing-rate-limit-registration"
 
+// sqlInjectionTimeClass is the tool-derived vulnerability class of the
+// time-based SQL injection family that test_sqli runs AFTER its read-class
+// families found nothing. It is DISTINCT from "sql-injection": its probes
+// deliberately stall the target's database, so the class is switch-gated and
+// mutating in internal/plan and an approved read-class sql-injection item never
+// arms it. The gate and the recorded finding always use this constant, never a
+// model argument (test_sqli exposes no class arg).
+const sqlInjectionTimeClass = checks.SQLiTimeClass
+
+// storedXSSClass is the tool-derived vulnerability class for the test_stored_xss
+// check. Like sqlInjectionTimeClass it is switch-gated and mutating in
+// internal/plan, so the gate and the recorded finding always use this constant,
+// never a model argument (test_stored_xss exposes no class arg).
+const storedXSSClass = checks.StoredXSSClass
+
 // runDOMXSSDef is the execute-phase tool the model uses to RUN an approved
 // DOM-XSS check against one page parameter. Like the other intrusive tools it is
 // hard-gated in dispatch: the class is the tool-derived "dom-xss" constant (never
@@ -253,6 +282,25 @@ func testRegistrationRateLimitDef() llm.ToolDef {
 		Schema:      json.RawMessage(`{"type":"object","properties":{}}`)}
 }
 
+// testStoredXSSDef is the execute-phase tool the model uses to RUN an approved
+// stored-XSS proof: it submits a uniquely-marked, inert element payload through
+// a captured form (read live from the page by the execute browser, so the form's
+// own anti-CSRF token rides along) or through a direct POST endpoint, then
+// re-fetches the sink candidates anonymously and as each configured account and
+// reports whether the stored value became a real HTML element. It is
+// DESTRUCTIVE-CAPABLE (the target PERSISTS the payload), so like test_rate_limit
+// it runs only when allow_destructive is enabled AND an approved mutating
+// stored-xss plan item covers the target; the class is fixed to stored-xss
+// regardless of any argument. It is advertised ONLY in execute and ONLY when the
+// execute browser exists (the captured-form path reads the form through it, and
+// that browser is itself gated behind allow_destructive), so it lives outside the
+// always-on toolDefs set.
+func testStoredXSSDef() llm.ToolDef {
+	return llm.ToolDef{Name: "test_stored_xss",
+		Description: "Run an approved stored (persistent) XSS proof (execute phase): submit a uniquely-marked, inert element payload through a captured form (page + document.forms index, so the form's live values ride along) or through a direct POST endpoint (url), then re-fetch the sink candidates — the submit endpoint as a GET, the page the form was rendered from, and the discovered endpoints sharing its path prefix — anonymously and as each configured account, and report whether the stored value became a real HTML element. A browser render of a proven sink adds DOM-execution evidence. DESTRUCTIVE-CAPABLE: the target persists the payload, so it runs only when allow_destructive is enabled AND an approved mutating stored-xss plan item covers the target; the class is fixed to stored-xss regardless of any argument.",
+		Schema:      json.RawMessage(storedXSSSchema)}
+}
+
 // discoverTools and executeTools name the tools each phase exposes. discover is
 // propose-only plus passive detection; execute offers the intrusive checks (each
 // still hard-gated in dispatch against the approved plan) plus the plumbing they
@@ -295,7 +343,7 @@ func toolDefsFor(phase string) []llm.ToolDef {
 func (a *Agent) toolDefsForPhase() []llm.ToolDef {
 	defs := toolDefsFor(a.phase)
 	if a.phase == "execute" && a.browser != nil {
-		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef(), testResetRateLimitDef(), testRegistrationRateLimitDef())
+		defs = append(defs, runDOMXSSDef(), testSessionDef(), testRateLimitDef(), testResetRateLimitDef(), testRegistrationRateLimitDef(), testStoredXSSDef())
 	}
 	return defs
 }
@@ -485,7 +533,7 @@ func (a *Agent) DispatchTool(ctx context.Context, name string, rawArgs json.RawM
 // (allow_destructive) check.
 func isDestructiveClass(class string) bool {
 	switch class {
-	case jwtForgeryClass, rateLimitClass, resetRateLimitClass, registrationRateLimitClass:
+	case jwtForgeryClass, rateLimitClass, resetRateLimitClass, registrationRateLimitClass, sqlInjectionTimeClass, storedXSSClass:
 		return true
 	}
 	return false
@@ -621,6 +669,59 @@ func (a *Agent) approvedMutatingFor(class, target, param string) bool {
 		}
 	}
 	return false
+}
+
+// timeSQLiGate reports why the time-based SQL injection family may NOT run for
+// (target, param), or "" when it may. It copies the rate-limit gate pattern: the
+// master allow_destructive kill-switch first, then an explicitly approved
+// MUTATING item of the tool-derived sql-injection-time class — an approved
+// read-class sql-injection item never arms it. The result is a REASON, not a
+// refusal: test_sqli's read-class families already ran, so a closed time gate
+// degrades to a skip note in that tool's result instead of refusing the call.
+// Either way ZERO time probes are sent.
+func (a *Agent) timeSQLiGate(target, param string) string {
+	if !a.allowDestructive {
+		return "allow_destructive is not enabled for this engagement"
+	}
+	if a.approvedMutatingForOrSource(sqlInjectionTimeClass, target, param) {
+		return ""
+	}
+	return fmt.Sprintf("no approved mutating %s plan item covers this injection point", sqlInjectionTimeClass)
+}
+
+// timeSQLiResult runs the switch-gated time-based SQLi family for one injection
+// point and renders the tool result. A closed gate sends zero probes and reports
+// the skip alongside the read-class outcome, so "no finding" is never read as
+// time-based coverage that did not happen.
+func (a *Agent) timeSQLiResult(ctx context.Context, rawURL, param, method, account string) (string, error) {
+	if reason := a.timeSQLiGate(rawURL, param); reason != "" {
+		return marshal(map[string]any{
+			"result":     "no finding from this check; absence of a signal is not proof the endpoint is secure",
+			"time_based": "skipped: " + reason,
+		})
+	}
+	f, err := injectionWithAuthRetry(a, account, false, func(acct string) (*finding.Finding, error) {
+		return checks.CheckSQLiTime(ctx, a.eng, rawURL, param, method, acct, checks.DefaultTimeSQLiOptions())
+	})
+	return a.checkResult(f, err)
+}
+
+// storedXSSGate enforces the destructive gate for test_stored_xss: the master
+// allow_destructive kill-switch first (with it off, nothing is submitted, read
+// or rendered), then an explicitly approved MUTATING item of the tool-derived
+// stored-xss class. Both refusals begin with gateRefusalPrefix — the prefix the
+// agent loop already counts as unproductive — so a model that keeps emitting a
+// gated stored-XSS call is stopped by stall detection without adding a new
+// prefix to the loop's classification chain. A non-empty return is a refusal:
+// the caller must submit nothing and record nothing.
+func (a *Agent) storedXSSGate(target, param string) string {
+	if !a.allowDestructive {
+		return fmt.Sprintf("%s can authorize %s for %s: allow_destructive is not enabled for this engagement", gateRefusalPrefix, storedXSSClass, target)
+	}
+	if a.approvedMutatingForOrSource(storedXSSClass, target, param) {
+		return ""
+	}
+	return fmt.Sprintf("%s for %s %s: the proof submits a payload the target persists, so an approved MUTATING %s item is required", gateRefusalPrefix, storedXSSClass, target, storedXSSClass)
 }
 
 // stackGate enforces the execute-phase approval gate for one native stack
@@ -899,7 +1000,17 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			}
 			return checks.CheckSQLi(ctx, a.eng, args.URL, loc, acct)
 		})
-		return a.checkResult(f, err)
+		if err != nil {
+			return "", err
+		}
+		if f != nil {
+			return a.checkResult(f, nil)
+		}
+		// The read-class families (error, boolean string/numeric, UNION) found
+		// nothing: the time-based family is the blind-injection fallback, and it is
+		// destructive-capable, so it runs only behind allow_destructive AND an
+		// approved mutating sql-injection-time item (else it is reported skipped).
+		return a.timeSQLiResult(ctx, args.URL, loc, args.Method, account)
 	case "test_reflected_xss":
 		var args struct {
 			URL     string `json:"url"`
@@ -1466,6 +1577,83 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		}
 		id := a.recordRateLimitFinding(ctx, f, a.registrationFlow.URL)
 		return marshal(map[string]any{"recorded": id, "class": f.Class, "verification": f.Verification})
+	case "test_stored_xss":
+		var args struct {
+			Page    string `json:"page"`
+			Form    *int   `json:"form"`
+			URL     string `json:"url"`
+			Field   string `json:"field"`
+			Method  string `json:"method"`
+			Account string `json:"account"`
+		}
+		if err := json.Unmarshal(tc.Args, &args); err != nil {
+			return "", fmt.Errorf("invalid args: %w", err)
+		}
+		account, err := a.injectionAccount(args.Account)
+		if err != nil {
+			return "", err
+		}
+		// Resolve the submit source BEFORE the gate (the gate keys on it) but read
+		// the form only AFTER it: reading live form values renders the page, so a
+		// gated call must drive no browser and send no request. The captured-form
+		// path gates on (page, document.forms index) — exactly the pair the
+		// discover-phase stored-xss proposal carries — and the direct path on
+		// (endpoint, field).
+		captured := args.Page != "" && args.Form != nil
+		gateTarget, gateParam := args.URL, args.Field
+		if captured {
+			gateTarget, gateParam = args.Page, fmt.Sprintf("%d", *args.Form)
+		} else if args.URL == "" {
+			return "", errors.New("test_stored_xss requires either page+form (a captured browser form) or url (a POST endpoint)")
+		}
+		// Master kill-switch FIRST, then the approved mutating item: the proof
+		// writes attacker content to the target's storage, so with the switch off
+		// nothing is submitted, read or rendered and zero requests are spent.
+		if ref := a.storedXSSGate(gateTarget, gateParam); ref != "" {
+			return ref, nil
+		}
+		form := checks.StoredXSSForm{Action: args.URL, Method: args.Method, Field: args.Field}
+		if captured {
+			// The captured form's LIVE values (hidden anti-CSRF token included) ride
+			// along so the target accepts the submission; only the payload field is
+			// replaced. Reading them is best-effort: a missing browser or an
+			// unreadable form is a benign skip, never a probe or a claim.
+			fr, ok := a.browser.(browserrecon.FormReader)
+			if !ok {
+				return `{"result":"stored-xss check skipped: no browser is available to read the captured form"}`, nil
+			}
+			fv, err := fr.ReadFormValues(ctx, args.Page, *args.Form)
+			if err != nil {
+				return `{"result":"stored-xss check skipped: the captured form could not be read"}`, nil
+			}
+			form = checks.StoredXSSForm{Action: fv.Action, Method: fv.Method, Fields: fv.Fields, Field: args.Field, PageURL: args.Page}
+		}
+		// The sinks are re-fetched anonymously AND as every configured account: a
+		// stored payload may render for every visitor or only for the identity that
+		// reads it.
+		accounts := make([]string, 0, len(a.accounts))
+		for _, ac := range a.accounts {
+			accounts = append(accounts, ac.ID)
+		}
+		f, err := injectionWithAuthRetry(a, account, false, func(acct string) (*finding.Finding, error) {
+			return checks.CheckStoredXSS(ctx, a.eng, checks.StoredXSSInput{
+				Form:       form,
+				Account:    acct,
+				Accounts:   accounts,
+				Surface:    a.surface.Endpoints,
+				ConfirmDOM: a.storedXSSDOMConfirm(),
+			})
+		})
+		if err != nil {
+			return "", err
+		}
+		if f == nil {
+			return a.checkResult(nil, nil)
+		}
+		// A hit is backed by the native oracle, so the finding is stored DIRECTLY to
+		// preserve its natively built (scrubbed, token-free) evidence.
+		id := a.recordStoredXSSFinding(ctx, f, gateTarget)
+		return marshal(map[string]any{"recorded": id, "class": f.Class})
 	case "scan_frontend_secrets":
 		sensitive, unknown := checks.FrontendSecretFindings(a.surface)
 		for _, f := range sensitive {
@@ -1666,6 +1854,63 @@ func (a *Agent) recordRateLimitFinding(ctx context.Context, f finding.Finding, t
 	}
 	f.Active = true
 	return a.store.Add(ctx, f)
+}
+
+// recordStoredXSSFinding stores a proven stored-XSS finding directly, mirroring
+// recordRateLimitFinding: the natively built finding (Unverified=false, its
+// submitted-values-free scrubbed evidence, and the sink URL as its endpoint) is
+// preserved and marked Active since it is produced by executing an approved plan
+// item. When the finding carries no endpoint of its own the gated target is
+// attached (redacted) so the finding stays addressable.
+func (a *Agent) recordStoredXSSFinding(ctx context.Context, f *finding.Finding, target string) string {
+	if f.Endpoint == "" {
+		f.Endpoint = llm.RedactURL(target)
+	}
+	f.Active = true
+	return a.store.Add(ctx, *f)
+}
+
+// storedXSSDOMConfirm builds the stored-XSS oracle's optional browser
+// confirmation: it renders a PROVEN sink in the shared execute browser and
+// reports whether the stored marker executed in a DOM sink — the same
+// observation run_dom_xss makes, via the browser's DOMXSSProber. It returns nil
+// when no browser (or no DOM prober) is available, which leaves the HTTP
+// marker-start-tag proof as the finding. A probe error or a non-executing sink is
+// simply "no upgrade": the browser can never turn a miss into a hit.
+func (a *Agent) storedXSSDOMConfirm() func(context.Context, string, string, string) (finding.Evidence, bool) {
+	if a.browser == nil {
+		return nil
+	}
+	prober, ok := a.browser.(browserrecon.DOMXSSProber)
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, sinkURL, field, marker string) (finding.Evidence, bool) {
+		obs, err := prober.ProbeDOMXSS(ctx, sinkURL, field, marker)
+		if err != nil || !obs.Executed {
+			return finding.Evidence{}, false
+		}
+		sink := strings.TrimSpace(obs.Sink)
+		if sink == "" {
+			sink = "script-executing DOM sink"
+		}
+		// A post-redirect FinalURL can carry a secret (token) in its query or
+		// fragment; strip both before embedding it in evidence (same idiom as
+		// browserrecon.CheckDOMXSS).
+		final := obs.FinalURL
+		if final == "" {
+			final = sinkURL
+		}
+		if i := strings.IndexAny(final, "?#"); i >= 0 {
+			final = final[:i]
+		}
+		return finding.Evidence{
+			Request:  finding.CapturedRequest{Method: "GET", URL: sinkURL},
+			Response: finding.CapturedResponse{Status: 200},
+			Note: fmt.Sprintf("browser confirmation: rendering the sink %s executed the stored marker %q (submitted in the %q field) in a DOM sink (%s); the payload only sets a unique marker and performs no other action",
+				final, marker, field, sink),
+		}, true
+	}
 }
 
 // nonexistentEmail returns a format-valid email with a random local part that is

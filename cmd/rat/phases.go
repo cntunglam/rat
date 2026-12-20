@@ -1049,6 +1049,45 @@ func csrfProposals(forms []browserrecon.Form, cookies []*http.Cookie, cfg *confi
 	return out
 }
 
+// storedXSSProposals proposes ONE destructive-gated, mutating stored-XSS proof
+// per captured browser form that can carry a payload, only when the browser ran
+// and allow_destructive is on — mirroring csrfProposals: the item's Target is the
+// PAGE the form was rendered from and its Param is the form's document.forms
+// index, exactly the pair test_stored_xss gates on (it re-reads the form's live
+// values through the execute browser, submits the uniquely-marked payload and
+// re-fetches the sinks that render stored content). A form qualifies only when it
+// posts (a GET form persists nothing) and has at least one field that can carry
+// the payload — checks.StoredXSSField never picks an anti-CSRF token, a
+// credential or a file field. Both the page and the (already resolved) form
+// action must be in scope. Never auto-approvable: the target PERSISTS the
+// submitted payload, so the class is switch-gated and mutating (plan.Classify)
+// and the item reaches execution only via an explicit operator `approve --item`,
+// never the --all-safe sweep. plan.Merge dedups, so a re-run never double-adds it.
+func storedXSSProposals(forms []browserrecon.Form, cfg *config.Engagement, pol *policy.Engine, browserRan bool) []plan.Item {
+	if !(browserRan && cfg.AllowDestructive) {
+		return nil
+	}
+	var out []plan.Item
+	for _, form := range forms {
+		if strings.EqualFold(strings.TrimSpace(form.Method), "GET") || checks.StoredXSSField(form.Fields) == "" {
+			continue
+		}
+		if pol != nil && (!pol.Check("GET", form.PageURL).Allowed || !pol.Check("GET", form.Action).Allowed) {
+			continue
+		}
+		out = append(out, plan.Item{
+			ID:        plan.NewID(),
+			Class:     checks.StoredXSSClass,
+			Target:    form.PageURL,
+			Param:     strconv.Itoa(form.Index),
+			Rationale: "a state-changing form accepts user content; submit a uniquely-marked inert element payload through it and re-fetch the sinks that render stored content (anonymously and per account) to prove stored XSS. Destructive (the target persists the payload): approve explicitly to run.",
+			Mutating:  plan.Classify(checks.StoredXSSClass, form.Method),
+			Status:    plan.StatusProposed,
+		})
+	}
+	return out
+}
+
 // domXSSProposals deterministically proposes a non-mutating DOM-XSS check for each
 // hash-routed fragment sink on every in-scope target, but only when the discover
 // browser pass ran (browserRan) — the DOM-XSS check needs a real browser to render
@@ -1441,6 +1480,11 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// only when the browser ran AND allow_destructive is on, propose the
 	// switch-gated, mutating cross-origin replay. Never auto-approved.
 	merged = plan.Merge(merged, csrfProposals(rawBrowserForms, browserSession.Cookies, cfg, pol, browserRan))
+	// Stored XSS: for each captured form that can carry a payload, and only when
+	// the browser ran AND allow_destructive is on, propose the switch-gated,
+	// mutating stored-XSS proof (submit the marked payload, then re-fetch the
+	// sinks). Never auto-approved.
+	merged = plan.Merge(merged, storedXSSProposals(rawBrowserForms, cfg, pol, browserRan))
 	// A03 DOM-XSS: when the browser pass ran, propose a non-mutating DOM-XSS check
 	// for each hash-routed fragment sink discovered in the surface (falling back to
 	// the well-known #/search?q= seed when none was found) on every in-scope target.
