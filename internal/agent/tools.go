@@ -96,8 +96,8 @@ func toolDefs() []llm.ToolDef {
 			Schema: obj(paramOnlySchema)},
 		{Name: "test_nosqli", Description: "Test an injection point for NoSQL (operator) injection; the location is sent as a Mongo-style $ne operator object. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field (login body) — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
 			Schema: obj(injectionSchema)},
-		{Name: "test_ssrf", Description: "Test a URL-ish query parameter for server-side request forgery (non-destructive, GET-only): injects a uniquely-marked OAST collaborator callback URL and proves the flaw ONLY when the collaborator records a DNS/HTTP interaction for that marker. Payloads never address internal/link-local/metadata hosts. Requires the configured OAST collaborator (oast.server_url); without it the check is skipped with zero probes. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
-			Schema: obj(paramOnlySchema)},
+		{Name: "test_ssrf", Description: "Test a URL-ish parameter for server-side request forgery: injects a uniquely-marked OAST collaborator callback URL and proves the flaw ONLY when the collaborator records a DNS/HTTP interaction for that marker. Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a request BODY field, sent once form-urlencoded and once as JSON — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Payloads never address internal/link-local/metadata hosts. Requires the configured OAST collaborator (oast.server_url); without it the check is skipped with zero probes. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
+			Schema: obj(injectionSchema)},
 		{Name: "test_command_injection", Description: "Test an injection point for OS command injection, proven by a unique-nonce out-of-band collaborator callback (; | $() backtick × curl/wget/ping-DNS variants) or an exact in-band nonce echo (never a mere reflection of the input). Default (no method / GET) probes a URL query parameter non-destructively. Supply a non-GET method (e.g. POST) and field to probe a form BODY field with callback + sleep-timing variants — DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating plan item covers it. Requires the configured OAST collaborator (oast.server_url); without it the check is skipped with zero probes. Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
 			Schema: obj(injectionSchema)},
 		{Name: "test_xxe", Description: "Test an endpoint observed serving/accepting XML for XXE (XML external entity) injection by POSTing crafted XML bodies. ALWAYS mutating / DESTRUCTIVE-CAPABLE: runs only when allow_destructive is enabled AND an approved mutating xxe plan item covers the target. In-band proof = a resolved system-file content pattern in the response absent from the request; out-of-band proof = a parameter-entity DTD fetch hitting the configured collaborator (in-band family runs without a collaborator). Pass account to probe as a configured account (authenticated surface); omit for anonymous.",
@@ -1218,6 +1218,8 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		var args struct {
 			URL     string `json:"url"`
 			Param   string `json:"param"`
+			Method  string `json:"method"`
+			Field   string `json:"field"`
 			Account string `json:"account"`
 		}
 		if err := json.Unmarshal(tc.Args, &args); err != nil {
@@ -1227,9 +1229,12 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 		if err != nil {
 			return "", err
 		}
+		loc, body := injectLocation(args.Param, args.Field, args.Method)
 		// The class is tool-derived ("ssrf"), never from model args, so the model
-		// cannot steer the gate or the recorded class.
-		if ref := a.executeGate(ssrfClass, args.URL, args.Param); ref != "" {
+		// cannot steer the gate or the recorded class. A body probe mutates, so the
+		// dispatch's mutating gate (allow_destructive + an approved mutating item)
+		// governs it, exactly like the other body-injection oracles.
+		if ref := a.injectionGate(ssrfClass, args.URL, loc, args.Method); ref != "" {
 			return ref, nil
 		}
 		// Fail-closed without a collaborator: the proof channel IS the OAST
@@ -1239,6 +1244,9 @@ func (a *Agent) dispatchTool(ctx context.Context, tc llm.ToolCall) (string, erro
 			return oastSkipResult("ssrf"), nil
 		}
 		f, err := injectionWithAuthRetry(a, account, true, func(acct string) (finding.Finding, error) {
+			if body {
+				return checks.CheckSSRFBody(ctx, a.eng, a.oast, args.URL, loc, args.Method, acct)
+			}
 			return checks.CheckSSRF(ctx, a.eng, a.oast, args.URL, args.Param, acct)
 		})
 		if err != nil {

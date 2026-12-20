@@ -75,6 +75,16 @@ header parse. Inferring the hit from the final URL is ambiguous with the hardene
 the FIRST-HOP `Location` in the engine even when the redirect is in-scope and followed,
 which makes both variants provable under the existing host==marker oracle.
 
+### SSRF body/JSON — request-template replay and JSON key mining
+Body-field SSRF is now probed form-urlencoded and as a single-field JSON object
+(`CheckSSRFBody`), and the discover floor proposes it for every captured non-GET
+form with a URL-ish field. Two gaps remain: (a) no request TEMPLATE replay, so a
+JSON endpoint that also requires sibling fields (ids, tokens) may reject the
+single-field body; (b) JSON URL-ish KEYS observed in API responses are not mined
+into the surface, so an endpoint that is only reachable by JSON (no form, not
+linked) is still not auto-proposed — it needs a model/tool probe with
+`test_ssrf {method, field}`.
+
 ### OAST probe cost — budget reservation
 GET command-injection sends up to 16 target probes plus one full `wait` window per
 item, and up to 20 promoted items per class, with no budget reservation (the sweep in

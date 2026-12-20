@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/cntunglam/rat/internal/oast"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,6 +25,7 @@ import (
 	"github.com/cntunglam/rat/internal/finding"
 	"github.com/cntunglam/rat/internal/httpengine"
 	"github.com/cntunglam/rat/internal/llm"
+	"github.com/cntunglam/rat/internal/oast"
 	"github.com/cntunglam/rat/internal/plan"
 	"github.com/cntunglam/rat/internal/policy"
 	"github.com/cntunglam/rat/internal/recon"
@@ -644,4 +644,115 @@ func TestRunInjectionSweep_BoundsTheOutOfBandPhase(t *testing.T) {
 	assert.Less(t, elapsed, time.Duration(sweepMaxOOBItems)*sweepOOBWindow+5*time.Second,
 		"the out-of-band phase must be bounded by items x window")
 	assert.Positive(t, hits, "the probes are still actually sent")
+}
+
+// Body SSRF: proposed only with allow_destructive AND a collaborator, only for
+// URL-ish fields of non-GET forms, always mutating, never auto-approvable.
+func TestSSRFBodyProposals_GatedAndScoped(t *testing.T) {
+	pol := sweepTestPolicy("app.example.com")
+	form := browserrecon.Form{
+		PageURL: "https://app.example.com/profile",
+		Action:  "https://app.example.com/profile/image",
+		Method:  "POST",
+		Fields:  []string{"imageUrl", "csrf", "nickname"},
+		Index:   0,
+	}
+	getForm := form
+	getForm.Method = "GET"
+	offScope := form
+	offScope.Action = "https://evil.example.org/profile/image"
+
+	armed := &config.Engagement{AllowDestructive: true}
+
+	got := ssrfBodyProposals([]browserrecon.Form{form}, armed, pol, true)
+	require.Len(t, got, 1, "only the URL-ish field is a body-SSRF candidate")
+	assert.Equal(t, "imageUrl", got[0].Param)
+	assert.Equal(t, "ssrf", got[0].Class)
+	assert.True(t, got[0].Mutating, "a body probe mutates")
+	assert.False(t, plan.AutoApprovable(got[0]), "never auto-approvable")
+	assert.Equal(t, plan.StatusProposed, got[0].Status)
+
+	assert.Empty(t, ssrfBodyProposals([]browserrecon.Form{form}, armed, pol, false),
+		"no proposal without a collaborator (the callback is the proof channel)")
+	assert.Empty(t, ssrfBodyProposals([]browserrecon.Form{form}, &config.Engagement{}, pol, true),
+		"no proposal without allow_destructive")
+	assert.Empty(t, ssrfBodyProposals([]browserrecon.Form{getForm}, armed, pol, true),
+		"a GET form cannot carry a body")
+	assert.Empty(t, ssrfBodyProposals([]browserrecon.Form{offScope}, armed, pol, true),
+		"an out-of-scope action is skipped")
+}
+
+// An approved body-SSRF item is executed by the floor and records the proof.
+func TestRunSSRFBodyChecks_ProvenFromCLIPath(t *testing.T) {
+	col := newBlockingOAST()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		col.fire(markerOfURL(r.PostForm.Get("imageUrl")))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+
+	eng := httpengine.New(nil, sweepTestPolicy(u.Hostname()), 50)
+	store := finding.NewStore()
+	runSSRFBodyChecks(context.Background(), []plan.Item{{
+		ID:       "ssrf1",
+		Class:    "ssrf",
+		Target:   srv.URL + "/profile/image",
+		Param:    "imageUrl",
+		Mutating: true,
+		Status:   plan.StatusApproved,
+	}}, eng, col, store, nil)
+
+	var found bool
+	for _, f := range store.List() {
+		if f.Class == "ssrf" {
+			found = true
+		}
+	}
+	assert.True(t, found, "the approved body-SSRF item must be executed by the CLI floor")
+}
+
+// blockingOAST fires the marker when the fake target "fetches" the payload.
+type blockingOAST struct {
+	mu      sync.Mutex
+	markers map[string]bool
+}
+
+func newBlockingOAST() *blockingOAST { return &blockingOAST{markers: map[string]bool{}} }
+
+func (c *blockingOAST) NewMarker() (string, error) { return "mk" + strconv.Itoa(len(c.markers)+1), nil }
+func (c *blockingOAST) PayloadURL(m string) (string, error) {
+	return "http://" + m + ".corr.oast.test/", nil
+}
+func (c *blockingOAST) CallbackHost(m string) (string, error) { return m + ".corr.oast.test", nil }
+func (c *blockingOAST) ServerURL() string                     { return "https://oast.test" }
+func (c *blockingOAST) fire(marker string) {
+	if marker == "" {
+		return
+	}
+	c.mu.Lock()
+	c.markers[marker] = true
+	c.mu.Unlock()
+}
+func (c *blockingOAST) WaitForHits(_ context.Context, markers []string) (oast.Hit, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range markers {
+		if c.markers[m] {
+			return oast.Hit{Type: "http", Marker: m, Detail: m + ".corr.oast.test"}, nil
+		}
+	}
+	return oast.Hit{}, oast.ErrTimeout
+}
+
+func markerOfURL(raw string) string {
+	raw = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "http://"), "https://")
+	if i := strings.IndexAny(raw, "/:"); i > 0 {
+		raw = raw[:i]
+	}
+	if i := strings.Index(raw, "."); i > 0 {
+		return raw[:i]
+	}
+	return ""
 }
