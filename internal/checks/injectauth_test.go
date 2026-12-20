@@ -101,10 +101,14 @@ func normalizeMarkers(s string) string {
 }
 
 // goldenAnonymousSequences pins the EXACT request sequence each check sends
-// when accountID == "" — recorded from the pre-account (main @ 9b6c3c1) code
-// against the same static-200 server, modulo the per-run random markers. Any
-// drift in the anonymous default (extra/missing probe, changed encoding,
-// changed method/body, a leaked credential header) fails this golden.
+// when accountID == "". Its identity-bearing shape was recorded from the
+// pre-account (main @ 9b6c3c1) code against the same static-200 server; the
+// payload families added since (the numeric boolean and UNION SQLi families, the
+// SSTI dialects, the open-redirect variants) EXTEND the sequences, and every
+// extension must keep the properties this golden protects: no credential header,
+// no cookie, the exact wire encoding, the same method and body shape — modulo the
+// per-run random markers. Any other drift in the anonymous default (a missing
+// probe, a changed encoding, a leaked credential) fails this golden.
 var goldenAnonymousSequences = map[string][]string{
 	"CheckSQLi": {
 		`GET /item?id=1 ct="" auth="" cookie="" body=""`,
@@ -200,6 +204,9 @@ var goldenAnonymousSequences = map[string][]string{
 	},
 	"CheckOpenRedirect": {
 		`GET /go?url=https%3A%2F%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
+		`GET /go?url=%2F%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
+		`GET /go?url=https%3A%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
+		`GET /go?url=https%3A%5C%2F%5C%2F{HEX}.aipentest.example%2F ct="" auth="" cookie="" body=""`,
 	},
 }
 
