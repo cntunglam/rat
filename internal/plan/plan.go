@@ -35,6 +35,12 @@ type Item struct {
 	// as before. Two stack checks that share class+target but differ by CheckID
 	// are distinct items: one's approval never gates the other.
 	CheckID string `json:"check_id,omitempty"`
+	// AccountID is the identity the check must act as ("" = anonymous). The
+	// deterministic injection sweep sets it to the primary account for an
+	// endpoint it OBSERVED answering 401 to an anonymous request, so the planned
+	// probe reaches the authenticated surface; every other proposal leaves it
+	// empty, which keeps the historical anonymous behavior byte-identical.
+	AccountID string `json:"account_id,omitempty"`
 }
 
 // readClasses are the classes whose checks are read-only when issued with a
@@ -331,6 +337,21 @@ func Merge(existing, proposed []Item) []Item {
 		out = append(out, p)
 	}
 	return out
+}
+
+// SweepBudgetRequests reports how many target requests the deterministic
+// injection sweep may spend out of a phase budget with `remaining` requests
+// left: at most 40% of them, rounded DOWN so the reservation can never exceed
+// its share. The arithmetic is exact integer math — the sweep is a coverage
+// floor, not the main event, so it must leave the larger share of the budget to
+// the agent loop and the other deterministic checks. Zero (or negative)
+// remaining yields zero, which the sweep reads as "propose nothing": no budget
+// is no error.
+func SweepBudgetRequests(remaining int) int {
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining * 2 / 5 // 40%, floored
 }
 
 // NewID returns a random id (16 hex chars, 64 bits) usable as an approval

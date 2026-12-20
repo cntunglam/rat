@@ -506,3 +506,25 @@ func TestPoll_EncryptedEnvelopeIsReportedNotSilent(t *testing.T) {
 	_, err = c.WaitForHits(context.Background(), []string{"abc123"})
 	require.ErrorIs(t, err, ErrEncryptedEnvelope)
 }
+
+// WaitForHitsWithin bounds one call by the caller's window: our own expiry is
+// reported as ErrTimeout (the "no interaction" contract), not a ctx error.
+func TestWaitForHitsWithin_BoundedWindow(t *testing.T) {
+	f, srv := newFakeInteractsh(t)
+	f.pollBody = `{"dns":[],"http":[],"smtp":[]}`
+	c, err := Register(context.Background(), testConfig(srv.URL))
+	require.NoError(t, err)
+
+	start := time.Now()
+	hit, err := c.WaitForHitsWithin(context.Background(), []string{"abc123"}, 150*time.Millisecond)
+	require.ErrorIs(t, err, ErrTimeout)
+	assert.Empty(t, hit.Marker)
+	assert.Less(t, time.Since(start), 2*time.Second, "the caller's short window must bound the wait")
+
+	// A window at or above the configured wait keeps the normal behaviour.
+	f.pollBody = "" // back to queue-built responses
+	f.QueueDNS(c.CorrelationID(), "abc123")
+	hit, err = c.WaitForHitsWithin(context.Background(), []string{"abc123"}, time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, "abc123", hit.Marker)
+}

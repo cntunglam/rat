@@ -481,3 +481,33 @@ func TestDiscover_CapturesAllCookieNames(t *testing.T) {
 	assert.Contains(t, sig.Cookies, "csrftoken")
 	assert.Contains(t, sig.Cookies, "JSESSIONID", "a cookie after the first must still be harvested")
 }
+
+// A spec's per-operation (and path-level) QUERY parameters are the only place
+// those names are known when no link or bundle carries them, so they are folded
+// into the endpoint's query string — which is what feeds the injection sweep.
+// Non-query parameters (path/header/cookie) must NOT be mined.
+func TestDiscover_MinesOpenAPIQueryParameters(t *testing.T) {
+	srv := site(t, `<html></html>`, ``)
+	spec := filepath.Join(t.TempDir(), "spec.yaml")
+	require.NoError(t, os.WriteFile(spec, []byte(`openapi: 3.0.0
+paths:
+  /v1/search:
+    get:
+      parameters:
+        - {name: q, in: query}
+        - {name: limit, in: query}
+        - {name: X-Trace, in: header}
+        - {name: id, in: path}
+  /v1/items/{id}:
+    parameters:
+      - {name: expand, in: query}
+    get: {}
+  /v1/ping:
+    get: {}
+`), 0o600))
+	s, err := Discover(context.Background(), newEngine(t, srv.URL), []string{srv.URL + "/"}, spec)
+	require.NoError(t, err)
+	assert.Contains(t, s.Endpoints, "/v1/search?limit=&q=", "declared query params are mined, sorted, and omit non-query params")
+	assert.Contains(t, s.Endpoints, "/v1/items/{id}?expand=", "path-level parameters apply to the operations below")
+	assert.Contains(t, s.Endpoints, "/v1/ping", "a path with no query params stays a bare path")
+}
