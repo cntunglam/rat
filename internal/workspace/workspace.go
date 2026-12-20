@@ -89,7 +89,12 @@ type State struct {
 	// a budget/stall/truncated/iteration-cap stop is never presented as a clean
 	// completed run just because the gate advanced.
 	PhaseOutcomes map[string]string
-	UpdatedAt     time.Time
+	// InjectionSweep is the deterministic injection sweep's coverage: discover
+	// records how many candidate parameters the surface offered, execute records
+	// how many the sweep exercised. The report prints it as one line; the zero
+	// value means no sweep ran and the line is omitted.
+	InjectionSweep report.SweepCoverage
+	UpdatedAt      time.Time
 }
 
 // Workspace is an engagement directory plus its loaded state.

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
+	"fmt"
 	htmltemplate "html/template"
 	"os"
 	"path/filepath"
@@ -49,6 +50,34 @@ type RunStats struct {
 	// Outcome describes how the engagement ended (e.g. completed, or stopped
 	// at the loop-back cap with partial results). Empty when unknown.
 	Outcome string
+	// InjectionSweep is the deterministic injection sweep's coverage. Its zero
+	// value (no candidates) renders no line at all.
+	InjectionSweep SweepCoverage
+}
+
+// SweepCoverage is the deterministic injection sweep's coverage record: how
+// many candidate parameters the discovered surface offered, and how many of
+// them the sweep actually exercised. Candidates the sweep could not reach —
+// because the per-class cap or the 40% budget reservation cut them off — are
+// the difference, so "N of M" is never asserted as full coverage.
+type SweepCoverage struct {
+	Candidates int
+	Exercised  int
+}
+
+// Line renders the sweep's one-line coverage note, or "" when no sweep
+// candidates were mined (the report then omits the line entirely rather than
+// claiming coverage of an unexamined surface).
+func (c SweepCoverage) Line() string {
+	if c.Candidates <= 0 {
+		return ""
+	}
+	skipped := c.Candidates - c.Exercised
+	if skipped < 0 {
+		skipped = 0
+	}
+	return fmt.Sprintf("injection sweep: %d of %d candidate params exercised (budget-capped: %d skipped)",
+		c.Exercised, c.Candidates, skipped)
 }
 
 // reportData is the template root: findings plus run-level context.
@@ -58,6 +87,7 @@ type reportData struct {
 	OutOfScopeBlocked int
 	Loopbacks         int
 	Outcome           string
+	InjectionSweep    string
 }
 
 // partition splits the store by lifecycle: passive findings and active findings
@@ -109,7 +139,8 @@ func Render(store *finding.Store, stats RunStats, outDir string) error {
 	findings := RedactFindings(store.List())
 	reported, unresolved := partition(findings)
 	data := reportData{Findings: reported, Unresolved: unresolved,
-		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome}
+		OutOfScopeBlocked: stats.OutOfScopeBlocked, Loopbacks: stats.Loopbacks, Outcome: stats.Outcome,
+		InjectionSweep: stats.InjectionSweep.Line()}
 
 	mdSrc, err := templates.ReadFile("templates/report.md.tmpl")
 	if err != nil {

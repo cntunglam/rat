@@ -138,6 +138,11 @@ func redactSurface(s recon.Surface) recon.Surface {
 	for _, c := range s.FrontendSecrets {
 		out.FrontendSecrets = append(out.FrontendSecrets, recon.SecretCandidate{Value: redactedMarker, Kind: c.Kind, SourceURL: llm.RedactURL(c.SourceURL)})
 	}
+	// AuthRequired carries crawled URLs like Endpoints, so it is redacted the
+	// same way before the surface reaches the model.
+	for _, u := range s.AuthRequired {
+		out.AuthRequired = append(out.AuthRequired, llm.RedactURL(u))
+	}
 	if s.Signals != nil {
 		out.Signals = make(map[string]recon.HostSignals, len(s.Signals))
 		for host, sg := range s.Signals {

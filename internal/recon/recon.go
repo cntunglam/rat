@@ -46,6 +46,13 @@ type Surface struct {
 	FrontendSecrets []SecretCandidate
 	// Signals holds per-host fingerprint signals, keyed by host (host[:port]).
 	Signals map[string]HostSignals
+	// AuthRequired lists the absolute URLs the crawl reached that answered 401
+	// to its ANONYMOUS request. They are the endpoints where an authentication
+	// wall was actually observed, so the deterministic injection sweep plans
+	// their probes as the primary account instead of anonymously. A 403 is
+	// deliberately not recorded: it says "authenticated but forbidden", which a
+	// plain credential upgrade does not resolve. Deduped, in crawl order.
+	AuthRequired []string
 }
 
 // HostSignals are the raw tech-fingerprint signals observed for one host.
@@ -437,6 +444,12 @@ crawl:
 			if errors.Is(err, httpengine.ErrBudget) {
 				break crawl
 			}
+			// An anonymous 401 is the observation that marks this endpoint as
+			// auth-gated; the injection sweep reads it from Surface.AuthRequired.
+			// The engine still returns the response evidence alongside the error.
+			if errors.Is(err, httpengine.ErrAuthFailed) && ev.Response.Status == 401 {
+				c.out.AuthRequired = addUnique(c.out.AuthRequired, it.url)
+			}
 			continue // blocked, auth failure, network error: skip this URL
 		}
 		if ev.Response.Status >= 400 {
@@ -529,17 +542,65 @@ func specPaths(file string) ([]string, error) {
 		return nil, fmt.Errorf("read api spec: %w", err)
 	}
 	var doc struct {
-		Paths map[string]any `yaml:"paths"`
+		Paths map[string]struct {
+			Get    *specOperation `yaml:"get"`
+			Post   *specOperation `yaml:"post"`
+			Put    *specOperation `yaml:"put"`
+			Patch  *specOperation `yaml:"patch"`
+			Delete *specOperation `yaml:"delete"`
+			Head   *specOperation `yaml:"head"`
+			// Path-level parameters apply to every operation below.
+			Parameters []specParameter `yaml:"parameters"`
+		} `yaml:"paths"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil { // YAML parser also accepts JSON
 		return nil, fmt.Errorf("parse api spec: %w", err)
 	}
 	out := make([]string, 0, len(doc.Paths))
-	for p := range doc.Paths {
-		out = append(out, p)
+	for p, item := range doc.Paths {
+		// A spec declares its query parameters per operation (and sometimes at
+		// path level), which is the only place those names are known when no
+		// link or bundle contains them. They are folded into the endpoint as a
+		// query string so the surface — and therefore the injection sweep —
+		// carries them without a second endpoint representation.
+		names := map[string]bool{}
+		collect := func(ps []specParameter) {
+			for _, prm := range ps {
+				if strings.EqualFold(strings.TrimSpace(prm.In), "query") && strings.TrimSpace(prm.Name) != "" {
+					names[prm.Name] = true
+				}
+			}
+		}
+		collect(item.Parameters)
+		for _, op := range []*specOperation{item.Get, item.Post, item.Put, item.Patch, item.Delete, item.Head} {
+			if op != nil {
+				collect(op.Parameters)
+			}
+		}
+		if len(names) == 0 {
+			out = append(out, p)
+			continue
+		}
+		qs := make([]string, 0, len(names))
+		for n := range names {
+			qs = append(qs, n+"=")
+		}
+		sort.Strings(qs)
+		out = append(out, p+"?"+strings.Join(qs, "&"))
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// specOperation is one OpenAPI operation: only the parameters matter here.
+type specOperation struct {
+	Parameters []specParameter `yaml:"parameters"`
+}
+
+// specParameter is one OpenAPI parameter declaration.
+type specParameter struct {
+	Name string `yaml:"name"`
+	In   string `yaml:"in"`
 }
 
 // HarvestScript extracts endpoint literals and secret candidates from a

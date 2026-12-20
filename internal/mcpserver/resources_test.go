@@ -156,7 +156,8 @@ func TestRedactFinding_FieldInventory(t *testing.T) {
 func TestRedactSurface_FieldInventory(t *testing.T) {
 	known := map[string]bool{
 		"recon.Surface.Endpoints": true, "recon.Surface.FrontendSecrets": true, "recon.Surface.Signals": true,
-		"recon.HostSignals.Headers": true, "recon.HostSignals.Cookies": true, "recon.HostSignals.Metas": true,
+		"recon.Surface.AuthRequired": true,
+		"recon.HostSignals.Headers":  true, "recon.HostSignals.Cookies": true, "recon.HostSignals.Metas": true,
 		"recon.HostSignals.ScriptSrcs": true, "recon.HostSignals.Subresources": true,
 		"recon.HostSignals.FaviconHash": true, "recon.HostSignals.ProbePaths": true, "recon.HostSignals.Soft404": true,
 	}
@@ -198,4 +199,25 @@ func TestMdInline(t *testing.T) {
 	assert.Equal(t, "tom &amp; jerry", mdInline("tom & jerry"))
 	assert.Equal(t, `\[click\](javascript:alert(1))`, mdInline("[click](javascript:alert(1))"))
 	assert.Equal(t, "\\`code\\` \\*em\\* \\_u\\_ a\\|b \\#h c\\\\d", mdInline("`code` *em* _u_ a|b #h c\\d"))
+}
+
+// recon.Surface.AuthRequired carries crawled URLs (it is how the sweep learns
+// which endpoints answered 401), so a credential riding in a query string must be
+// masked before the surface reaches the model — the same guarantee Endpoints has.
+func TestRedactSurface_AuthRequiredQueryMasked(t *testing.T) {
+	s := recon.Surface{
+		AuthRequired: []string{
+			"https://app.test/api/me?access_token=LIVESECRET123",
+			"https://app.test/orders?api_key=ANOTHER456&id=7",
+		},
+	}
+	out := redactSurface(s)
+	require.Len(t, out.AuthRequired, 2)
+	for _, u := range out.AuthRequired {
+		assert.NotContains(t, u, "LIVESECRET123")
+		assert.NotContains(t, u, "ANOTHER456")
+	}
+	// The path survives so the operator/model can still see WHICH endpoint.
+	assert.Contains(t, out.AuthRequired[0], "/api/me")
+	assert.Contains(t, out.AuthRequired[1], "/orders")
 }
