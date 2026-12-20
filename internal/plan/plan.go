@@ -89,6 +89,22 @@ var readClasses = map[string]bool{
 	// probes; it is non-destructive, so a session-invalidation proposal is accepted
 	// by `approve --all-safe` and the default-safe model gate.
 	"session-invalidation": true,
+	// "ssrf": the SSRF active check injects a uniquely-marked OAST collaborator
+	// URL into a query parameter with a single GET probe and only READS whether
+	// the collaborator records a DNS/HTTP interaction; the target-state is
+	// untouched (the callback is the proof channel), so an ssrf proposal is
+	// accepted by `approve --all-safe` and the default-safe model gate. It is
+	// proposed ONLY when the oast collaborator is configured.
+	"ssrf": true,
+	// "command-injection": the GET command-injection active check injects
+	// unique-nonce out-of-band callback payloads (plus an exact-nonce echo
+	// variant) into a query parameter and only READS the collaborator/response
+	// for proof; the callback is the proof channel, so a GET command-injection
+	// proposal is accepted by `approve --all-safe` and the default-safe model
+	// gate. Proposed ONLY when the oast collaborator is configured. Its
+	// body-field/sleep-timing siblings are mutating (non-GET method) and
+	// destructive-gated exactly like the SQLi/SSTI body paths.
+	"command-injection": true,
 }
 
 // switchGatedClasses are recognized read-only (GET-replay) classes whose checks
@@ -223,6 +239,22 @@ func CanonClass(s string) string {
 		return "session-fixation"
 	case "session-invalidation", "broken-session-invalidation", "session-not-invalidated":
 		return "session-invalidation"
+	// "ssrf": the out-of-band collaborator SSRF class (PR-3). Not switch-gated:
+	// its GET probe is read-class (see readClasses), and it is only ever
+	// PROPOSED when the oast collaborator is configured.
+	case "ssrf", "server-side-request-forgery":
+		return "ssrf"
+	// "command-injection": the active oracle class the passive concern surfacer
+	// already names (checks.ClassCommandInjection). Its GET probes are
+	// read-class; body/sleep variants are mutating by method.
+	case "command-injection", "cmdi", "os-command-injection", "command-execution":
+		return "command-injection"
+	// "xxe": deliberately NOT in readClasses — the XXE check POSTs an XML body
+	// (in-band file-read proof + out-of-band DTD-fetch proof), so Classify keeps
+	// every xxe item MUTATING: never `--all-safe`-approvable, runs only under
+	// allow_destructive with an explicitly approved mutating item.
+	case "xxe", "xml-external-entity", "xxe-injection", "xml-injection":
+		return "xxe"
 	default:
 		return n
 	}
