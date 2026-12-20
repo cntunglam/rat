@@ -1402,7 +1402,7 @@ func sweepTokens(s string) []string {
 		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
 			flush()
 		case unicode.IsUpper(r) && unicode.IsLower(prev):
-			// camelCase hump boundary (URLValue -> url|value)
+			// camelCase hump boundary (userId -> user|id)
 			flush()
 			cur = append(cur, r)
 		default:
