@@ -128,6 +128,28 @@ var switchGatedClasses = map[string]bool{
 	// "csrf": the active CSRF proof performs a state-changing cross-origin replay,
 	// so it is gated like jwt-forgery/rate-limit and kept out of the safe sweep.
 	"csrf": true,
+	// "sql-injection-time": the time-based SQL injection oracle makes the target's
+	// database pause on purpose (WAITFOR DELAY / pg_sleep / SLEEP) to prove the
+	// injection from response time alone. It is switch-gated and kept out of the
+	// safe sweep exactly like missing-rate-limit.
+	"sql-injection-time": true,
+	// "stored-xss": the stored-XSS oracle SUBMITS a marked payload through a
+	// captured form and re-fetches the sinks that render it, so the target persists
+	// attacker content. Switch-gated and kept out of the safe sweep.
+	"stored-xss": true,
+}
+
+// mutatingSwitchGatedClasses are switch-gated classes that are ALSO mutating:
+// unlike jwt-forgery and the rate-limit family (which replay only safe GETs and
+// are non-mutating by method), these deliberately change server-side state or
+// stall the target's own workers — a time-based SQL probe holds a database
+// connection for the configured delay, and a stored-XSS probe writes content the
+// target keeps. A proposal for one of them is therefore Mutating:true whatever
+// method it names, so it needs BOTH an explicit operator approval and the
+// allow_destructive switch (AutoApprovable is false twice over).
+var mutatingSwitchGatedClasses = map[string]bool{
+	"sql-injection-time": true,
+	"stored-xss":         true,
 }
 
 // IsSwitchGated reports whether class is governed by the allow_destructive
@@ -159,6 +181,12 @@ func Classify(class, method string) bool {
 		return true
 	}
 	c := CanonClass(class)
+	// A mutating switch-gated class is mutating whatever its method: the switch and
+	// an explicit approval govern it, and marking the item Mutating keeps it out of
+	// every auto-approval path as well.
+	if mutatingSwitchGatedClasses[c] {
+		return true
+	}
 	// A switch-gated class (jwt-forgery) replays only GET probes, so it is
 	// non-mutating by method exactly like a read class; the allow_destructive
 	// switch and the safe-sweep exclusion (AutoApprovable) govern it instead.
@@ -223,6 +251,16 @@ func CanonClass(s string) string {
 		return "session-fixation"
 	case "session-invalidation", "broken-session-invalidation", "session-not-invalidated":
 		return "session-invalidation"
+	// The time-based SQL injection class is distinct from the read-class
+	// sql-injection: its probes deliberately stall the database, so it is
+	// switch-gated and mutating and must never ride an ordinary sql-injection
+	// approval.
+	case "sql-injection-time", "time-based-sql-injection", "time-based-sqli", "time-sql-injection", "sqli-time":
+		return "sql-injection-time"
+	// Stored (persistent) XSS is distinct from reflected-xss: proving it writes
+	// content to the target, so it is switch-gated and mutating.
+	case "stored-xss", "persistent-xss", "stored-cross-site-scripting", "second-order-xss":
+		return "stored-xss"
 	default:
 		return n
 	}
