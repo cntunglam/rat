@@ -418,6 +418,26 @@ type item struct {
 // JS assets are harvested for endpoints and secrets; apiSpecPath, if set, is
 // merged in.
 func Discover(ctx context.Context, eng *httpengine.Engine, startURLs []string, apiSpecPath string) (Surface, error) {
+	return discoverAs(ctx, eng, startURLs, apiSpecPath, "")
+}
+
+// DiscoverAs crawls as a configured ACCOUNT instead of anonymously. An app behind
+// a login serves a different surface to an authenticated caller — menus, admin
+// routes, extra XHRs — so an anonymous-only crawl sees a fraction of a real
+// target. The caller runs this in addition to Discover and merges the results.
+func DiscoverAs(ctx context.Context, eng *httpengine.Engine, startURLs []string, apiSpecPath, accountID string) (Surface, error) {
+	return discoverAs(ctx, eng, startURLs, apiSpecPath, accountID)
+}
+
+func discoverAs(ctx context.Context, eng *httpengine.Engine, startURLs []string, apiSpecPath, accountID string) (Surface, error) {
+	// fetch issues one crawl request as the selected identity ("" = anonymous).
+	fetch := func(rawURL string) (finding.Evidence, error) {
+		if accountID == "" {
+			return eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: rawURL})
+		}
+		return eng.Do(ctx, accountID, httpengine.Request{Method: "GET", URL: rawURL})
+	}
+
 	c := &collector{endpoints: map[string]bool{}, secrets: map[string]bool{}}
 	seen := map[string]bool{}
 	origins := map[string]string{} // host -> scheme://host of successfully fetched pages
@@ -439,7 +459,7 @@ crawl:
 		if err != nil {
 			continue
 		}
-		ev, err := eng.DoAnonymous(ctx, httpengine.Request{Method: "GET", URL: it.url})
+		ev, err := fetch(it.url)
 		if err != nil {
 			if errors.Is(err, httpengine.ErrBudget) {
 				break crawl
@@ -610,4 +630,26 @@ func HarvestScript(body, src string) (endpoints []string, secrets []SecretCandid
 	c := &collector{endpoints: map[string]bool{}, secrets: map[string]bool{}}
 	c.harvestJS(body, src)
 	return c.out.Endpoints, c.out.FrontendSecrets
+}
+
+// AuthOnlyEndpoints returns the endpoints present in the AUTHENTICATED surface
+// but absent from the anonymous one. By definition they are served only to a
+// signed-in caller, so the caller records them as auth-gated (the injection sweep
+// plans those as the authenticated variant). The comparison is plain set
+// difference on the recorded endpoint strings, and the order is the authenticated
+// surface's, so the result is deterministic.
+func AuthOnlyEndpoints(anon, authSurface Surface) []string {
+	have := make(map[string]bool, len(anon.Endpoints))
+	for _, e := range anon.Endpoints {
+		have[e] = true
+	}
+	var out []string
+	for _, e := range authSurface.Endpoints {
+		if have[e] {
+			continue
+		}
+		have[e] = true // an authenticated surface may repeat an entry
+		out = append(out, e)
+	}
+	return out
 }
