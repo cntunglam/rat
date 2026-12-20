@@ -396,3 +396,49 @@ func TestParseJSONObject_Shapes(t *testing.T) {
 		require.Error(t, parseJSONObject("", &d))
 	})
 }
+
+// A still-unverified finding after ONE re-verification round is demoted to the
+// manual-review tier instead of looping again — the loop budget (and the token
+// budget) must not be spent on an order no oracle can satisfy.
+func TestReviewResults_DemotesUnverifiedAfterOneReverification(t *testing.T) {
+	w := resultsWS(t, finding.Finding{
+		Title: "public directory listing", Class: "exposed-directory",
+		Endpoint: "http://h/ftp/", Active: true, Unverified: true,
+	})
+	// Simulate that verify already looped back once.
+	require.NoError(t, w.RecordLoop("verify", "executed", "execute", "re-verify the unverified finding", 3))
+	require.NoError(t, w.Save())
+
+	fake := llm.NewFake(llm.Response{Text: `{"action":"advance"}`})
+	v := ModelVerifier{P: fake}
+	dec, err := v.ReviewResults(context.Background(), w)
+	require.NoError(t, err)
+	assert.Equal(t, "advance", dec.Action)
+
+	// The finding is still present, now in the concern tier, and was NOT fed to
+	// the gate as an unverified result.
+	st, err := w.LoadResults()
+	require.NoError(t, err)
+	var got finding.Finding
+	for _, f := range st.List() {
+		got = f
+	}
+	assert.Equal(t, "concern", got.Verification, "the unproven finding stays visible as a concern")
+	require.Len(t, fake.Calls, 1)
+	assert.NotContains(t, fake.Calls[0].Msgs[1].Text, "unverified=true",
+		"a demoted concern is not presented to the gate as a re-verifiable result")
+}
+
+// Without a prior verify loop-back the first pass is unchanged: the finding is
+// still presented to the gate as unverified.
+func TestReviewResults_FirstPassStillSeesUnverified(t *testing.T) {
+	w := resultsWS(t, finding.Finding{
+		Title: "t", Class: "exposed-directory", Endpoint: "http://h/ftp/", Active: true, Unverified: true,
+	})
+	fake := llm.NewFake(llm.Response{Text: `{"action":"advance"}`})
+	v := ModelVerifier{P: fake}
+	_, err := v.ReviewResults(context.Background(), w)
+	require.NoError(t, err)
+	require.Len(t, fake.Calls, 1)
+	assert.Contains(t, fake.Calls[0].Msgs[1].Text, "unverified=true")
+}
