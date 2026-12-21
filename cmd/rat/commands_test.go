@@ -26,6 +26,13 @@ func TestDispatch_UnknownSubcommandErrors(t *testing.T) {
 	assert.Equal(t, 2, dispatch([]string{"frobnicate"}))
 }
 
+// version is a real subcommand: it prints the build's version and exits 0, and
+// must never fall through to the legacy single-shot run path.
+func TestVersionHandler_PrintsBuildVersion(t *testing.T) {
+	assert.Equal(t, 0, versionHandler(nil))
+	assert.Equal(t, 2, versionHandler([]string{"extra"}))
+}
+
 func TestDispatch_KnownSubcommandsRecognized(t *testing.T) {
 	for _, sub := range []string{"discover", "approve", "execute", "verify", "report", "run"} {
 		t.Run(sub, func(t *testing.T) {
