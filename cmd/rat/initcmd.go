@@ -48,7 +48,7 @@ func initHandler(args []string) int {
 		return 1
 	}
 	fmt.Printf("wrote %s\n", *out)
-	fmt.Println("next: replace the placeholder account tokens, confirm you are authorized, then run:")
+	fmt.Println("next: confirm you are authorized (and add two accounts if you want cross-account checks), then run:")
 	fmt.Printf("  rat run --auto -workspace ./ws -config %s\n", *out)
 	return 0
 }
