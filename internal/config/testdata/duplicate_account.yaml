@@ -1,0 +1,12 @@
+name: duplicate-accounts
+targets:
+  - https://app.example.com
+scope:
+  in_scope:
+    - app.example.com
+accounts:
+  - {id: alice, role: user, bearer_token: tok-a}
+  - {id: alice, role: user, bearer_token: tok-b}
+budgets:
+  max_requests: 100
+authorization_ack: true

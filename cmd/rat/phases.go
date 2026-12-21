@@ -1873,6 +1873,12 @@ func runDiscover(ctx context.Context, w *workspace.Workspace, cfg *config.Engage
 	// comparison. Non-mutating GETs, so the --all-safe sweep approves them; the
 	// CompareAccess check only fires when a NON-owner retrieves the owner's object,
 	// so it is false-positive-safe. plan.Merge dedups.
+	// An engagement with fewer than two accounts is a legitimate unauthenticated
+	// scan: cross-account checks are simply not proposed. Say so once, so a report
+	// with no access-control items is not mistaken for "tested, clean".
+	if len(cfg.Accounts) < 2 {
+		fmt.Fprintf(stderr, "NOTE: %d account(s) configured; cross-account (IDOR/BOLA) checks need two identities and are skipped for this engagement.\n", len(cfg.Accounts))
+	}
 	merged = plan.Merge(merged, idorProposals(cfg.Accounts, cfg.Targets, pol))
 	merged = plan.Merge(merged, browserForms)
 	// A07: deterministically propose the switch-gated jwt-forgery item when

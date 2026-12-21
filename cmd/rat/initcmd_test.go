@@ -45,8 +45,14 @@ func TestInit_ScaffoldHumanByDefaultAutoReady(t *testing.T) {
 	assert.Contains(t, string(body), "verifier_model:")
 	assert.Contains(t, string(body), "output_dir:")
 
+	// No fabricated accounts: two literal "<REPLACE-TOKEN>" bearer values would be
+	// sent to the target as credentials if the operator did not edit them.
+	assert.NotContains(t, string(body), "REPLACE-TOKEN")
+	assert.Contains(t, string(body), "accounts: []")
+
 	cfg, err := config.Load(out)
 	require.NoError(t, err)
+	assert.Empty(t, cfg.Accounts, "the scaffold starts as an unauthenticated scan")
 	assert.Equal(t, config.VerifierHuman, cfg.Verifier, "the default gate stays human")
 	assert.Equal(t, cfg.Provider, cfg.VerifierModel)
 	assert.Equal(t, "./out", cfg.OutputDir)

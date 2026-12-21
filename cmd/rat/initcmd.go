@@ -64,9 +64,12 @@ func renderInitConfig(target, scope, provider, model string) string {
 		"targets:\n  - " + q(target) + "\n" +
 		"scope:\n  in_scope:\n    - " + q(scope) + "\n" +
 		"authorization_ack: true  # you confirm you are authorized to test these targets\n" +
-		"accounts:\n" +
-		"  - id: user-a\n    role: user\n    bearer_token: \"<REPLACE-TOKEN-A>\"\n" +
-		"  - id: user-b\n    role: user\n    bearer_token: \"<REPLACE-TOKEN-B>\"\n" +
+		// Accounts are optional. An unauthenticated scan is a valid engagement, so
+		// the scaffold does not invent placeholder accounts: two literal
+		// "<REPLACE-TOKEN>" bearer values would be sent to the target as credentials
+		// if left unedited. Cross-account (IDOR/BOLA) checks need a pair — add them
+		// here as:  - {id: user-a, role: user, bearer_token: <TOKEN-A>}
+		"accounts: []  # optional: add two accounts to enable cross-account (IDOR/BOLA) checks\n" +
 		"policy:\n  read_only: true\n  allow_mutations: false\n" +
 		"budgets:\n  max_requests: 400\n  max_duration: 20m\n  max_tokens: 600000\n" +
 		"provider:\n  name: " + q(provider) + "\n  model: " + q(model) + "\n" +

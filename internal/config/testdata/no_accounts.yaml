@@ -1,0 +1,18 @@
+# An unauthenticated engagement: no accounts at all. Cross-account checks are
+# simply not proposed; everything else runs anonymously.
+name: anonymous-scan
+targets:
+  - https://app.example.com
+scope:
+  in_scope:
+    - app.example.com
+policy:
+  read_only: true
+  allow_mutations: false
+budgets:
+  max_requests: 300
+  max_duration: 20m
+authorization_ack: true
+is_production: false
+refuse_on_production: true
+output_dir: ./out

@@ -2409,3 +2409,38 @@ func TestExposureProposals_Soft404SignalStillProposes(t *testing.T) {
 	}
 	assert.Equal(t, 1, resolved, "the discovered endpoint must still be proposed")
 }
+
+// An engagement with NO accounts is a first-class unauthenticated scan: discover
+// runs, no cross-account items are proposed, and the operator is told why rather
+// than silently getting no access-control coverage.
+func TestDiscover_NoAccountsRunsAnonymouslyAndSaysSo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><a href="/api/search?q=x">s</a></body></html>`))
+	}))
+	defer srv.Close()
+
+	w, err := workspace.Create(t.TempDir(), "d")
+	require.NoError(t, err)
+	cfg := testCfg(srv.URL, t.TempDir())
+	cfg.Accounts = nil // unauthenticated engagement
+	su, perr := url.Parse(srv.URL)
+	require.NoError(t, perr)
+	cfg.Scope = config.Scope{InScope: []string{su.Hostname()}}
+
+	var buf bytes.Buffer
+	origErr := stderr
+	stderr = &buf
+	defer func() { stderr = origErr }()
+
+	require.NoError(t, runDiscover(context.Background(), w, cfg, llm.NewFake(llm.Response{Text: "done"})))
+
+	items, err := w.LoadPlan()
+	require.NoError(t, err)
+	for _, it := range items {
+		assert.NotEqual(t, checks.IDORCheckID, it.CheckID,
+			"cross-account checks cannot be proposed without two identities")
+	}
+	assert.Contains(t, buf.String(), "cross-account (IDOR/BOLA) checks need two identities",
+		"the operator must be told why no access-control items appeared")
+}

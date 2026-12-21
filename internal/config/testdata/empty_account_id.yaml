@@ -1,0 +1,11 @@
+name: empty-account-id
+targets:
+  - https://app.example.com
+scope:
+  in_scope:
+    - app.example.com
+accounts:
+  - {id: "", role: user, bearer_token: tok-a}
+budgets:
+  max_requests: 100
+authorization_ack: true

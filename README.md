@@ -98,7 +98,7 @@ targets:
 scope:
   in_scope:
     - app.example.test          # bare hostnames rat may touch
-accounts:                        # at least 2, for cross-account / IDOR checks
+accounts:                        # optional: two accounts enable cross-account / IDOR checks
   - { id: a, role: user, bearer_token: <TOKEN-A> }
   - { id: b, role: user, bearer_token: <TOKEN-B> }
 policy:

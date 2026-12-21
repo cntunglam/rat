@@ -459,8 +459,21 @@ func (e *Engagement) validate() error {
 			return err
 		}
 	}
-	if len(e.Accounts) < 2 {
-		return fmt.Errorf("engagement requires at least 2 accounts for cross-account authorization testing, got %d", len(e.Accounts))
+	// Accounts are OPTIONAL: an unauthenticated scan is a first-class engagement.
+	// Cross-account checks need a pair of identities, but that is a property of
+	// those checks (see the IDOR proposal path), not a precondition for loading a
+	// config — requiring two fabricated accounts to scan a public app meant sending
+	// junk credentials to the target. Duplicate ids are still rejected: they would
+	// make an identity ambiguous.
+	seenAccount := make(map[string]bool, len(e.Accounts))
+	for _, a := range e.Accounts {
+		if strings.TrimSpace(a.ID) == "" {
+			return errors.New("every account needs an id")
+		}
+		if seenAccount[a.ID] {
+			return fmt.Errorf("duplicate account id %q", a.ID)
+		}
+		seenAccount[a.ID] = true
 	}
 	if len(e.Scope.InScope) == 0 {
 		return errors.New("scope.in_scope must list at least one in-scope host or pattern")

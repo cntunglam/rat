@@ -78,9 +78,25 @@ func TestLoad_Valid(t *testing.T) {
 	require.Equal(t, []string{"staging.example.com"}, e.Scope.InScope)
 }
 
-func TestLoad_RejectsFewerThanTwoAccounts(t *testing.T) {
-	_, err := Load("testdata/one_account.yaml")
-	require.ErrorContains(t, err, "at least 2 accounts")
+// Accounts are optional: an unauthenticated scan is a valid engagement. One
+// account is fine too — cross-account checks simply are not proposed.
+func TestLoad_AcceptsFewerThanTwoAccounts(t *testing.T) {
+	e, err := Load("testdata/one_account.yaml")
+	require.NoError(t, err)
+	require.Len(t, e.Accounts, 1)
+
+	e, err = Load("testdata/no_accounts.yaml")
+	require.NoError(t, err, "an unauthenticated engagement must load")
+	assert.Empty(t, e.Accounts)
+}
+
+// A duplicate id would make an identity ambiguous, and an empty id names nothing.
+func TestLoad_RejectsAmbiguousAccountIds(t *testing.T) {
+	_, err := Load("testdata/duplicate_account.yaml")
+	require.ErrorContains(t, err, "duplicate account id")
+
+	_, err = Load("testdata/empty_account_id.yaml")
+	require.ErrorContains(t, err, "needs an id")
 }
 
 func TestLoad_RejectsMissingScope(t *testing.T) {
