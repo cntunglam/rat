@@ -217,7 +217,7 @@ func (d *dispatcher) status(context.Context, *mcp.CallToolRequest, noArgs) (*mcp
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.initCfgState()
-	b, err := json.Marshal(map[string]any{
+	state := map[string]any{
 		"in_scope":      nonNil(d.curIn),
 		"out_of_scope":  nonNil(d.curOut),
 		"targets":       nonNil(d.targets),
@@ -226,7 +226,21 @@ func (d *dispatcher) status(context.Context, *mcp.CallToolRequest, noArgs) (*mcp
 		"destructive":   d.destructive,
 		"is_production": d.eng.Cfg != nil && d.eng.Cfg.IsProduction,
 		"recon_ready":   d.eng.Agent.Configured(),
-	})
+		"promptable":    d.eng.Promptable,
+	}
+	// The request budget bounds every check; a caller that cannot see it cannot
+	// tell "nothing to find" from "out of budget".
+	if d.eng.Eng != nil {
+		used := d.eng.Eng.RequestsUsed()
+		max := 0
+		if d.eng.Cfg != nil {
+			max = d.eng.Cfg.Budgets.MaxRequests
+		}
+		state["requests_used"] = used
+		state["requests_max"] = max
+		state["requests_remaining"] = d.eng.Eng.RequestsRemaining()
+	}
+	b, err := json.Marshal(state)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -258,5 +272,16 @@ func registerConfigTools(s *mcp.Server, d *dispatcher) {
 	mcp.AddTool(s, &mcp.Tool{Name: "set_target", Description: "Set the target URLs (must be in scope) and run discovery."}, d.setTarget)
 	mcp.AddTool(s, &mcp.Tool{Name: "add_account", Description: "Register a test account. Requires human approval; the token is never shown."}, d.addAccount)
 	mcp.AddTool(s, &mcp.Tool{Name: "set_destructive", Description: "Enable or disable destructive checks. Enabling is blocked on production and needs human approval."}, d.setDestructive)
-	mcp.AddTool(s, &mcp.Tool{Name: "engagement_status", Description: "Read-only engagement state: scope, targets, account ids, destructive switch, recon readiness."}, d.status)
+}
+
+// registerStatusTool registers engagement_status: READ-ONLY, so it is available
+// in every mode. In launch-config mode it is the only way an operator or driving
+// agent can see what the engagement is bound to and how much of the request
+// budget is left — without it a run that exhausts the budget looks like a run
+// that found nothing.
+func registerStatusTool(s *mcp.Server, d *dispatcher) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "engagement_status",
+		Description: "Read-only engagement state: scope, targets, account ids, destructive switch, recon readiness, and the request budget (used/max/remaining).",
+	}, d.status)
 }

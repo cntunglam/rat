@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -83,8 +84,14 @@ func TestConfigTools_OnlyRegisteredWhenPromptable(t *testing.T) {
 	cs := connectWith(t, cfg)
 	res, err := cs.ListTools(context.Background(), nil)
 	require.NoError(t, err)
+	// The MUTATING config tools need elicitation, so launch-config mode never
+	// registers them. engagement_status is read-only and IS available here — it is
+	// how a caller sees the target, the budget and the destructive switch.
 	for _, tl := range res.Tools {
-		assert.NotContains(t, []string{"set_scope", "set_target", "add_account", "set_destructive", "engagement_status"}, tl.Name)
+		assert.NotContains(t, []string{"set_scope", "set_target", "add_account", "set_destructive"}, tl.Name)
+		if tl.Name == "engagement_status" {
+			assert.Contains(t, tl.Description, "budget")
+		}
 	}
 	cs2, _ := connectPromptable(t, cfg, "accept")
 	res, err = cs2.ListTools(context.Background(), nil)
@@ -257,4 +264,32 @@ func TestSetDestructive_ResetOnRetarget(t *testing.T) {
 	require.False(t, callTool(t, cs, "set_destructive", map[string]any{"enabled": true}).IsError)
 	assert.Len(t, lg.all(), n+1, "re-enabling re-elicits the non-prod assertion")
 	assert.Contains(t, lg.all()[n], srv2.URL[len("http://"):])
+}
+
+// engagement_status is read-only, so launch-config mode (the mode a client
+// without elicitation support, e.g. Pi, must use) gets it too — with the request
+// budget, which is what tells "nothing to find" apart from "out of budget".
+func TestEngagementStatus_AvailableInLaunchConfigModeWithBudget(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	cfg := cfgFor(t, srv.URL) // launch-config mode (Promptable is false)
+	cs := connectWith(t, cfg)
+	res, err := cs.ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	var have bool
+	for _, tl := range res.Tools {
+		if tl.Name == "engagement_status" {
+			have = true
+		}
+	}
+	require.True(t, have, "engagement_status must be registered in launch-config mode")
+
+	res2 := callTool(t, cs, "engagement_status", map[string]any{})
+	require.False(t, res2.IsError)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(text(t, res2)), &got))
+	for _, k := range []string{"requests_used", "requests_max", "requests_remaining", "destructive", "recon_ready", "in_scope", "targets"} {
+		assert.Contains(t, got, k, "status must report %s", k)
+	}
+	assert.EqualValues(t, 100, got["requests_max"], "the configured max_requests is reported")
 }

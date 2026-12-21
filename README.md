@@ -79,6 +79,14 @@ go build -o bin/rat ./cmd/rat
 Some checks use optional external tools if present (`nuclei`, `gitleaks`,
 `trufflehog`); headless-browser recon needs a local Chrome/Chromium.
 
+A release build stamps the tag it was built from, so `rat version` and the MCP
+server's `serverInfo` report it:
+
+```bash
+go build -ldflags "-X github.com/cntunglam/rat/internal/version.Version=v0.3.0" -o bin/rat ./cmd/rat
+bin/rat version        # rat v0.3.0   ("rat dev" without the flag)
+```
+
 ## Quickstart
 
 1. Write an engagement config (`engagement.yaml`):

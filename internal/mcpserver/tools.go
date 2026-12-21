@@ -235,8 +235,13 @@ func registerTools(s *mcp.Server, d *dispatcher) {
 	add[paramArgs](s, d, "test_nosqli", "Test a query parameter for NoSQL injection (GET). Optionally as a configured account (account); omit for anonymous.")
 	addRecordFinding(s, d)
 
-	if d.eng != nil && d.eng.Promptable {
-		registerConfigTools(s, d)
+	// Read-only status is always available; the mutating config tools only in
+	// promptable mode (they need human elicitation).
+	if d.eng != nil {
+		registerStatusTool(s, d)
+		if d.eng.Promptable {
+			registerConfigTools(s, d)
+		}
 	}
 
 	// Destructive: need allow_destructive on the server AND a per-use human yes

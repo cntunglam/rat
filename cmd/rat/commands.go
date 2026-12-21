@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/cntunglam/rat/internal/version"
 	"io"
 	"log"
 	"os"
@@ -21,6 +22,7 @@ import (
 const usage = "usage: rat <discover|approve|execute|verify|report|run> -workspace <dir> [-config <engagement.yaml>]\n" +
 	"       rat log -workspace <dir> [--phase P] [--kind K] [--since T] [--grep S] [--tree] [--json]\n" +
 	"       rat init --target <url> --scope <host> [--provider P] [-o engagement.yaml]   (scaffold a config)\n" +
+	"       rat version   (print the build's version)\n" +
 	"       rat mcp --config <engagement.yaml>   (MCP server over stdio)\n" +
 	"       rat -config <engagement.yaml>   (legacy single-shot run)"
 
@@ -36,6 +38,7 @@ var subcommands = map[string]func(args []string) int{
 	"log":      logHandler,
 	"mcp":      mcpHandler,
 	"init":     initHandler,
+	"version":  versionHandler,
 }
 
 // dispatch routes the CLI args to a subcommand and returns the exit code.
@@ -249,4 +252,16 @@ func legacyRun(args []string) int {
 		args = append(append([]string{}, args...), "-workspace", "aipentest-workspace")
 	}
 	return runHandler(args)
+}
+
+// versionHandler prints the version the binary was built from. A local build
+// reports "dev": the release value is injected with
+// -ldflags "-X github.com/cntunglam/rat/internal/version.Version=<tag>".
+func versionHandler(args []string) int {
+	if len(args) > 0 {
+		fmt.Fprintf(os.Stderr, "usage: rat version\n")
+		return 2
+	}
+	fmt.Println("rat " + version.Version)
+	return 0
 }
